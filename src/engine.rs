@@ -422,7 +422,9 @@ pub use redact::redact;
 /// store.engine_of: the engine from the file path.
 pub fn engine_of(path: &str) -> &'static str {
     let p = path.to_lowercase();
-    if p.contains(".thclaws") {
+    if p.contains(".grokbot") {
+        "grokbot"
+    } else if p.contains(".thclaws") {
         "thclaws"
     } else if p.contains(".omx") {
         "omx"

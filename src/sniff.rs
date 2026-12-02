@@ -51,7 +51,8 @@ fn signature(o: &Map<String, Value>, path: &str) -> Option<(&'static str, bool)>
         return Some((if path.contains("/.pi/") { "pi" } else { "omp" }, true));
     }
     if t == "header" && o.contains_key("cwd") && o.contains_key("id") {
-        return Some(("thclaws", true));
+        // Grok Bot chats exported by `maw grokbot export` reuse the thclaws header shape under ~/.grokbot
+        return Some((if path.contains("/.grokbot") { "grokbot" } else { "thclaws" }, true));
     }
     // workflow agents' first lines carry parentUuid/agentId but no sessionId (relic v2.1 lesson: subagent shapes vary)
     let claude_id = o.contains_key("sessionId") || o.contains_key("parentUuid") || o.contains_key("agentId");
@@ -133,5 +134,17 @@ pub fn sniff(path: &str) -> Sniff {
         _ if crate::scan::tier(path) != "other" => Sniff { agent: crate::engine::engine_of(path), verdict: "transcript-unverified",
                                                            why: "path shape, content unproven".into() },
         _ => Sniff { agent: "-", verdict: "not-transcript", why: if objects == 0 { "no JSON object".into() } else { "no agent signature".into() } },
+    }
+}
+
+#[cfg(test)]
+mod grokbot_tests {
+    use super::*;
+
+    #[test]
+    fn grokbot_header_under_dot_grokbot() {
+        let o: Map<String, Value> = serde_json::from_str(r#"{"type":"header","cwd":"grokbot://Relic5 Oracle","id":"grokbot-x"}"#).unwrap();
+        assert_eq!(signature(&o, "/Users/n/.grokbot/sessions/relic5/x.jsonl"), Some(("grokbot", true)));
+        assert_eq!(signature(&o, "/Users/n/repo/.thclaws/sessions/x.jsonl"), Some(("thclaws", true)));
     }
 }
