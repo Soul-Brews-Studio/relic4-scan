@@ -3,7 +3,7 @@
 //! A home is a directory whose NAME says it holds agent transcripts, whatever the copy was called:
 //!   .claude .claude2 .claude_bak .claudebak .claude-old …   (any `.claude*`)
 //!   claude_bak claude-backup claude-rescue …                (no dot: `claude` + bak/backup/rescue/mirror/old/copy)
-//!   .codex* .omp* .omx* .thclaws* .gemini* .pi
+//!   .codex* .omp* .omx* .thclaws* .gemini* .grokbot* .pi
 //! A home is also found by SHAPE, for copies whose folder name says nothing (relic mirrors, rescues,
 //! ~/Documents/Codex): a transcript outside every named home makes its root a home —
 //!   <root>/<project-dir>/<uuid>.jsonl            -> <root> (a claude projects folder)
@@ -48,7 +48,7 @@ pub fn agent_kind(name: &str) -> Option<&'static str> {
         return Some("omx-ops"); // omx run logs, not conversation (relic v1 sources.ts:122)
     }
     let dotted = [(".claude", "claude"), (".codex", "codex"), (".omp", "omp"), (".omx", "omx"), (".thclaws", "thclaws"),
-                  (".gemini", "gemini")];
+                  (".gemini", "gemini"), (".grokbot", "grokbot")];
     for (p, k) in dotted {
         if n.starts_with(p) {
             return Some(k);
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn homes_by_name() {
         for (n, k) in [(".claude", "claude"), (".claude_bak", "claude"), (".claude2", "claude"), ("claude-backup", "claude"),
-                       (".codex", "codex"), (".omx", "omx"), (".omx-runs", "omx-ops"), (".pi", "pi"), (".gemini", "gemini")] {
+                       (".codex", "codex"), (".omx", "omx"), (".omx-runs", "omx-ops"), (".pi", "pi"), (".gemini", "gemini"), (".grokbot", "grokbot")] {
             assert_eq!(agent_kind(n), Some(k), "{n}");
         }
         for n in ["claude", "claude-code", ".pip", "src"] {

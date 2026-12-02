@@ -85,6 +85,8 @@ pub fn engine_of(path: &str) -> &'static str {
         "omp"
     } else if path.contains("/.omx/") {
         "omx"
+    } else if path.contains("/.grokbot/") {
+        "grokbot"
     } else if path.contains("/.thclaws/") {
         "thclaws"
     } else if path.contains("/.gemini/") {
