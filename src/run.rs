@@ -175,12 +175,14 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
                 new += 1;
                 Some(parse::Ctx::default())
             }
-            // unchanged first: same inode, same size -> no read at all (the prefix is checked only on growth)
-            Some(s) if s.dev == f.dev && s.ino == f.ino && f.size == s.ctx.offset => {
+            // unchanged first: same inode, same size -> no read at all (the prefix is checked only on growth).
+            // st_dev is not compared: macOS gives the Data volume a new one after some reboots, which made every
+            // file "rewritten" and re-read the whole store (issue #93). The path is the key; inode + prefix decide.
+            Some(s) if s.ino == f.ino && f.size == s.ctx.offset => {
                 unchanged += 1;
                 None
             }
-            Some(s) if s.dev != f.dev || s.ino != f.ino || f.size < s.ctx.offset
+            Some(s) if s.ino != f.ino || f.size < s.ctx.offset
                 || state::prefix_hash(&f.path, s.prefix_len) != Some(s.prefix_hash) => {
                 rewritten += 1;
                 status = "rewritten";
