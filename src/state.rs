@@ -2,7 +2,7 @@
 //!
 //!   new        not in the state                       -> parse from 0
 //!   grown      same inode, size > offset, same prefix -> parse from offset with the saved ctx
-//!   rewritten  other inode, size < offset, or the
+//!   rewritten  other inode, size < offset, or the   (st_dev is not compared: it moves across macOS reboots, #93)
 //!              first bytes changed                    -> parse from 0 again (old rows stay: truth is append-only)
 //!   unchanged  size == offset                         -> nothing read
 //!   gone       in the state, not on disk              -> dropped from the state (its rows stay)
