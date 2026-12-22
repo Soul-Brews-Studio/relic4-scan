@@ -1,0 +1,5 @@
+{
+  "files": [
+    {"from": "turns.jsonl.txt", "to": ".omx/logs/turns-2026-07-04.jsonl"}
+  ]
+}

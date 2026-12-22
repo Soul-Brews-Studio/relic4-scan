@@ -315,8 +315,14 @@ pub fn read_index(p: &str) -> Vec<Job> {
 
 /// Parse the jobs (each from its own ctx) and merge every touched month into out/<month>.parquet.
 /// Returns each job's new ctx (by path) for the state file. With a range, rows outside it are read and dropped.
-pub fn run(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
+pub fn run(jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
            range: Option<&crate::range::Range>) -> HashMap<String, Ctx> {
+    run_counted(jobs, out, agent, threads, jt_compat, keep_parts, range).0
+}
+
+/// `run`, and how many of the lines it read were not JSON (a torn write, bad UTF-8): they give no row, the file goes on.
+pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
+                   range: Option<&crate::range::Range>) -> (HashMap<String, Ctx>, u64) {
     let t0 = Instant::now();
     // LPT on the bytes still to read: the biggest pieces first, so none is left for last
     jobs.sort_by(|a, b| (b.size.saturating_sub(b.ctx.offset)).cmp(&(a.size.saturating_sub(a.ctx.offset))));
@@ -378,7 +384,7 @@ pub fn run(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compa
     if crate::CANCEL.load(Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&parts);
         eprintln!("\nparse: stopped; nothing written");
-        return HashMap::new();
+        return (HashMap::new(), 0);
     }
     let t_parse = t0.elapsed().as_secs_f64();
     eprintln!("\nparse: {} files · {:.2} GB · {} lines ({} not JSON) · {} raw rows · {} stuck at a >8 MB line · {:.1}s ({:.0} MB/s) · {} threads",
@@ -416,5 +422,5 @@ pub fn run(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compa
         let _ = fs::remove_dir_all(&parts);
     }
     let _ = months;
-    new_ctx.into_inner().unwrap()
+    (new_ctx.into_inner().unwrap(), st.bad_json.load(Ordering::Relaxed))
 }

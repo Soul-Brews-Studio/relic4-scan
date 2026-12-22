@@ -32,6 +32,8 @@ pub struct Report {
     pub copies: u64,
     pub resumed: u64,
     pub past_changed: u64,
+    /// lines read that were not JSON (a torn write, bad UTF-8): skipped, the rest of their file is indexed
+    pub bad_lines: u64,
 }
 
 
@@ -320,10 +322,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let sizes: std::collections::HashMap<String, (u64, u64, u64)> =
         r.files.iter().map(|f| (f.path.clone(), (f.dev, f.ino, f.size))).collect();
     PHASE.store(2, Relaxed);
-    let done = if jobs.is_empty() { Default::default() } else { parse::run(jobs, outp, &agent, threads, jt_compat, false, range.as_ref()) };
+    let (done, bad_lines) = if jobs.is_empty() { Default::default() } else { parse::run_counted(jobs, outp, &agent, threads, jt_compat, false, range.as_ref()) };
     if CANCEL.load(Relaxed) && PHASE.load(Relaxed) == 2 {
         return stopped(report); // parse::run stopped before its merge: OUT and the state are as they were
     }
+    let report = Report { bad_lines, ..report };
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
         let (dev, ino, size) = sizes.get(&p).copied().unwrap_or_default();
