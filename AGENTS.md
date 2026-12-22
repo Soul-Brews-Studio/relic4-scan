@@ -143,7 +143,8 @@ again after a late row) is refused unless `--overwrite`. Plain http is allowed o
 
 So a moved folder or a mirror of another machine costs a hash, not a parse. Copies the ledger recognised are listed in
 `_state.tsv` (`copy_of`) and `_ledger.tsv`, not in the rows' `sources`. The scan log (`relic-scan log`, `_scans.jsonl`)
-counts `copies`, `resumed` and `past_changed`, and lists each file with its status.
+counts `copies`, `resumed` and `past_changed`, and lists each file with its status; its `unknown_types` counts the lines of record
+types this version does not know (an agent changed its format: see [docs/CONTRACTS.md](docs/CONTRACTS.md)).
 
 ## Build, test and change the code
 

@@ -19,6 +19,7 @@
 //!       DIR/YYYY-MM.parquet + DIR/_state.tsv -> DIR/meta/files.parquet + DIR/meta/sessions.parquet
 
 pub mod config;
+pub mod drift;
 pub mod engine;
 pub mod ledger;
 pub mod links;
