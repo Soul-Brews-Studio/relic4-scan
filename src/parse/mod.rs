@@ -211,7 +211,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         for (at, line) in (before + 1..).zip(old) {
             let Some(serde_json::Value::Object(r)) = engine::parse(line) else { continue };
             if let Some(m) = codex::mark_of(&r) {
-                held.mark(m, line, emit);
+                held.mark(m, line, emit); // a line that stood alone has its row from the run that read it
             }
             if let Some(m) = engine::turn_model(&r) {
                 turn = m;
@@ -252,9 +252,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         if x.role == "user" && x.text.contains("<channel source=\"") {
             smeta.take(engine::channel_of(&x.text));
         }
-        if codex && let Some(m) = codex::mark_of(&r) {
-            held.mark(m, line, emit);
-        }
+        let alone = if codex { codex::mark_of(&r).and_then(|m| held.mark(m, line, emit)) } else { None };
         if let Some(m) = engine::turn_model(&r) {
             turn = m;
         }
@@ -268,6 +266,9 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             ts = last; // a line without its own time takes the file's last one
         }
         let p = At { eng, file: &file, line: nline, h, ts, session: &session, turn: &turn };
+        if let Some(usage) = alone {
+            emit(codex::alone(&p, &x.typ, usage));
+        }
         rows_of(line, &r, x, &p, &mut |raw, wait| if codex && wait { held.push(raw, false) } else { emit(raw) });
         true
     })?;
