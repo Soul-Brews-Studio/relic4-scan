@@ -10,13 +10,20 @@
 //! vault that is a git repository of its own (a cloned repo kept for study) is not the vault's writing and is skipped,
 //! like .git and node_modules. A title is read again only when the note changed since the last run.
 //!
+//! Every run walks every vault and stats each file (a note edited in place does not touch its folder's mtime), in one
+//! parallel walk. What it finds is hashed per vault (`sig`); a vault whose sig its notes file already carries is not
+//! read or written again, and vaults.json is written only when something in it changed (#97).
+//!
 //! Plain JSON on purpose: the page reads it, and so can jq, DuckDB or any script, with nothing to install.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use ignore::WalkState;
 use serde::Serialize;
 
 /// One note: (path inside the vault, section, title, bytes, mtime ms).
@@ -43,8 +50,8 @@ pub struct Vault {
     pub sections: BTreeMap<String, u64>,
     /// nested git repositories skipped inside it
     pub skipped_repos: u64,
-    #[serde(skip)]
-    pub items: Vec<Note>,
+    /// hash of the vault's kind and its notes' paths, sizes and mtimes: equal sigs, equal vaults/<id>.json
+    pub sig: String,
 }
 
 pub struct Summary {
@@ -102,37 +109,35 @@ fn kind_of(vault: &Path) -> (&'static str, String) {
     }
 }
 
-/// The titles of the last run, by "<vault path>\t<note>": (size, mtime, title), so an unchanged note is not opened again.
-type Titles = HashMap<String, (u64, i64, String)>;
-fn last_titles(dir: &Path) -> Titles {
-    let mut t = Titles::new();
-    let Ok(rd) = std::fs::read_dir(dir.join("vaults")) else { return t };
-    for e in rd.flatten() {
-        let Ok(j) = std::fs::read_to_string(e.path()).map(|s| serde_json::from_str::<serde_json::Value>(&s)) else { continue };
-        let Ok(j) = j else { continue };
-        let vp = j["path"].as_str().unwrap_or_default();
-        for n in j["items"].as_array().into_iter().flatten() {
-            if let (Some(rel), Some(title), Some(size), Some(ms)) = (n[0].as_str(), n[2].as_str(), n[3].as_u64(), n[4].as_i64()) {
-                t.insert(format!("{vp}\t{rel}"), (size, ms, title.to_string()));
-            }
-        }
-    }
-    t
+/// A note as the walk met it: (path inside the vault, bytes, mtime ms).
+type Seen = (String, u64, i64);
+
+/// What the walk counts in one vault.
+#[derive(Default)]
+struct Tally {
+    files: AtomicU64,
+    bytes: AtomicU64,
+    skipped: AtomicU64,
+    notes: Mutex<Vec<Seen>>,
 }
 
-fn read_vault(shown: &Path, real: &Path, titles: &Titles) -> Vault {
-    let (kind, origin) = kind_of(shown);
-    let mut v = Vault {
-        name: shown.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        path: shown.display().to_string(),
-        kind: kind.into(),
-        origin,
-        ..Default::default()
-    };
-    let skipped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let sk = skipped.clone();
-    let walk = ignore::WalkBuilder::new(real).hidden(false).ignore(false).git_ignore(false).git_global(false).git_exclude(false)
-        .parents(false).follow_links(false)
+/// The walk root an entry was reached from: its ancestor, as many levels up as the entry is deep.
+fn root_of(e: &ignore::DirEntry) -> Option<&Path> {
+    e.path().ancestors().nth(e.depth())
+}
+
+/// Every file of every vault, in one parallel walk with each vault as a root: a walk per vault left the biggest one
+/// (182,709 files on an M5 Mac) to a single thread. The tallies in the order of `reals`.
+fn walk(reals: &[PathBuf], threads: usize) -> Vec<Tally> {
+    let tallies: Arc<Vec<Tally>> = Arc::new(reals.iter().map(|_| Tally::default()).collect());
+    let Some((first, rest)) = reals.split_first() else { return vec![] };
+    let index: Arc<HashMap<PathBuf, usize>> = Arc::new(reals.iter().cloned().enumerate().map(|(i, p)| (p, i)).collect());
+    let mut w = ignore::WalkBuilder::new(first);
+    for p in rest {
+        w.add(p);
+    }
+    let (t, ix) = (tallies.clone(), index.clone());
+    w.hidden(false).ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false).follow_links(false).threads(threads)
         .filter_entry(move |e| {
             let n = e.file_name().to_str().unwrap_or("");
             if SKIP.contains(&n) {
@@ -140,44 +145,119 @@ fn read_vault(shown: &Path, real: &Path, titles: &Titles) -> Vault {
             }
             // a cloned repository kept inside the vault: its README and docs are not the vault's notes
             let nested = e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && e.path().join(".git").exists();
-            if nested {
-                sk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if nested && let Some(&i) = root_of(e).and_then(|r| ix.get(r)) {
+                t[i].skipped.fetch_add(1, Relaxed);
             }
             !nested
+        });
+    w.build_parallel().run(|| {
+        Box::new(|res| {
+            let Ok(e) = res else { return WalkState::Continue };
+            if !e.file_type().is_some_and(|t| t.is_file()) {
+                return WalkState::Continue;
+            }
+            let Some((real, &i)) = root_of(&e).and_then(|r| Some((r, index.get(r)?))) else { return WalkState::Continue };
+            let Ok(md) = e.metadata() else { return WalkState::Continue };
+            tallies[i].files.fetch_add(1, Relaxed);
+            tallies[i].bytes.fetch_add(md.len(), Relaxed);
+            if e.path().extension().is_some_and(|x| x == "md" || x == "markdown") {
+                let rel = e.path().strip_prefix(real).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                tallies[i].notes.lock().unwrap().push((rel, md.len(), mtime));
+            }
+            WalkState::Continue
         })
-        .build();
-    for e in walk.flatten() {
-        if !e.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let Ok(md) = e.metadata() else { continue };
-        v.files += 1;
-        v.bytes += md.len();
-        if !e.path().extension().is_some_and(|x| x == "md" || x == "markdown") {
-            continue;
-        }
-        let rel = e.path().strip_prefix(real).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let sec = section(&rel);
-        // a worktree copy shows file names only; a note unchanged since the last run keeps its title
-        let t = match titles.get(&format!("{}\t{rel}", v.path)) {
-            Some((s, m, t)) if *s == md.len() && *m == mtime => t.clone(),
-            _ if v.kind == "worktree" => stem(e.path()),
-            _ => title(e.path()),
-        };
-        *v.sections.entry(sec.clone()).or_default() += 1;
-        v.notes += 1;
-        v.newest_ms = v.newest_ms.max(mtime);
-        v.items.push((rel, sec, t, md.len(), mtime));
-    }
-    v.skipped_repos = skipped.load(std::sync::atomic::Ordering::Relaxed);
-    // newest first: what the page shows when a vault is opened
-    v.items.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
-    v
+    });
+    drop(w); // it holds the filter, and the filter a share of the tallies
+    Arc::into_inner(tallies).expect("the walk is over")
 }
 
-/// Read every vault the walk found (each real folder once, in parallel) and write OUT/meta/vaults.json and
-/// OUT/meta/vaults/<id>.json.
+/// A vault's line in vaults.json, all but its id, and its notes, newest first (what the page shows when it is opened).
+fn vault_of(shown: &Path, links: &[String], t: Tally) -> (Vault, Vec<Seen>) {
+    let (kind, origin) = kind_of(shown);
+    let mut notes = t.notes.into_inner().unwrap();
+    notes.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let mut v = Vault {
+        name: shown.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        path: shown.display().to_string(),
+        kind: kind.into(),
+        origin,
+        links: links.to_vec(),
+        files: t.files.into_inner(),
+        bytes: t.bytes.into_inner(),
+        notes: notes.len() as u64,
+        newest_ms: notes.first().map_or(0, |n| n.2.max(0)),
+        skipped_repos: t.skipped.into_inner(),
+        ..Default::default()
+    };
+    v.links.sort();
+    let mut h = blake2b_simd::Params::new().hash_length(16).to_state();
+    h.update(SIG_VERSION).update(kind.as_bytes());
+    for (rel, size, mtime) in &notes {
+        *v.sections.entry(section(rel)).or_default() += 1;
+        h.update(&(rel.len() as u64).to_le_bytes()).update(rel.as_bytes()).update(&size.to_le_bytes()).update(&mtime.to_le_bytes());
+    }
+    v.sig = h.finalize().to_hex().to_string();
+    (v, notes)
+}
+
+/// Change it when title(), section() or the shape of vaults/<id>.json changes: every vault is then written again.
+const SIG_VERSION: &[u8] = b"1";
+
+/// The end of a vault's notes file. A run stopped between two writes can leave a file that vaults.json does not
+/// describe, so whether a file is current is read from the file itself.
+fn tail(v: &Vault) -> String {
+    format!("],\"path\":{},\"sig\":\"{}\"}}", serde_json::json!(v.path), v.sig)
+}
+
+fn ends_with(p: &Path, tail: &str) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let mut end = Vec::new();
+    f.seek(SeekFrom::End(-(tail.len() as i64))).is_ok() && f.read_to_end(&mut end).is_ok() && end == tail.as_bytes()
+}
+
+/// The notes file of a vault, with every title: kept from `old`, this vault's file of the last run, where the note is
+/// unchanged, else read from the note.
+fn notes_json(v: &Vault, real: &Path, notes: Vec<Seen>, old: Option<&Path>) -> String {
+    let old: serde_json::Value = old.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let items = old["items"].as_array().filter(|_| old["path"] == v.path.as_str());
+    let titles: HashMap<&str, (u64, i64, &str)> = items.into_iter().flatten()
+        .filter_map(|n| Some((n[0].as_str()?, (n[3].as_u64()?, n[4].as_i64()?, n[2].as_str()?)))).collect();
+    let items: Vec<Note> = notes.into_iter().map(|(rel, size, mtime)| {
+        // a worktree copy shows file names only; a note unchanged since the last run keeps its title
+        let t = match titles.get(rel.as_str()) {
+            Some((s, m, t)) if *s == size && *m == mtime => t.to_string(),
+            _ if v.kind == "worktree" => stem(&real.join(&rel)),
+            _ => title(&real.join(&rel)),
+        };
+        (rel.clone(), section(&rel), t, size, mtime)
+    }).collect();
+    let items = serde_json::json!(items).to_string();
+    format!("{{\"items\":{}{}", &items[..items.len() - 1], tail(v))
+}
+
+/// `f` of every item, on `threads` threads; the results in the order of `items`.
+fn each<I: Send, T: Send>(items: Vec<I>, threads: usize, f: impl Fn(I) -> T + Sync) -> Vec<T> {
+    let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads }.min(items.len());
+    let out: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::with_capacity(items.len()));
+    let next = Mutex::new(items.into_iter().enumerate());
+    std::thread::scope(|sc| {
+        for _ in 0..n {
+            sc.spawn(|| loop {
+                let Some((i, x)) = next.lock().unwrap().next() else { break };
+                let r = f(x);
+                out.lock().unwrap().push((i, r));
+            });
+        }
+    });
+    let mut v = out.into_inner().unwrap();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// Read every vault the walk found (each real folder once) and bring OUT/meta/vaults.json and OUT/meta/vaults/<id>.json
+/// up to date, writing only the files that change.
 pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
     // real path -> (the path to show: the vault itself as the walk met it, and the ψ links that reach it). A link is a
     // `ψ` that is itself a symlink; a path that only passes through one (/var on macOS is /private/var) is not.
@@ -194,50 +274,59 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
             e.0 = Some(p);
         }
     }
-    let reals: Vec<(PathBuf, PathBuf, Vec<String>)> =
-        by_real.into_iter().map(|(real, (shown, links))| (shown.unwrap_or_else(|| real.clone()), real, links)).collect();
+    let (reals, shown): (Vec<PathBuf>, Vec<(PathBuf, Vec<String>)>) =
+        by_real.into_iter().map(|(real, (shown, links))| (real.clone(), (shown.unwrap_or(real), links))).unzip();
     let dir = out.join("meta");
-    let titles = last_titles(&dir);
-    let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads }.min(reals.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<Vault>> = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|sc| {
-        for _ in 0..n {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((shown, real, links)) = reals.get(i) else { break };
-                let mut v = read_vault(shown, real, &titles);
-                v.links = links.clone();
-                v.links.sort();
-                done.lock().unwrap().push(v);
-            });
-        }
-    });
-    let mut vaults = done.into_inner().unwrap();
+    let tallies = walk(&reals, threads);
+    let mut vaults: Vec<(Vault, PathBuf, Vec<Seen>)> = reals.into_iter().zip(shown).zip(tallies).map(|((real, (shown, links)), t)| {
+        let (v, notes) = vault_of(&shown, &links, t);
+        (v, real, notes)
+    }).collect();
     // a repo's own vaults first, then plain folders, then worktree copies; most notes first within each
     let rank = |k: &str| match k { "own" => 0, "plain" => 1, _ => 2 };
-    vaults.sort_by(|a, b| rank(&a.kind).cmp(&rank(&b.kind)).then(b.notes.cmp(&a.notes)).then_with(|| a.path.cmp(&b.path)));
-    for (i, v) in vaults.iter_mut().enumerate() {
+    vaults.sort_by(|(a, ..), (b, ..)| rank(&a.kind).cmp(&rank(&b.kind)).then(b.notes.cmp(&a.notes)).then_with(|| a.path.cmp(&b.path)));
+    for (i, (v, ..)) in vaults.iter_mut().enumerate() {
         v.id = i;
     }
-    let own: Vec<&Vault> = vaults.iter().filter(|v| v.kind != "worktree").collect();
+    let own: Vec<&Vault> = vaults.iter().map(|x| &x.0).filter(|v| v.kind != "worktree").collect();
     let s = Summary { vaults: own.len(), worktrees: vaults.len() - own.len(), notes: own.iter().map(|v| v.notes).sum(), bytes: own.iter().map(|v| v.bytes).sum() };
+    let last: serde_json::Value = std::fs::read_to_string(dir.join("vaults.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let last_id: HashMap<&str, u64> = last["vaults"].as_array().into_iter().flatten().filter_map(|v| Some((v["path"].as_str()?, v["id"].as_u64()?))).collect();
     // the notes, one file per vault: each written to a temp file and renamed over the old one, so a reader sees a whole file, never half
-    // (ids follow this run's order; files past the new count are removed afterwards, the folder is never emptied)
+    // (ids follow this run's order; files past the new count are removed afterwards, the folder is never emptied).
+    // Every body is made before the first is written: a vault whose id moved takes its notes from its old file.
     let vd = dir.join("vaults");
     let _ = std::fs::create_dir_all(&vd);
-    for v in &vaults {
-        write_atomic(&vd.join(format!("{}.json", v.id)), serde_json::json!({"path": v.path, "items": v.items}).to_string().as_bytes());
+    let n_vaults = vaults.len();
+    let made: Vec<(Vault, Option<Vec<u8>>)> = each(vaults, threads, |(v, real, notes)| {
+        let end = tail(&v);
+        if ends_with(&vd.join(format!("{}.json", v.id)), &end) {
+            return (v, None);
+        }
+        let old = last_id.get(v.path.as_str()).map(|i| vd.join(format!("{i}.json")));
+        let body = match old.as_deref().filter(|p| ends_with(p, &end)).and_then(|p| std::fs::read(p).ok()) {
+            Some(b) => b,
+            None => notes_json(&v, &real, notes, old.as_deref()).into_bytes(),
+        };
+        (v, Some(body))
+    });
+    for (v, body) in &made {
+        if let Some(b) = body {
+            write_atomic(&vd.join(format!("{}.json", v.id)), b);
+        }
     }
     for e in std::fs::read_dir(&vd).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().to_string();
-        let keep = n.strip_suffix(".json").and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| i < vaults.len());
+        let keep = n.strip_suffix(".json").and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| i < n_vaults);
         if !keep {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let body = serde_json::json!({ "built_ms": chrono::Utc::now().timestamp_millis(), "vaults": vaults });
-    write_atomic(&dir.join("vaults.json"), body.to_string().as_bytes());
+    let vaults = serde_json::json!(made.iter().map(|x| &x.0).collect::<Vec<_>>());
+    if last["vaults"] != vaults {
+        let body = serde_json::json!({ "built_ms": chrono::Utc::now().timestamp_millis(), "vaults": vaults }); // when they last changed
+        write_atomic(&dir.join("vaults.json"), body.to_string().as_bytes());
+    }
     s
 }
 
@@ -367,6 +456,83 @@ mod tests {
         assert!(note_text(&out, &note).is_some_and(|t| t.starts_with("# Lesson one")));
         assert!(note_text(&out, &v.join("memory/data.jsonl").display().to_string()).is_none(), "markdown only");
         assert!(note_text(&out, "/etc/hosts").is_none(), "only inside a vault");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// After any change, the files are what a build from nothing makes; without one, nothing is written (#97).
+    #[test]
+    fn an_update_ends_where_a_fresh_build_does() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-vault-update", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |rel: &str, text: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        for (r, n) in [("a", 4), ("b", 3), ("c", 2)] {
+            std::fs::create_dir_all(d.join(r).join(".git")).unwrap();
+            (0..n).for_each(|i| put(&format!("{r}/ψ/memory/n{i}.md"), &format!("# {r} {i}\n")));
+        }
+        put("b/ψ/learn/tool/.git/x", "");
+        put("b/ψ/data.bin", "123");
+        put("w/ψ/n.md", "# shown by its file name");
+        put("w/.git", &format!("gitdir: {}/a/.git/worktrees/w\n", d.display()));
+        std::fs::create_dir_all(d.join("empty/ψ")).unwrap();
+        let out = d.join("out");
+        let found = || -> Vec<PathBuf> { ["a", "b", "c", "w", "empty", "z"].iter().map(|r| d.join(r).join("ψ")).filter(|p| p.exists()).collect() };
+        // every file under meta, with its inode: a file written again is a new inode
+        let files = |o: &Path| -> BTreeMap<String, (serde_json::Value, u64)> {
+            use std::os::unix::fs::MetadataExt;
+            ["meta", "meta/vaults"].iter().flat_map(|s| std::fs::read_dir(o.join(s)).unwrap().flatten()).filter(|e| e.path().is_file()).map(|e| {
+                let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap();
+                j.as_object_mut().unwrap().remove("built_ms");
+                (e.path().strip_prefix(o).unwrap().display().to_string(), (j, e.metadata().unwrap().ino()))
+            }).collect()
+        };
+        // one update, the names of the files it wrote, and the same content as a build from nothing
+        let update = |what: &str| -> Vec<String> {
+            let before = if out.exists() { files(&out) } else { BTreeMap::new() };
+            index(found(), &out, 3);
+            let after = files(&out);
+            let fresh = d.join("fresh");
+            let _ = std::fs::remove_dir_all(&fresh);
+            index(found(), &fresh, 1);
+            let content = |m: &BTreeMap<String, (serde_json::Value, u64)>| m.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect::<Vec<_>>();
+            assert_eq!(content(&after), content(&files(&fresh)), "{what}");
+            after.iter().filter(|(k, v)| before.get(*k).map(|b| b.1) != Some(v.1)).map(|(k, _)| k.trim_start_matches("meta/").to_string()).collect()
+        };
+        assert_eq!(update("first build").len(), 6);
+        assert!(update("nothing changed").is_empty());
+        put("b/ψ/memory/n1.md", "# edited in place\n");
+        assert_eq!(update("a note edited"), ["vaults.json", "vaults/1.json"]);
+        put("b/ψ/data.bin", "12345");
+        assert_eq!(update("a file that is no note"), ["vaults.json"]);
+        std::fs::rename(d.join("a/ψ/memory/n0.md"), d.join("a/ψ/memory/m0.md")).unwrap();
+        assert_eq!(update("a note renamed"), ["vaults.json", "vaults/0.json"]);
+        (5..9).for_each(|i| put(&format!("c/ψ/n{i}.md"), "no heading"));
+        assert_eq!(update("ids move"), ["vaults.json", "vaults/0.json", "vaults/1.json", "vaults/2.json"]);
+        std::fs::create_dir_all(d.join("z")).unwrap();
+        std::os::unix::fs::symlink(d.join("a/ψ"), d.join("z/ψ")).unwrap();
+        assert_eq!(update("a link to a vault"), ["vaults.json"]);
+        std::fs::remove_file(out.join("meta/vaults/1.json")).unwrap();
+        assert_eq!(update("a notes file is missing"), ["vaults/1.json"]);
+        std::fs::copy(out.join("meta/vaults/0.json"), out.join("meta/vaults/1.json")).unwrap();
+        assert_eq!(update("a stopped run left another vault's notes"), ["vaults/1.json"]);
+        std::fs::remove_file(d.join("a/ψ/memory/n1.md")).unwrap();
+        std::fs::write(d.join("w/ψ/new.md"), "x").unwrap();
+        assert_eq!(update("a note deleted, one added"), ["vaults.json", "vaults/1.json", "vaults/4.json"]);
+        std::fs::remove_dir_all(d.join("b")).unwrap();
+        update("a vault is gone");
+        // an index written before the sig: the titles are kept, the files written again
+        for (name, (mut j, _)) in files(&out) {
+            j.as_object_mut().unwrap().remove("sig");
+            for v in j.get_mut("vaults").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+                v.as_object_mut().unwrap().remove("sig");
+            }
+            std::fs::write(out.join(name), j.to_string()).unwrap();
+        }
+        assert_eq!(update("an index without sigs").len(), 5);
+        assert!(update("and then nothing").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
