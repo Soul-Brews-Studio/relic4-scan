@@ -389,12 +389,13 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
 /// States written before #106 hold the file-format number of omp's `session` line as the version. An unchanged file is not
 /// read again, and one read from its start is a copy to the ledger, so those files are asked for their version here. Once:
 /// no agent's own version is a bare number, and what is found (or nothing) replaces it. A file that cannot be read waits.
+/// Any line with a version is asked, not only omp's: a number on a later line had also replaced a version written as a string.
 fn reread_versions(st: &mut HashMap<String, state::FileState>) {
-    let runtime = memchr::memmem::Finder::new("\"runtime\"");
+    let version = memchr::memmem::Finder::new("\"version\"");
     for (p, s) in st.iter_mut().filter(|(_, s)| s.ctx.meta.version.parse::<u64>().is_ok()) {
         let mut m = engine::SessMeta::default();
         let read = parse::each_line(p, 0, 8 << 20, &Default::default(), &mut |line: &[u8]| {
-            if runtime.find(line).is_some() && let Some(serde_json::Value::Object(r)) = engine::parse(line) {
+            if version.find(line).is_some() && let Some(serde_json::Value::Object(r)) = engine::parse(line) {
                 m.take(engine::sess_meta_of(&r));
             }
             true
@@ -499,8 +500,9 @@ mod tests {
         let line = |w: &str, more: &str| format!(r#"{{"type":"message","timestamp":"2026-07-01T00:00:01.000Z","message":{{"role":"user","content":"{w}"}}{more}}}"#) + "\n";
         let file = |n: u32| dir.join(format!("2026-07-01T00-00-00-000Z_0b867d73-405b-4b03-8c46-aee7648f1bd{n}.jsonl"));
         let (old, new) = (r#","runtime":{"version":"18.12.3"}"#, r#","runtime":{"version":"19.2.1"}"#);
-        // unchanged, grown by a line without a version, and one that never names a version
-        for (n, body) in [(1, line("a", old) + &line("b", new)), (2, line("c", new)), (3, line("d", ""))] {
+        // unchanged, grown by a line without a version, one that never names a version, and a string before a number
+        let string = line("f", r#","version":"7.1""#) + &line("g", r#","version":3"#);
+        for (n, body) in [(1, line("a", old) + &line("b", new)), (2, line("c", new)), (3, line("d", "")), (4, string)] {
             std::fs::write(file(n), format!("{session}\n{body}")).unwrap();
         }
         run_inner(args(&root, &out, false), None, false);
@@ -511,13 +513,13 @@ mod tests {
 
         let versions = || {
             let st = state::load(&out);
-            [1, 2, 3].map(|n| st[&file(n).display().to_string()].ctx.meta.version.clone())
+            [1, 2, 3, 4].map(|n| st[&file(n).display().to_string()].ctx.meta.version.clone())
         };
         run_inner(args(&root, &out, true), None, false);
-        assert_eq!(versions(), ["3", "3", "3"], "a check writes nothing");
+        assert_eq!(versions(), ["3", "3", "3", "3"], "a check writes nothing");
         let r = run_inner(args(&root, &out, false), None, false);
-        assert_eq!((r.unchanged, r.grown, r.rewritten, r.new), (2, 1, 0, 0), "no file is indexed again for it");
-        assert_eq!(versions(), ["19.2.1", "19.2.1", ""]);
+        assert_eq!((r.unchanged, r.grown, r.rewritten, r.new), (3, 1, 0, 0), "no file is indexed again for it");
+        assert_eq!(versions(), ["19.2.1", "19.2.1", "", "7.1"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
