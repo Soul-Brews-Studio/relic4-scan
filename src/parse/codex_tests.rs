@@ -1,0 +1,197 @@
+use super::tests::{month_rows, tmp};
+use super::*;
+
+fn line(typ: &str, at: usize, payload: &str) -> String {
+    format!(r#"{{"timestamp":"2026-07-06T02:00:{at:02}.000Z","type":"{typ}","payload":{payload}}}"#) + "\n"
+}
+
+fn usage(n: i64) -> String {
+    format!(r#"{{"input_tokens":{},"cached_input_tokens":{},"cache_write_input_tokens":{n},"output_tokens":{n},"reasoning_output_tokens":1,"total_tokens":{}}}"#, 111 * n, 100 * n, 112 * n)
+}
+
+fn record(at: usize, id: &str, n: i64) -> String {
+    line("token_usage_record", at, &format!(r#"{{"response_id":"{id}","usage":{}}}"#, usage(n)))
+}
+
+fn count(at: usize, total: i64, n: i64) -> String {
+    line("event_msg", at, &format!(r#"{{"type":"token_count","info":{{"total_token_usage":{},"last_token_usage":{}}}}}"#, usage(total), usage(n)))
+}
+
+/// A session of four responses (1, 2, 4 and 8 output tokens) and an interrupted one; `rec`: with token_usage_record lines.
+fn rollout(rec: bool) -> Vec<String> {
+    let say = |at, t: &str| line("response_item", at, &format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{t}"}}]}}"#));
+    let ask = |at, t: &str| line("response_item", at, &format!(r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{t}"}}]}}"#));
+    let think = |at, t: &str| line("response_item", at, &format!(r#"{{"type":"reasoning","summary":[{{"type":"summary_text","text":"{t}"}}]}}"#));
+    let call = |at, id: &str| line("response_item", at, &format!(r#"{{"type":"function_call","call_id":"{id}","name":"shell","arguments":"{{}}"}}"#));
+    let got = |at, id: &str| line("response_item", at, &format!(r#"{{"type":"function_call_output","call_id":"{id}","output":"ok {id}"}}"#));
+    let turn = |at, m: &str| line("event_msg", at, r#"{"type":"task_started"}"#) + &line("turn_context", at, &format!(r#"{{"model":"{m}"}}"#));
+    let r = |at, id: &str, n| if rec { record(at, id, n) } else { String::new() };
+    let null = |at| line("event_msg", at, r#"{"type":"token_count","info":null}"#);
+    let all = [
+        line("session_meta", 0, r#"{"id":"x1","cwd":"/work/shop"}"#), turn(1, "gpt-a"), ask(2, "go"),
+        think(3, "plan"), say(4, "one"), call(5, "c1"), r(6, "resp_1", 1), count(6, 1, 1), got(7, "c1"),
+        // a rate-limit update between a response's rows: the same total again, or none
+        call(8, "c2"), count(9, 1, 1), null(9), "{torn\n".into(), got(10, "c2"), call(11, "c3"), r(12, "resp_2", 2), count(12, 3, 2), got(13, "c3"),
+        count(14, 3, 2), say(15, "interrupted"), line("event_msg", 16, r#"{"type":"turn_aborted"}"#),
+        turn(17, "gpt-b"), ask(18, "again"), count(19, 3, 2), say(20, "three"), r(21, "resp_3", 4), count(21, 7, 4),
+        say(22, "four"), r(23, "resp_4", 8), count(23, 15, 8),
+    ];
+    all.concat().split_inclusive('\n').map(String::from).collect()
+}
+
+/// One run over files, each from its ctx, into `out`: parse_file and the merge, as parse::run does.
+fn index(files: &[(&Path, &Ctx)], out: &Path, chunk: usize) -> Vec<Ctx> {
+    let parts = out.join("_parts");
+    let _ = fs::remove_dir_all(&parts);
+    fs::create_dir_all(&parts).unwrap();
+    let mut sp = Spiller { dir: parts.clone(), tid: 0, n: 0, buf: HashMap::new() };
+    let ctxs = files.iter().map(|(p, c)| parse_file_chunked(p.to_str().unwrap(), c, false, &Stats::default(), &mut |r| sp.push(r), chunk).unwrap()).collect();
+    sp.flush();
+    if parts.join("2026-07").exists() {
+        merge_month(&parts, "2026-07", out, "t@x");
+    }
+    assert!(!parts.join("undated").exists());
+    ctxs
+}
+
+fn rows(out: &Path) -> Vec<String> {
+    month_rows(&out.join("2026-07.parquet"))
+}
+
+/// text or call id, model, msg_id, [out, in, cache read, cache write] of the rows the model wrote
+fn told(out: &Path) -> Vec<(String, String, String, String)> {
+    rows(out).iter().map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).filter(|c| !c[18].is_empty())
+        .map(|c| (if c[9].is_empty() { c[11].clone() } else { c[9].clone() }, c[18].clone(), c[19].clone(), c[20..24].join(","))).collect()
+}
+
+#[test]
+fn a_response_is_counted_once_from_either_source() {
+    let d = tmp("codex-told");
+    for rec in [true, false] {
+        let l = rollout(rec);
+        let p = d.join(format!("rollout-{rec}.jsonl"));
+        fs::write(&p, l.concat()).unwrap();
+        let out = d.join(format!("out-{rec}"));
+        index(&[(&p, &Ctx::default())], &out, 1 << 20);
+        // the token_count that ends response n: the one with that total, first time
+        let ids: Vec<String> = [(1, "resp_1"), (3, "resp_2"), (7, "resp_3"), (15, "resp_4")].iter().map(|(total, id)| {
+            let start = format!(r#""info":{{"total_token_usage":{}"#, usage(*total));
+            let own = l.iter().find(|x| x.contains(&start)).unwrap();
+            if rec { id.to_string() } else { format!("tc_{:016x}", engine::key(own.trim_end().as_bytes())) }
+        }).collect();
+        let t = |a: &str, m: &str, id: &str, n: &str| (a.to_string(), m.to_string(), id.to_string(), n.to_string());
+        assert_eq!(told(&out), vec![
+            t("plan", "gpt-a", &ids[0], "1,10,100,1"), t("one", "gpt-a", &ids[0], ",,,"), t("c1", "gpt-a", &ids[0], ",,,"),
+            t("c2", "gpt-a", &ids[1], "2,20,200,2"), t("c3", "gpt-a", &ids[1], ",,,"),
+            t("interrupted", "gpt-a", "", ",,,"), t("three", "gpt-b", &ids[2], "4,40,400,4"), t("four", "gpt-b", &ids[3], "8,80,800,8"),
+        ], "records: {rec}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_run_that_ends_anywhere_and_goes_on_equals_a_cold_one() {
+    let d = tmp("codex-cut");
+    for rec in [true, false] {
+        let l = rollout(rec);
+        let p = d.join(format!("rollout-{rec}.jsonl"));
+        fs::write(&p, l.concat()).unwrap();
+        let cold = d.join(format!("cold-{rec}"));
+        let end = index(&[(&p, &Ctx::default())], &cold, 1 << 20).remove(0);
+        let want = rows(&cold);
+        for chunk in [1, 7, 333] {
+            let o = d.join(format!("chunk-{rec}-{chunk}"));
+            index(&[(&p, &Ctx::default())], &o, chunk);
+            assert_eq!(rows(&o), want, "records {rec}, chunk {chunk}");
+        }
+        // every cut, and a second one 1, 2 and 5 lines on: three runs over the growing file
+        for a in 1..l.len() {
+            for b in [1, 2, 5].map(|n| (a + n).min(l.len())) {
+                let o = d.join(format!("cut-{rec}-{a}-{b}"));
+                let mut ctx = Ctx::default();
+                for n in [a, b, l.len()] {
+                    fs::write(&p, l[..n].concat()).unwrap();
+                    ctx = index(&[(&p, &ctx)], &o, 1 << 20).remove(0);
+                }
+                assert_eq!(rows(&o), want, "records {rec}, cut after lines {a} and {b}");
+                assert_eq!(format!("{ctx:?}"), format!("{end:?}"), "the rows read again are not counted or chained again");
+                let _ = fs::remove_dir_all(&o);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rows_read_again_go_out_only_with_their_tokens() {
+    let d = tmp("codex-again");
+    let l = rollout(true);
+    let p = d.join("rollout-x.jsonl");
+    let from = l.iter().position(|x| x.contains(r#""one""#)).unwrap() + 1; // after two rows of the first response
+    let next = |n: usize| {
+        fs::write(&p, l[..from].concat()).unwrap();
+        let c = parse_file(p.to_str().unwrap(), &Ctx::default(), false, &Stats::default(), &mut |_| {}).unwrap();
+        fs::write(&p, l[..n].concat()).unwrap();
+        let (st, mut v) = (Stats::default(), vec![]);
+        parse_file(p.to_str().unwrap(), &c, false, &st, &mut |r| v.push((r.line, r.msg_id))).unwrap();
+        assert_eq!(st.lines.load(Ordering::Relaxed), (n - from) as u64);
+        v
+    };
+    assert_eq!(next(from + 1), vec![(from as i64 + 1, None)], "no token line yet: only the new row");
+    let id = || Some("resp_1".to_string());
+    assert_eq!(next(from + 2), (from as i64 - 1..=from as i64 + 1).map(|n| (n, id())).collect::<Vec<_>>());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_copy_lends_its_tokens_whatever_the_order() {
+    let d = tmp("codex-lend");
+    let l = rollout(false);
+    // a: cut before the first token line. b: whole. c: whole, and its token lines were written at another time
+    let cut = l.iter().position(|x| x.contains("token_count")).unwrap();
+    let files = [("a", l[..cut].concat()), ("b", l.concat()),
+                 ("c", l.iter().map(|x| if x.contains("token_count") { x.replace(".000Z", ".005Z") } else { x.clone() }).collect())];
+    let p: Vec<PathBuf> = files.iter().map(|(n, text)| {
+        let p = d.join(format!("rollout-{n}.jsonl"));
+        fs::write(&p, text).unwrap();
+        p
+    }).collect();
+    let new = Ctx::default();
+    let cold = d.join("cold");
+    index(&[(&p[0], &new), (&p[1], &new), (&p[2], &new)], &cold, 1 << 20);
+    let want = rows(&cold);
+    assert_eq!(told(&cold).iter().filter(|t| t.3 != ",,,").map(|t| t.3.as_str()).collect::<Vec<_>>(), ["1,10,100,1", "2,20,200,2", "4,40,400,4", "8,80,800,8"]);
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let o = d.join(format!("{order:?}"));
+        for i in order {
+            index(&[(&p[i], &new)], &o, 1 << 20);
+        }
+        assert_eq!(rows(&o), want, "{order:?}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_file_that_changes_its_source_and_odd_usage() {
+    let d = tmp("codex-odd");
+    let p = d.join("rollout-x.jsonl");
+    let say = |at: usize| line("response_item", at, &format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"m{at}"}}]}}"#));
+    let bare = |at, u: &str| line("event_msg", at, &format!(r#"{{"type":"token_count","info":{{"total_token_usage":{{"at":{at}}},"last_token_usage":{u}}}}}"#));
+    fs::write(&p, [
+        say(1), bare(2, r#"{"input_tokens":5,"output_tokens":2}"#), // an old version: no cache fields
+        say(3), bare(4, r#"{"input_tokens":5,"cached_input_tokens":9,"output_tokens":3}"#), // never below 0
+        say(5), record(6, "resp_1", 1), say(7), count(8, 1, 1), // a row between a record and its token_count: not that response's
+        record(9, "resp_2", 2), count(10, 3, 2), say(11),
+    ].concat()).unwrap();
+    let out = d.join("out");
+    index(&[(&p, &Ctx::default())], &out, 1 << 20);
+    let t: Vec<(String, bool, String)> = told_all(&out);
+    let e = |a: &str, id: bool, n: &str| (a.to_string(), id, n.to_string());
+    assert_eq!(t, vec![e("m1", true, "2,5,,"), e("m3", true, "3,0,9,"), e("m5", true, "1,10,100,1"), e("m7", true, "2,20,200,2"), e("m11", false, ",,,")]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// As told, for a file that names no model.
+fn told_all(out: &Path) -> Vec<(String, bool, String)> {
+    rows(out).iter().map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).map(|c| (c[9].clone(), !c[19].is_empty(), c[20..24].join(","))).collect()
+}

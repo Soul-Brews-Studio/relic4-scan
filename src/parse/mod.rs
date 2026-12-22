@@ -4,6 +4,7 @@
 //!   per file: the bytes jt would send (complete lines; a last line without "\n" only if it is JSON;
 //!             --jt-compat: stop at a line longer than jt's 8 MB chunk, as jt does)
 //!   per line: store.parse_chunk exactly (engine.rs) -> event rows (text, thinking) + tool rows + one source
+//!             Codex: a response's rows wait for its token line (codex.rs)
 //!   per thread, per month: raw rows buffered, spilled to parts/<month>/t<thread>-<n>.arrow (copies kept)
 //!   merge, per month: fold (s, h, idx) -> first copy by (file, line); sources = one per (h, agent, file),
 //!             first line; machines = distinct agents; sorted by (ts, s, h, idx) -> out/<month>.parquet
@@ -192,6 +193,31 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let (mut nline, mut session, mut last) = (ctx.lines, ctx.session.clone(), ctx.last_ms);
     let (mut first, mut chain, mut turn) = (ctx.first, ctx.chain, ctx.model.clone());
     let mut smeta = ctx.meta.clone();
+    // Codex: the rows of a response wait for its token line (codex.rs)
+    let codex = eng == "codex";
+    let mut held = codex::Held::default();
+    if codex && ctx.offset > 0 && !path.ends_with(".zst")
+        && let Some((buf, h)) = codex::look_back(path, ctx.offset) {
+        held = h;
+        // lines an earlier run read: only the rows still waiting are made again; the ledger, the counts and the
+        // session's facts have them already
+        let old = split_lines(&buf);
+        let before = nline - old.len() as i64;
+        let mut when = None;
+        for (at, line) in (before + 1..).zip(old) {
+            let Some(serde_json::Value::Object(r)) = engine::parse(line) else { continue };
+            if let Some(m) = codex::mark_of(&r) {
+                held.mark(m, line, emit);
+            }
+            if let Some(m) = engine::turn_model(&r) {
+                turn = m;
+            }
+            let x = engine::extract(&r);
+            when = x.ts.or(when);
+            let p = At { eng, file: &file, line: at, h: engine::key(line), ts: when, session: &session, turn: &turn };
+            rows_of(line, &r, x, &p, &mut |raw, wait| if wait { held.push(raw, true) });
+        }
+    }
     // read a chunk, parse up to its last "\n", carry the rest into the next chunk; at the end of the file the rest
     // is cut as a whole-file read would cut it (complete()), so the rows are the same for any chunk size
     let used = each_line(path, ctx.offset, want, &st.bytes, &mut |line: &[u8]| {
@@ -219,6 +245,9 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         if x.role == "user" && x.text.contains("<channel source=\"") {
             smeta.take(engine::channel_of(&x.text));
         }
+        if codex && let Some(m) = codex::mark_of(&r) {
+            held.mark(m, line, emit);
+        }
         if let Some(m) = engine::turn_model(&r) {
             turn = m;
         }
@@ -231,51 +260,11 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         } else if last.is_some() {
             ts = last; // a line without its own time takes the file's last one
         }
-        let trs: Vec<Tool> = engine::extract_tools(line, &r);
-        let think = engine::thinking_of(line, &r);
-        if x.text.is_empty() && think.is_none() && trs.is_empty() {
-            return true;
-        }
-        let stp = engine::stamp(ts);
-        let sid = if x.sess.is_empty() { session.clone() } else { x.sess.clone() };
-        let u = engine::usage_of(&r);
-        let model = if !u.model.is_empty() { Some(u.model) } else if !turn.is_empty() { Some(turn.clone()) } else { None };
-        let (msg_id, out_tokens) = ((!u.msg_id.is_empty()).then_some(u.msg_id), u.out_tokens);
-        let (in_tokens, cache_read, cache_write) = (u.in_tokens, u.cache_read, u.cache_write);
-        // what the model wrote: assistant text, thinking, tool calls (not the user's text, not tool results)
-        let by_model = |s: &str, role: &str| s == "thinking" || s == "call" || role == "assistant";
-        // a thinking row is kept even with empty text: the model thought, only the text was not saved
-        let think_text = think.clone().unwrap_or_default();
-        for (s, body) in [("text", &x.text), ("thinking", &think_text)] {
-            if body.is_empty() && !(s == "thinking" && think.is_some()) {
-                continue;
-            }
-            let (clean, kinds) = engine::redact(body);
-            emit(Raw {
-                month: stp.month.clone(), s, h, idx: 0, engine: eng,
-                role: Some(if s == "thinking" { "thinking".into() } else { x.role.clone() }), typ: Some(x.typ.clone()),
-                sid: sid.clone(), ts: stp.ts.clone(), ts_th: stp.ts_th.clone(), text: Some(clean), kind: None, call_id: None,
-                name: None, body: None, err: None, red: (!kinds.is_empty()).then_some(kinds),
-                model: by_model(s, &x.role).then(|| model.clone()).flatten(), msg_id: by_model(s, &x.role).then(|| msg_id.clone()).flatten(),
-                out_tokens: by_model(s, &x.role).then_some(out_tokens).flatten(),
-                in_tokens: by_model(s, &x.role).then_some(in_tokens).flatten(), cache_read: by_model(s, &x.role).then_some(cache_read).flatten(),
-                cache_write: by_model(s, &x.role).then_some(cache_write).flatten(), file: file.clone(), line: nline,
-            });
-        }
-        for (idx, t) in trs.into_iter().enumerate() {
-            let (clean, kinds) = engine::redact(&t.body);
-            emit(Raw {
-                month: stp.month.clone(), s: "tools", h, idx: idx as i64, engine: eng, role: None, typ: None,
-                sid: sid.clone(), ts: stp.ts.clone(), ts_th: stp.ts_th.clone(), text: None, kind: Some(t.kind),
-                call_id: Some(t.call_id), name: (!t.name.is_empty()).then_some(t.name), body: Some(clean), err: Some(t.err),
-                red: (!kinds.is_empty()).then_some(kinds), model: by_model(t.kind, "").then(|| model.clone()).flatten(),
-                msg_id: by_model(t.kind, "").then(|| msg_id.clone()).flatten(), out_tokens: by_model(t.kind, "").then_some(out_tokens).flatten(),
-                in_tokens: by_model(t.kind, "").then_some(in_tokens).flatten(), cache_read: by_model(t.kind, "").then_some(cache_read).flatten(),
-                cache_write: by_model(t.kind, "").then_some(cache_write).flatten(), file: file.clone(), line: nline,
-            });
-        }
+        let p = At { eng, file: &file, line: nline, h, ts, session: &session, turn: &turn };
+        rows_of(line, &r, x, &p, &mut |raw, wait| if codex && wait { held.push(raw, false) } else { emit(raw) });
         true
     })?;
+    held.flush(None, emit); // the last response has no token line yet: the next run looks back for these rows
     st.lines.fetch_add((nline - ctx.lines) as u64, Ordering::Relaxed);
     st.files.fetch_add(1, Ordering::Relaxed);
     // an archived (.zst) rollout was read whole: its offset is its size on disk, so an unchanged file is "unchanged"
@@ -283,6 +272,71 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     Some(Ctx { offset, lines: nline, session, last_ms: last, first, chain, model: turn, meta: smeta })
 }
 
+/// Where a line stands: what its rows take from the file and from the lines before it.
+struct At<'a> {
+    eng: &'static str,
+    file: &'a Arc<str>,
+    line: i64,
+    h: i64,
+    ts: Option<i64>,
+    session: &'a str,
+    turn: &'a str, // Codex: the model of the turn
+}
+
+/// The rows of one line. `emit` is also told whether the row waits for a Codex token line: the model wrote it, as a
+/// response_item (whose line never says its response or tokens).
+fn rows_of(line: &[u8], r: &serde_json::Map<String, serde_json::Value>, x: engine::Extract, p: &At, emit: &mut dyn FnMut(Raw, bool)) {
+    let trs: Vec<Tool> = engine::extract_tools(line, r);
+    let think = engine::thinking_of(line, r);
+    if x.text.is_empty() && think.is_none() && trs.is_empty() {
+        return;
+    }
+    let stp = engine::stamp(p.ts);
+    let sid = if x.sess.is_empty() { p.session.to_string() } else { x.sess.clone() };
+    let u = engine::usage_of(r);
+    let model = if !u.model.is_empty() { Some(u.model) } else if !p.turn.is_empty() { Some(p.turn.to_string()) } else { None };
+    let (msg_id, out_tokens) = ((!u.msg_id.is_empty()).then_some(u.msg_id), u.out_tokens);
+    let (in_tokens, cache_read, cache_write) = (u.in_tokens, u.cache_read, u.cache_write);
+    // what the model wrote: assistant text, thinking, tool calls (not the user's text, not tool results)
+    let by_model = |s: &str, role: &str| s == "thinking" || s == "call" || role == "assistant";
+    let item = x.typ == "response_item";
+    // a thinking row is kept even with empty text: the model thought, only the text was not saved
+    let think_text = think.clone().unwrap_or_default();
+    for (s, body) in [("text", &x.text), ("thinking", &think_text)] {
+        if body.is_empty() && !(s == "thinking" && think.is_some()) {
+            continue;
+        }
+        let (clean, kinds) = engine::redact(body);
+        let wait = item && by_model(s, &x.role);
+        emit(Raw {
+            month: stp.month.clone(), s, h: p.h, idx: 0, engine: p.eng,
+            role: Some(if s == "thinking" { "thinking".into() } else { x.role.clone() }), typ: Some(x.typ.clone()),
+            sid: sid.clone(), ts: stp.ts.clone(), ts_th: stp.ts_th.clone(), text: Some(clean), kind: None, call_id: None,
+            name: None, body: None, err: None, red: (!kinds.is_empty()).then_some(kinds),
+            model: by_model(s, &x.role).then(|| model.clone()).flatten(), msg_id: by_model(s, &x.role).then(|| msg_id.clone()).flatten(),
+            out_tokens: by_model(s, &x.role).then_some(out_tokens).flatten(),
+            in_tokens: by_model(s, &x.role).then_some(in_tokens).flatten(), cache_read: by_model(s, &x.role).then_some(cache_read).flatten(),
+            cache_write: by_model(s, &x.role).then_some(cache_write).flatten(), file: p.file.clone(), line: p.line,
+        }, wait);
+    }
+    for (idx, t) in trs.into_iter().enumerate() {
+        let (clean, kinds) = engine::redact(&t.body);
+        let wait = item && by_model(t.kind, "");
+        emit(Raw {
+            month: stp.month.clone(), s: "tools", h: p.h, idx: idx as i64, engine: p.eng, role: None, typ: None,
+            sid: sid.clone(), ts: stp.ts.clone(), ts_th: stp.ts_th.clone(), text: None, kind: Some(t.kind),
+            call_id: Some(t.call_id), name: (!t.name.is_empty()).then_some(t.name), body: Some(clean), err: Some(t.err),
+            red: (!kinds.is_empty()).then_some(kinds), model: by_model(t.kind, "").then(|| model.clone()).flatten(),
+            msg_id: by_model(t.kind, "").then(|| msg_id.clone()).flatten(), out_tokens: by_model(t.kind, "").then_some(out_tokens).flatten(),
+            in_tokens: by_model(t.kind, "").then_some(in_tokens).flatten(), cache_read: by_model(t.kind, "").then_some(cache_read).flatten(),
+            cache_write: by_model(t.kind, "").then_some(cache_write).flatten(), file: p.file.clone(), line: p.line,
+        }, wait);
+    }
+}
+
+mod codex;
+#[cfg(test)]
+mod codex_tests;
 pub(crate) mod merge;
 mod parts;
 #[cfg(test)]

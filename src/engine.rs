@@ -163,7 +163,7 @@ pub fn extract(r: &Map<String, Value>) -> Extract {
 
 /// Which model answered, and the API response a line belongs to. Claude Code and omp/pi write them on the assistant
 /// message: Claude `model`, `id`, `usage.output_tokens` (repeated on every content-block line of one response); omp
-/// `model`, `responseId`, `usage.output`. Codex writes no model on its messages: see turn_model.
+/// `model`, `responseId`, `usage.output`. Codex writes neither on its messages: see turn_model and parse/codex.rs.
 #[derive(Default, Debug, PartialEq)]
 pub struct Usage {
     pub model: String,

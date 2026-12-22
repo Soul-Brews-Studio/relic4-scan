@@ -15,7 +15,7 @@ relic-scan ops          # what the chain is doing; says "manual (no loop)" when 
 duckdb -c "select count(*) from '~/.relic-scan/*.parquet'"
 ```
 Query columns: AGENTS.md ("Query the index"). Since alpha.753 `meta/sessions.parquet` has `models`, `model_msgs`, `in_tokens`, `out_tokens`,
-`cache_read_tokens`, `cache_write_tokens` (Claude Code and omp; Codex has the model but no tokens; months indexed before it read NULL).
+`cache_read_tokens`, `cache_write_tokens` (Claude Code, omp and, since #107, Codex; months indexed before it read NULL).
 
 ## Nothing runs by itself (since 2026-10-26)
 - A pass is run by hand: m5 `relic5 import`, mba and white `~/.local/bin/relic-chain`. Never `relic-chain` on m5. (docs/MANUAL.md)

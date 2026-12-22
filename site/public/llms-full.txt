@@ -157,7 +157,7 @@ With DuckDB, Polars or pandas over ~/.relic-scan, starting with a count of every
 
 ### Can it tell me which model answered and how many tokens it used?
 
-Yes. Each response's model and its input, output and cache tokens are in the month files, and every session in meta/sessions.parquet lists its models and its token sums. Claude Code and OMP record them; Codex has the model but no token counts.
+Yes. Each response's model and its input, output and cache tokens are in the month files, and every session in meta/sessions.parquet lists its models and its token sums. Claude Code, Codex and OMP record them.
 
 ### Is it free and open source?
 
