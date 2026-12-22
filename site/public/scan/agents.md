@@ -82,8 +82,8 @@ response they belong to (Claude `message.id`, omp `responseId`): one response is
 once and `count(distinct msg_id)` counts API calls. Codex writes a response's id and tokens on a line after its rows
 (`token_usage_record`); an older Codex writes only a `token_count`, and `msg_id` is then `tc_` and that line's hash, not an API
 id. A Codex token line with no row of its response before it (a response of which nothing was saved; every response of
-Codex 0.39, which wrote the line first) has a row of its own: `role = 'thinking'`, empty `text`, `type` `event_msg` or
-`token_usage_record`. Codex counts cached tokens in its input; `in_tokens` leaves them out for every agent. An interrupted Codex response, and
+Codex 0.39, which wrote the line first) has a row of its own: `role = 'thinking'`, empty `text`, `type` `event_msg`.
+The response that compacts a Codex session is not counted: Codex leaves it out of its own total. Codex counts cached tokens in its input; `in_tokens` leaves them out for every agent. An interrupted Codex response, and
 the parent's turn copied into a forked subagent's file, have a model but no `msg_id` or tokens. User text and tool results
 have none of the three.
 

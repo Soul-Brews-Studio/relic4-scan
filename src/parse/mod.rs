@@ -201,8 +201,14 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let codex = eng == "codex";
     let mut held = codex::Held::default();
     if codex && ctx.offset > 0 && !path.ends_with(".zst")
-        && let Some((buf, h)) = codex::look_back(path, ctx.offset) {
+        && let Some((head, buf, h)) = codex::look_back(path, ctx.offset) {
         held = h;
+        // did a row wait for the record these lines begin with?
+        for line in split_lines(&head) {
+            let Some(serde_json::Value::Object(r)) = engine::parse(line) else { continue };
+            let p = At { eng, file: &file, line: 0, h: 0, ts: None, session: &session, turn: &turn };
+            rows_of(line, &r, engine::extract(&r), &p, &mut |_, wait| if wait { held.waited() });
+        }
         // lines an earlier run read: only the rows still waiting are made again; the ledger, the counts and the
         // session's facts have them already
         let old = split_lines(&buf);

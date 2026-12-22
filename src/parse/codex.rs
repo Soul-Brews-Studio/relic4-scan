@@ -3,9 +3,11 @@
 //! the model wrote wait here until that line comes, then all of them get its msg_id and tokens (the merge keeps the
 //! tokens on one row per msg_id, as for Claude).
 //!
-//! A token line that finds no row waiting gets a row of its own (`alone`), so the session's sums still equal the file's
+//! A token_count that finds no row waiting gets a row of its own (`alone`), so the session's sums still equal the file's
 //! total: a response whose output was not saved (an empty answer), and every response of Codex 0.39 and thereabouts,
-//! which wrote the token_count before the response's rows and a turn_context between two responses.
+//! which wrote the token_count before the response's rows and a turn_context between two responses. A record without
+//! rows gets that row only when its token_count comes: the response that compacts a session has a record and no
+//! token_count, and Codex leaves it out of its total, so it is left out here too.
 
 use serde_json::{Map, Value};
 
@@ -70,41 +72,54 @@ pub(super) struct Held {
     total: Option<Value>,
     /// the record whose token_count is still to come: that one is the same response
     twin: Option<Cost>,
+    /// that record's response, if no row was waiting for it
+    alone: Option<(String, Cost)>,
+    /// look_back starts at a record, and a row did wait for it (an earlier run gave it the record's tokens)
+    head: bool,
 }
 
 impl Held {
+    /// Of the lines before the record look_back starts at, one gave a row that waited for it.
+    pub(super) fn waited(&mut self) {
+        self.head = true;
+    }
+
     pub(super) fn push(&mut self, r: Raw, old: bool) {
         self.rows.push((r, old));
     }
 
-    /// Returns the response the line tells the cost of, if no row was waiting for it: `alone` makes its row.
+    /// Returns the response a token_count tells the cost of, if no row was waiting for it: `alone` makes its row.
     pub(super) fn mark(&mut self, m: Mark, line: &[u8], emit: &mut dyn FnMut(Raw)) -> Option<(String, Cost)> {
-        let usage = match m {
+        let head = std::mem::take(&mut self.head);
+        match m {
             Mark::Turn => {
                 self.flush(None, emit);
-                self.twin = None; // nothing from before the turn is waited for: look_back may start here
-                return None;
+                (self.twin, self.alone) = (None, None); // nothing from before the turn is waited for
+                None
             }
             Mark::Record(id, c) => {
+                self.alone = (self.rows.is_empty() && !head).then(|| (id.clone(), c));
+                self.flush(Some((id, c)), emit);
                 self.twin = Some(c);
-                (id, c)
+                None
             }
             Mark::Count(total, c) => {
                 if self.total.as_ref() == Some(&total) {
                     return None;
                 }
                 self.total = Some(total);
+                let alone = self.alone.take();
                 if self.twin.take() == Some(c) {
-                    return None;
+                    return alone;
                 }
                 // it names no response: its own hash is the id, the same in every copy of the file (without the
                 // line's end, which a last line may not have yet)
-                (format!("tc_{:016x}", engine::key(line.trim_ascii_end())), c)
+                let usage = (format!("tc_{:016x}", engine::key(line.trim_ascii_end())), c);
+                let none = self.rows.is_empty();
+                self.flush(Some(usage.clone()), emit);
+                none.then_some(usage)
             }
-        };
-        let none = self.rows.is_empty();
-        self.flush(Some(usage.clone()), emit);
-        none.then_some(usage)
+        }
     }
 
     /// Let the rows go: with their response's id and tokens, or without (a turn or the file ends first).
@@ -122,7 +137,7 @@ impl Held {
 }
 
 /// The row of a response that has no other: a thinking row without text (the model worked, nothing of it was saved), with
-/// the token line's own type, hash and time. It carries the response's id and tokens.
+/// its token_count's type, hash and time. It carries the response's id and tokens.
 pub(super) fn alone(p: &At, typ: &str, (id, c): (String, Cost)) -> Raw {
     let stp = engine::stamp(p.ts);
     Raw {
@@ -140,9 +155,9 @@ const BACK: u64 = if cfg!(test) { 256 } else { 1 << 20 }; // small in tests: the
 const BACK_MAX: u64 = 16 << 20;
 
 /// A run may end between a response and its token line. For the next one, which reads on from `end`: the lines before
-/// `end` from the last mark on, and a Held that knows the total before them; feeding it those lines gives the state a
+/// `end` from the last mark on (and, before a record, those from the mark before it), and a Held that knows the total before them; feeding it those lines gives the state a
 /// read from the start would have here.
-pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Held)> {
+pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Vec<u8>, Held)> {
     use std::io::{Seek, SeekFrom};
     let mut want = BACK;
     let mut f = fs::File::open(path).ok()?;
@@ -157,8 +172,14 @@ pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Held)> {
             return None;
         }
         // the last mark and the total before it: sure once a total was seen (the first one may repeat one before the
-        // window), or when the file starts here. As in Held::mark, a record's own token_count is no mark
+        // window), or when the file starts here. As in Held::mark, a record's own token_count is no mark.
+        // When the last mark is a record, the lines from the mark before it are wanted too (`head`): whether a row
+        // waited for the record decides what its token_count does
         let (mut at, mut before, mut sure, mut total, mut twin) = (pos, None, from == 0, None, None);
+        // `prev`: the mark before the last, and is it one for sure (a token_count is, once a total was seen before it)
+        let (mut prev, mut prev_sure, mut at_sure, mut record) = (pos, from == 0, from == 0, false);
+        // a token_count that is the first of these lines in the window may be the one of a record before the window
+        let mut lead = from > 0;
         for line in split_lines(&buf[pos..]) {
             let m = MARKS.iter().any(|k| memchr::memmem::find(line, k).is_some()).then(|| engine::parse(line)).flatten();
             let m = m.as_ref().and_then(Value::as_object).and_then(mark_of);
@@ -172,9 +193,12 @@ pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Held)> {
                     twin = Some(*c);
                     true
                 }
-                Some(Mark::Count(t, c)) => total.as_ref() != Some(t) && twin.take() != Some(*c),
+                Some(Mark::Count(t, c)) => total.as_ref() != Some(t) && twin.take() != Some(*c) && !lead,
             };
+            lead &= m.is_none();
             if ends {
+                (prev, prev_sure, record) = (at, at_sure, matches!(m, Some(Mark::Record(..))));
+                at_sure = from == 0 || total.is_some() || !matches!(m, Some(Mark::Count(..)));
                 (at, before, sure) = (pos, total.clone(), from == 0 || total.is_some());
             }
             if let Some(Mark::Count(t, _)) = m {
@@ -182,9 +206,10 @@ pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Held)> {
             }
             pos += line.len();
         }
-        if sure || want >= BACK_MAX {
+        if (sure && (!record || prev_sure)) || want >= BACK_MAX {
+            let head = if record { buf[prev..at].to_vec() } else { vec![] };
             buf.drain(..at);
-            return Some((buf, Held { total: before, ..Default::default() }));
+            return Some((head, buf, Held { total: before, ..Default::default() }));
         }
         want *= 4;
     }

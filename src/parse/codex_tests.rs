@@ -255,8 +255,10 @@ fn a_token_line_without_rows_gets_a_row_of_its_own() {
         turn(1, "gpt-a"), count(2, 1, 1), say(3, "one"), line("response_item", 4, r#"{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}"#),
         turn(5, "gpt-a"), count(6, 3, 2), say(7, "two"),
         // an answer without text gives no row; then a response of which nothing was written
-        turn(8, "gpt-b"), say(9, ""), record(10, "resp_3", 4), count(10, 7, 4), record(11, "resp_4", 8), count(11, 15, 8), say(12, "five"),
-        line("event_msg", 13, nothing),
+        turn(8, "gpt-b"), say(9, ""), record(10, "resp_3", 4), count(10, 7, 4), record(11, "resp_4", 8), count(11, 15, 8),
+        // the response that compacts the session: a record, no token_count, and not in the total
+        record(12, "resp_5", 16), line("compacted", 12, "{}"), turn(13, "gpt-b"), say(14, "five"),
+        line("event_msg", 15, nothing),
     ];
     let p = d.join("rollout-x.jsonl");
     fs::write(&p, l.concat()).unwrap();
@@ -269,11 +271,11 @@ fn a_token_line_without_rows_gets_a_row_of_its_own() {
         t("", "gpt-a", &tc(6), "2,20,200,2"), t("two", "gpt-a", "", ",,,"),
         t("", "gpt-b", "resp_3", "4,40,400,4"), t("", "gpt-b", "resp_4", "8,80,800,8"), t("five", "gpt-b", "", ",,,"),
     ]);
-    // such a row is a thinking row without text, of the token line's own type
+    // such a row is a thinking row without text, of its token_count's type
     let own: Vec<String> = rows(&cold).iter().map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).filter(|c| !c[19].is_empty())
         .map(|c| format!("{} {} {} {:?}", c[0], c[4], c[5], c[9])).collect();
-    assert_eq!(own, ["thinking thinking event_msg \"\"", "thinking thinking event_msg \"\"", "thinking thinking token_usage_record \"\"",
-                     "thinking thinking token_usage_record \"\""]);
+    assert_eq!(own, ["thinking thinking event_msg \"\"", "thinking thinking event_msg \"\"", "thinking thinking event_msg \"\"",
+                     "thinking thinking event_msg \"\""]);
     // the session's sum is the file's last total that counts something: 15 of each unit
     let sum: i64 = told(&cold).iter().filter_map(|x| x.3.split(',').next().unwrap().parse::<i64>().ok()).sum();
     assert_eq!(sum, 15);
@@ -285,6 +287,33 @@ fn a_token_line_without_rows_gets_a_row_of_its_own() {
         fs::write(&p, l.concat()).unwrap();
         index(&[(&p, &c)], &o, 1 << 20);
         assert_eq!(rows(&o), rows(&cold), "cut after line {a}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn two_cuts_around_a_repeated_total_equals_a_cold_run() {
+    // found by 20,000 rounds of the random test: look_back took a repeated total for the mark before a record
+    let d = tmp("codex-pairs");
+    let msg = |at: usize| line("response_item", at, &format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"m{at}"}}]}}"#));
+    let tc = |at: usize| line("turn_context", at, &format!(r#"{{"model":"gpt-{at}"}}"#));
+    let null = |at| line("event_msg", at, r#"{"type":"token_count","info":null}"#);
+    let l = vec![null(0), null(1), null(2), msg(3), record(4, "resp_1", 1), count(5, 1, 1), record(6, "resp_2", 2), msg(7), tc(8), tc(9), tc(10), msg(11), msg(12), msg(13), msg(14),
+        count(15, 3, 2), tc(16), msg(17), count(18, 3, 2), record(19, "resp_3", 3), msg(20), count(21, 6, 3), tc(22), tc(23), count(24, 9, 3)];
+    let p = d.join("rollout-x.jsonl");
+    fs::write(&p, l.concat()).unwrap();
+    let cold = d.join("cold");
+    index(&[(&p, &Ctx::default())], &cold, 1 << 20);
+    for a in [1, 9, 17, 19] {
+        for b in a..l.len() {
+            let o = d.join(format!("cut-{a}-{b}"));
+            let mut ctx = Ctx::default();
+            for n in [a, b, l.len()] {
+                fs::write(&p, l[..n].concat()).unwrap();
+                ctx = index(&[(&p, &ctx)], &o, 1 << 20).remove(0);
+            }
+            assert_eq!(rows(&o), rows(&cold), "cuts after lines {a} and {b}");
+        }
     }
     let _ = fs::remove_dir_all(&d);
 }
