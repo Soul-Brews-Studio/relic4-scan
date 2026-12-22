@@ -187,11 +187,12 @@ mod tests {
         let job = |ctx| crate::parse::Job { path: sp.clone(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx };
         fs::write(&src, lines(2, 10)).unwrap();
         let c1 = crate::parse::run(vec![job(Default::default())], &out, "t@x", 2, false, false, None)[&sp].clone();
+        // first: an open month has no seal, so the build after it seals anew, at the time it runs
+        assert!(!build_at(&out, "2026-07").iter().find(|e| e.month == "2026-07").unwrap().sealed, "the current month is open");
         let a = build_at(&out, "2026-08");
         let m = a.iter().find(|e| e.month == "2026-07").unwrap();
         assert_eq!(m.rows as usize, month_rows(&out.join("2026-07.parquet")).len());
         assert!(m.sealed && m.late_rows == 0 && !m.max_ts.is_empty() && m.first_ts <= m.max_ts);
-        assert!(!build_at(&out, "2026-07").iter().find(|e| e.month == "2026-07").unwrap().sealed, "the current month is open");
         // same file again: the entry is copied, not read
         let again = build_at(&out, "2026-08");
         assert_eq!(again, a);
