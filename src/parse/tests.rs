@@ -373,3 +373,16 @@ fn a_channel_message_names_the_sessions_channel() {
     assert_eq!((c.meta.via.as_str(), c.meta.chat.as_str(), c.meta.from_user.as_str()), ("plugin:discord:discord", "77", "nat"), "the first channel message names it");
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_codex_output_list_is_its_text_only_when_it_is_blocks() {
+    let body = |output: &str| {
+        let l = format!(r#"{{"type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c","output":{output}}}}}"#);
+        let r: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&l).unwrap();
+        engine::extract_tools(l.as_bytes(), &r).remove(0).body
+    };
+    assert_eq!(body(r#"[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]"#), "a\nb");
+    assert_eq!(body(r#"[{"type":"input_image","image_url":"data:x"}]"#), "", "an image has no text");
+    assert_eq!(body(r#"[1,{"id":2}]"#), r#"[1,{"id":2}]"#, "a list that is not blocks stays whole");
+    assert_eq!(body("[]"), "[]");
+}
