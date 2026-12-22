@@ -10,8 +10,8 @@
 //! vault that is a git repository of its own (a cloned repo kept for study) is not the vault's writing and is skipped,
 //! like .git and node_modules. A title is read again only when the note changed since the last run.
 //!
-//! Every run walks every vault and stats each file (a note edited in place does not touch its folder's mtime), in one
-//! parallel walk. What it finds is hashed per vault (`sig`); a vault whose sig its notes file already carries is not
+//! Every run lists every folder of every vault with each file's size and mtime (a note edited in place does not touch its
+//! folder's mtime), in one parallel walk (dirlist.rs). What it finds is hashed per vault (`sig`); a vault whose sig its notes file already carries is not
 //! read or written again, and vaults.json is written only when something in it changed (#97).
 //!
 //! Plain JSON on purpose: the page reads it, and so can jq, DuckDB or any script, with nothing to install.
@@ -20,11 +20,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::sync::{Condvar, Mutex};
 
-use ignore::WalkState;
 use serde::Serialize;
+
+use crate::dirlist::Kind;
 
 /// One note: (path inside the vault, section, title, bytes, mtime ms).
 pub type Note = (String, String, String, u64, i64);
@@ -121,55 +121,58 @@ struct Tally {
     notes: Mutex<Vec<Seen>>,
 }
 
-/// The walk root an entry was reached from: its ancestor, as many levels up as the entry is deep.
-fn root_of(e: &ignore::DirEntry) -> Option<&Path> {
-    e.path().ancestors().nth(e.depth())
+/// Every file of every vault, each vault a root of one parallel walk: a walk per vault left the biggest one (182,709
+/// files on an M5 Mac) to a single thread. The tallies in the order of `reals`.
+fn walk(reals: &[PathBuf], threads: usize) -> Vec<Tally> {
+    let tallies: Vec<Tally> = reals.iter().map(|_| Tally::default()).collect();
+    // folders still to list, each with its vault, and how many are listed or waiting: at 0 the walk is over
+    let todo = Mutex::new((reals.iter().cloned().zip(0..).collect::<Vec<(PathBuf, usize)>>(), reals.len()));
+    let more = Condvar::new();
+    let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
+    std::thread::scope(|sc| {
+        for _ in 0..n {
+            sc.spawn(|| loop {
+                let next = more.wait_while(todo.lock().unwrap(), |q| q.0.is_empty() && q.1 > 0).unwrap().0.pop();
+                let Some((dir, i)) = next else { break };
+                let sub = folder(&dir, &reals[i], &tallies[i]);
+                let mut q = todo.lock().unwrap();
+                q.1 = q.1 + sub.len() - 1;
+                q.0.extend(sub.into_iter().map(|d| (d, i)));
+                drop(q);
+                more.notify_all();
+            });
+        }
+    });
+    tallies
 }
 
-/// Every file of every vault, in one parallel walk with each vault as a root: a walk per vault left the biggest one
-/// (182,709 files on an M5 Mac) to a single thread. The tallies in the order of `reals`.
-fn walk(reals: &[PathBuf], threads: usize) -> Vec<Tally> {
-    let tallies: Arc<Vec<Tally>> = Arc::new(reals.iter().map(|_| Tally::default()).collect());
-    let Some((first, rest)) = reals.split_first() else { return vec![] };
-    let index: Arc<HashMap<PathBuf, usize>> = Arc::new(reals.iter().cloned().enumerate().map(|(i, p)| (p, i)).collect());
-    let mut w = ignore::WalkBuilder::new(first);
-    for p in rest {
-        w.add(p);
+/// Count one folder's files into its vault's tally; the folders in it still to walk.
+fn folder(dir: &Path, real: &Path, t: &Tally) -> Vec<PathBuf> {
+    let entries = crate::dirlist::list(dir);
+    // a cloned repository kept inside the vault: its README and docs are not the vault's notes
+    if dir != real && entries.iter().any(|e| e.name == ".git" && (e.kind != Kind::Other || dir.join(".git").exists())) {
+        t.skipped.fetch_add(1, Relaxed);
+        return vec![];
     }
-    let (t, ix) = (tallies.clone(), index.clone());
-    w.hidden(false).ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false).follow_links(false).threads(threads)
-        .filter_entry(move |e| {
-            let n = e.file_name().to_str().unwrap_or("");
-            if SKIP.contains(&n) {
-                return false;
+    let (mut sub, mut notes, mut files, mut bytes) = (vec![], vec![], 0, 0);
+    for e in entries.into_iter().filter(|e| !SKIP.iter().any(|s| e.name == *s)) {
+        match e.kind {
+            Kind::Dir => sub.push(dir.join(e.name)),
+            Kind::File => {
+                files += 1;
+                bytes += e.size;
+                if Path::new(&e.name).extension().is_some_and(|x| x == "md" || x == "markdown") {
+                    let rel = dir.join(e.name).strip_prefix(real).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    notes.push((rel, e.size, e.mtime_ms));
+                }
             }
-            // a cloned repository kept inside the vault: its README and docs are not the vault's notes
-            let nested = e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && e.path().join(".git").exists();
-            if nested && let Some(&i) = root_of(e).and_then(|r| ix.get(r)) {
-                t[i].skipped.fetch_add(1, Relaxed);
-            }
-            !nested
-        });
-    w.build_parallel().run(|| {
-        Box::new(|res| {
-            let Ok(e) = res else { return WalkState::Continue };
-            if !e.file_type().is_some_and(|t| t.is_file()) {
-                return WalkState::Continue;
-            }
-            let Some((real, &i)) = root_of(&e).and_then(|r| Some((r, index.get(r)?))) else { return WalkState::Continue };
-            let Ok(md) = e.metadata() else { return WalkState::Continue };
-            tallies[i].files.fetch_add(1, Relaxed);
-            tallies[i].bytes.fetch_add(md.len(), Relaxed);
-            if e.path().extension().is_some_and(|x| x == "md" || x == "markdown") {
-                let rel = e.path().strip_prefix(real).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-                tallies[i].notes.lock().unwrap().push((rel, md.len(), mtime));
-            }
-            WalkState::Continue
-        })
-    });
-    drop(w); // it holds the filter, and the filter a share of the tallies
-    Arc::into_inner(tallies).expect("the walk is over")
+            Kind::Other => {}
+        }
+    }
+    t.files.fetch_add(files, Relaxed);
+    t.bytes.fetch_add(bytes, Relaxed);
+    t.notes.lock().unwrap().append(&mut notes);
+    sub
 }
 
 /// A vault's line in vaults.json, all but its id, and its notes, newest first (what the page shows when it is opened).
