@@ -27,6 +27,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
+use crate::drift::{self, Drift};
 use crate::engine::{self, Tool};
 
 const JT_CHUNK: usize = 8 << 20;
@@ -77,6 +78,8 @@ pub struct Stats {
     pub rows: AtomicU64,
     pub stuck: AtomicU64,
     pub out_of_range: AtomicU64,
+    /// each file adds its counts once, when it is read to its end
+    pub drift: Mutex<Drift>,
 }
 
 /// The bytes jt would send for a whole file: cut after the last "\n"; a final line without "\n" counts only
@@ -192,6 +195,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let (mut nline, mut session, mut last) = (ctx.lines, ctx.session.clone(), ctx.last_ms);
     let (mut first, mut chain, mut turn) = (ctx.first, ctx.chain, ctx.model.clone());
     let mut smeta = ctx.meta.clone();
+    let (format, mut unknown) = (drift::agent_of(path), Drift::default());
     // read a chunk, parse up to its last "\n", carry the rest into the next chunk; at the end of the file the rest
     // is cut as a whole-file read would cut it (complete()), so the rows are the same for any chunk size
     let used = each_line(path, ctx.offset, want, &st.bytes, &mut |line: &[u8]| {
@@ -207,8 +211,11 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         }
         chain = crate::ledger::step(&chain, h);
         let r = match engine::parse(line) {
-            Some(serde_json::Value::Object(m)) => m,
-            Some(_) => serde_json::Map::new(),
+            Some(v) => {
+                let m = if let serde_json::Value::Object(m) = v { m } else { serde_json::Map::new() };
+                unknown.line(format, &m);
+                m
+            }
             None => {
                 st.bad_json.fetch_add(1, Ordering::Relaxed);
                 serde_json::Map::new()
@@ -278,6 +285,9 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     })?;
     st.lines.fetch_add((nline - ctx.lines) as u64, Ordering::Relaxed);
     st.files.fetch_add(1, Ordering::Relaxed);
+    if !unknown.is_empty() {
+        st.drift.lock().unwrap().merge(unknown);
+    }
     // an archived (.zst) rollout was read whole: its offset is its size on disk, so an unchanged file is "unchanged"
     let offset = if path.ends_with(".zst") { fs::metadata(path).map(|m| m.len()).unwrap_or(0) } else { ctx.offset + used };
     Some(Ctx { offset, lines: nline, session, last_ms: last, first, chain, model: turn, meta: smeta })
@@ -317,12 +327,22 @@ pub fn read_index(p: &str) -> Vec<Job> {
 /// Returns each job's new ctx (by path) for the state file. With a range, rows outside it are read and dropped.
 pub fn run(jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
            range: Option<&crate::range::Range>) -> HashMap<String, Ctx> {
-    run_counted(jobs, out, agent, threads, jt_compat, keep_parts, range).0
+    run_counted(jobs, out, agent, threads, jt_compat, keep_parts, range).ctx
 }
 
-/// `run`, and how many of the lines it read were not JSON (a torn write, bad UTF-8): they give no row, the file goes on.
+/// What a parse leaves for the state file and the run report.
+#[derive(Default)]
+pub struct Parsed {
+    pub ctx: HashMap<String, Ctx>,
+    /// lines that were not JSON (a torn write, bad UTF-8): they give no row, the file goes on
+    pub bad_lines: u64,
+    /// lines of a record type the parser does not know (drift.rs)
+    pub unknown_types: BTreeMap<String, u64>,
+}
+
+/// `run`, with the counts of the lines it read and could not use.
 pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
-                   range: Option<&crate::range::Range>) -> (HashMap<String, Ctx>, u64) {
+                   range: Option<&crate::range::Range>) -> Parsed {
     let t0 = Instant::now();
     // LPT on the bytes still to read: the biggest pieces first, so none is left for last
     jobs.sort_by(|a, b| (b.size.saturating_sub(b.ctx.offset)).cmp(&(a.size.saturating_sub(a.ctx.offset))));
@@ -384,7 +404,7 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     if crate::CANCEL.load(Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&parts);
         eprintln!("\nparse: stopped; nothing written");
-        return (HashMap::new(), 0);
+        return Parsed::default();
     }
     let t_parse = t0.elapsed().as_secs_f64();
     eprintln!("\nparse: {} files · {:.2} GB · {} lines ({} not JSON) · {} raw rows · {} stuck at a >8 MB line · {:.1}s ({:.0} MB/s) · {} threads",
@@ -422,5 +442,6 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
         let _ = fs::remove_dir_all(&parts);
     }
     let _ = months;
-    (new_ctx.into_inner().unwrap(), st.bad_json.load(Ordering::Relaxed))
+    Parsed { ctx: new_ctx.into_inner().unwrap(), bad_lines: st.bad_json.load(Ordering::Relaxed),
+             unknown_types: st.drift.into_inner().unwrap().report() }
 }

@@ -194,6 +194,10 @@ fn contract(agent: &'static str) {
     assert_eq!(r.bad_lines, bad, "{agent}: the broken lines are counted, a cut last line is not");
     let log = relic_scan::scanlog::read(&c.dir.join("out"));
     assert_eq!(log.last().unwrap()["bad_lines"], json!(bad), "{agent}: the count is in the run's line of _scans.jsonl");
+    // a record type the parser does not know (src/drift.rs): none, unless expected.json names it
+    let unknown = c.want.get("unknown_types").cloned().unwrap_or(json!({}));
+    assert_eq!(json!(r.unknown_types), unknown, "{agent}: the record types nobody looked at");
+    assert_eq!(log.last().unwrap()["unknown_types"], unknown, "{agent}: they are in the run's line of _scans.jsonl");
 
     let mut sessions = read(&c.dir.join("out/meta/sessions.parquet")).0;
     for s in &mut sessions {
@@ -206,6 +210,7 @@ fn contract(agent: &'static str) {
     c.write(false);
     let r = c.index();
     assert_eq!((r.rewritten, r.bad_lines), (0, 0), "{agent}: the file is read on from where it was left");
+    assert!(r.unknown_types.is_empty(), "{agent}: a line is counted by the run that reads it, once");
     want.extend(c.list("rows_when_the_cut_line_is_complete"));
     c.check("rows after the cut line was completed", c.diff(&c.rows(), &want, &row), &gaps("rows"));
     let _ = fs::remove_dir_all(&c.dir);

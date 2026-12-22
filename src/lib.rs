@@ -20,6 +20,7 @@
 
 pub mod config;
 pub mod dirlist;
+pub mod drift;
 pub mod engine;
 pub mod ledger;
 pub mod links;
