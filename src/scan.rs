@@ -368,7 +368,8 @@ pub struct ScanResult {
     pub secs_files: f64,
 }
 
-pub fn run(roots: &[String], depth: usize, threads: usize, exclude: &[String], full: bool) -> ScanResult {
+/// `known`: the verdicts of the last run's loose files; one that has not changed since is not read again.
+pub fn run(roots: &[String], depth: usize, threads: usize, exclude: &[String], full: bool, known: &crate::sniff::Known) -> ScanResult {
     let t0 = Instant::now();
     let (homes, loose_paths) = find_homes(roots, depth, threads, exclude);
     let secs_homes = t0.elapsed().as_secs_f64();
@@ -434,10 +435,12 @@ pub fn run(roots: &[String], depth: usize, threads: usize, exclude: &[String], f
         }
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
         let vault = vault_of(&ps).map(str::to_string);
-        loose.push(FileEntry {
+        let mut f = FileEntry {
             kind: if vault.is_some() { "vault".into() } else { "other".into() }, home: vault.unwrap_or_default(), path: ps,
             agent: String::new(), verdict: String::new(), size: md.len(), mtime, dev: md.dev(), ino: md.ino(),
-        });
+        };
+        known.apply(&mut f);
+        loose.push(f);
     }
     // loose files are few (12k on an M5 Mac vs 91k in homes): always read their first lines, even in the light scan, so a
     // transcript that sits outside every home is named, not guessed
@@ -445,7 +448,7 @@ pub fn run(roots: &[String], depth: usize, threads: usize, exclude: &[String], f
     ScanResult { homes: out, files, loose, secs_homes, secs_files: t1.elapsed().as_secs_f64() }
 }
 
-/// Content verdict for every file, in parallel (64 KB read + parse per file).
+/// Content verdict for every file that has none yet, in parallel (64 KB read + parse per file).
 fn sniff_all(files: &mut [FileEntry], threads: usize, full: bool) {
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -455,6 +458,9 @@ fn sniff_all(files: &mut [FileEntry], threads: usize, full: bool) {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(f) = files.get(i) else { break };
+                if !f.verdict.is_empty() {
+                    continue;
+                }
                 let s = if full { crate::sniff::sniff(&f.path) } else { crate::sniff::by_path(&f.path) };
                 *results[i].lock().unwrap() = Some((s.agent.to_string(), s.verdict.to_string()));
             });
@@ -537,7 +543,7 @@ mod tests {
         assert_eq!(key(list_homes(&homes, 4)), one_by_one);
         assert!(list_homes(&[], 4).is_empty());
 
-        let r = run(std::slice::from_ref(&root), 12, 4, &[], true);
+        let r = run(std::slice::from_ref(&root), 12, 4, &[], true, &Default::default());
         let got: Vec<(String, String)> = r.files.iter().map(|f| (f.home.replace(&root, ""), f.path.replace(&f.home, ""))).collect();
         let want = [
             ("/a/.claude", "/jobs/j/tmp/.thclaws/sessions/in-named.jsonl".to_string()),

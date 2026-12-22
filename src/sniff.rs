@@ -137,6 +137,62 @@ pub fn sniff(path: &str) -> Sniff {
     }
 }
 
+/// Raise it when `sniff` or `signature` can answer differently for the same bytes: every loose file is then read again.
+const RULES: u32 = 1;
+
+/// OUT/meta/sniff.tsv: the verdict of every loose file (a .jsonl outside the homes), kept while its path, inode, size and
+/// mtime stay the same, so a run does not read thousands of unchanged files again (#98). st_dev is not compared: it
+/// moves across macOS reboots (#93). The path is, because the verdict depends on it.
+#[derive(Default)]
+pub struct Known {
+    text: String,
+    by_path: std::collections::HashMap<String, (u64, u64, i64, String, String)>,
+}
+
+impl Known {
+    fn head() -> String {
+        format!("path\tino\tsize\tmtime_ms\tagent\tverdict\trelic-scan {} rules {RULES}\n", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// The last run's verdicts; none when another version wrote them.
+    pub fn load(out: &std::path::Path) -> Known {
+        let text = std::fs::read_to_string(out.join("meta").join("sniff.tsv")).unwrap_or_default();
+        let by_path = text.strip_prefix(Known::head().as_str()).unwrap_or_default().lines().filter_map(|l| {
+            let [path, ino, size, mtime, agent, verdict] = l.split('\t').collect::<Vec<_>>().try_into().ok()?;
+            if verdict.is_empty() {
+                return None;
+            }
+            Some((path.to_string(), (ino.parse().ok()?, size.parse().ok()?, mtime.parse().ok()?, agent.to_string(), verdict.to_string())))
+        }).collect();
+        Known { text, by_path }
+    }
+
+    /// Give a file its verdict of the last run, if it is still the same file.
+    pub fn apply(&self, f: &mut crate::scan::FileEntry) {
+        if let Some((ino, size, mtime, agent, verdict)) = self.by_path.get(&f.path)
+            && (*ino, *size, *mtime) == (f.ino, f.size, f.mtime) {
+                f.agent = agent.clone();
+                f.verdict = verdict.clone();
+            }
+    }
+
+    /// Keep this run's verdicts for the next one; the file is written only when they differ from what it holds.
+    pub fn save(&self, out: &std::path::Path, loose: &[crate::scan::FileEntry]) {
+        let mut t = Known::head();
+        for f in loose {
+            // unreadable is about the moment, not the file; mtime 0 is one the system did not tell
+            if f.verdict == "unreadable" || f.verdict.is_empty() || f.mtime == 0 || f.path.contains(['\t', '\n', '\r']) {
+                continue;
+            }
+            t.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", f.path, f.ino, f.size, f.mtime, f.agent, f.verdict));
+        }
+        if t != self.text {
+            let _ = std::fs::create_dir_all(out.join("meta"));
+            crate::vault::write_atomic(&out.join("meta").join("sniff.tsv"), t.as_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod grokbot_tests {
     use super::*;
@@ -146,5 +202,71 @@ mod grokbot_tests {
         let o: Map<String, Value> = serde_json::from_str(r#"{"type":"header","cwd":"grokbot://Relic5 Oracle","id":"grokbot-x"}"#).unwrap();
         assert_eq!(signature(&o, "/Users/n/.grokbot/sessions/relic5/x.jsonl"), Some(("grokbot", true)));
         assert_eq!(signature(&o, "/Users/n/repo/.thclaws/sessions/x.jsonl"), Some(("thclaws", true)));
+    }
+
+    /// With the last run's verdicts a scan says what a scan without them says, and reads only what changed (#98).
+    #[test]
+    fn known_verdicts_are_used_only_for_the_same_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, SystemTime};
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-known", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (root, out) = (d.join("root"), d.join("out"));
+        std::fs::create_dir_all(root.join("repo/data")).unwrap();
+        let p = |n: &str| root.join("repo/data").join(n);
+        let talk = r#"{"type":"user","sessionId":"s","uuid":"u","timestamp":"2026-12-01T00:00:00Z","message":{"role":"user","content":"hi"}}"#.to_string() + "\n";
+        let data = "{\"a\":1}\n".to_string() + &" ".repeat(talk.len() - 9) + "\n"; // as many bytes, no transcript
+        let data = data[..talk.len()].to_string();
+        let write = |n: &str, s: &str, age: u64| {
+            std::fs::write(p(n), s).unwrap();
+            std::fs::File::options().write(true).open(p(n)).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        for n in ["same", "touched", "grown", "replaced", "moved", "locked"] {
+            write(&format!("{n}.jsonl"), &talk, 500);
+        }
+        write("empty.jsonl", "", 500);
+        let lock = |mode| std::fs::set_permissions(p("locked.jsonl"), std::fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o000);
+        let file = out.join("meta/sniff.tsv");
+        let scan = |k: &Known| crate::scan::run(&[root.display().to_string()], 8, 2, &[], false, k).loose;
+        let view = |v: &[crate::scan::FileEntry]| -> Vec<(String, String, String)> {
+            v.iter().map(|f| (f.path.rsplit('/').next().unwrap().trim_end_matches(".jsonl").to_string(), f.agent.clone(), f.verdict.clone())).collect()
+        };
+        let first = scan(&Known::load(&out));
+        Known::load(&out).save(&out, &first);
+        assert_eq!(first.len(), 7);
+        let root_user = first.iter().any(|f| f.path.ends_with("locked.jsonl") && f.verdict != "unreadable"); // root reads anything
+        assert!(root_user || !std::fs::read_to_string(&file).unwrap().contains("locked.jsonl"));
+        let ino = std::fs::metadata(&file).unwrap().ino();
+        let k = Known::load(&out);
+        assert_eq!(view(&scan(&k)), view(&first));
+        k.save(&out, &scan(&k));
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino, "nothing changed: not written");
+
+        // the cache is what answers: a wrong verdict in it comes back, for the unchanged file only
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("\ttranscript\n", "\tFROM-CACHE\n")).unwrap();
+        lock(0o644);
+        write("touched.jsonl", &data, 100); // as many bytes, another mtime
+        write("grown.jsonl", &(talk.clone() + &talk), 500);
+        let old = std::fs::metadata(p("replaced.jsonl")).unwrap().modified().unwrap();
+        std::fs::write(p("new"), &data).unwrap(); // as many bytes and the same mtime, another inode
+        std::fs::File::options().write(true).open(p("new")).unwrap().set_modified(old).unwrap();
+        std::fs::rename(p("new"), p("replaced.jsonl")).unwrap();
+        std::fs::rename(p("moved.jsonl"), p("moved2.jsonl")).unwrap();
+        let k = Known::load(&out);
+        let got: std::collections::BTreeMap<String, String> = view(&scan(&k)).into_iter().map(|(n, _, v)| (n, v)).collect();
+        let want = [("empty", "empty"), ("grown", "transcript"), ("locked", "transcript"), ("moved2", "transcript"), ("replaced", "not-transcript"),
+                    ("same", "FROM-CACHE"), ("touched", "not-transcript")];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())).into());
+
+        // another version's file, a broken one, and one with torn lines: read as nothing, or as the lines that hold
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, good.replacen("rules 1", "rules 0", 1)).unwrap();
+        assert!(Known::load(&out).by_path.is_empty());
+        std::fs::write(&file, b"\xff\xfe not a table").unwrap();
+        assert!(Known::load(&out).by_path.is_empty());
+        std::fs::write(&file, good.clone() + "/x/torn.jsonl\t12\t3").unwrap();
+        assert_eq!(Known::load(&out).by_path.len(), k.by_path.len());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
