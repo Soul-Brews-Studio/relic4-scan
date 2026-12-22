@@ -178,7 +178,8 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
     }
     match merge_month_partial(parts_dir, month, out, agent, group_bytes()) {
         Some(p) => {
-            eprintln!("  {month}: {} of {} row groups copied as they were", p.copied, p.groups);
+            let again = if p.passes > 1 { format!(", decoded {} times", p.passes) } else { String::new() };
+            eprintln!("  {month}: {} of {} row groups copied as they were{again}", p.copied, p.groups);
             (p.rows, p.copies)
         }
         None => merge_month_in_groups(parts_dir, month, out, agent, group_bytes(), true),
