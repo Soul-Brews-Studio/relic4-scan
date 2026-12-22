@@ -15,6 +15,16 @@ pub(super) fn batch_bytes() -> usize {
     std::env::var("RELIC_SCAN_BATCH_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(512 << 20)
 }
 
+/// Text bytes per row group of a month file, before compression. A reader may ask for a whole column chunk in one read,
+/// and macOS refuses a read of 2 GiB or more (EINVAL): a month written as one group had a 3.17 GiB `body` chunk that
+/// DuckDB could not read (#89). The cap is on all columns together: a chunk is at most its group's text plus a few
+/// bytes per value, so 256 MiB stays far below that whatever the text is, also for a reader that joins neighbouring
+/// chunks, and it keeps small what a reader holds that takes a group per thread.
+/// RELIC_SCAN_GROUP_BYTES changes it (tests).
+fn group_bytes() -> usize {
+    std::env::var("RELIC_SCAN_GROUP_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(256 << 20)
+}
+
 /// Split 0..n into ranges of at most `max_rows` rows and at most `max_bytes` bytes (by `size(i)`); a single row larger
 /// than `max_bytes` gets a range of its own.
 pub(super) fn byte_chunks(n: usize, size: impl Fn(usize) -> usize, max_rows: usize, max_bytes: usize) -> Vec<std::ops::Range<usize>> {
@@ -139,6 +149,11 @@ pub(super) fn content_key(c: &Cand) -> [u8; 16] {
 /// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts -> out/<month>.parquet.
 /// Returns (rows, new copies read).
 pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {
+    merge_month_in_groups(parts_dir, month, out, agent, group_bytes())
+}
+
+/// merge_month with row groups of at most `group` text bytes (a parameter, so tests need no environment variable).
+pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> (usize, usize) {
     let mut cands: Vec<Cand> = vec![];
     let mut srcs: HashMap<i64, BTreeMap<String, i64>> = HashMap::new();
     let existing = out.join(format!("{month}.parquet"));
@@ -218,11 +233,22 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
     // at most 2 GiB of text, and a month of tool output (Codex archives made one) is larger than that; so are 50,000
     // rows of big tool output (m5, 2026-11-23).
     let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len());
-    let row_bytes = |c: &Cand| {
+    let src_bytes = |h: &i64| srcs[h].keys().map(|f| agent.len() + f.len() + 22).sum::<usize>(); // "agent:file:line", line <= 20 digits
+    let row_bytes = |i: usize| {
+        let c = &cands[i];
         c.s.len() + len(&c.engine) + len(&c.role) + len(&c.typ) + len(&c.sid) + len(&c.ts) + len(&c.ts_th) + len(&c.text)
             + len(&c.kind) + len(&c.call_id) + len(&c.name) + len(&c.body) + len(&c.red) + len(&c.model) + len(&c.msg_id)
+            + src_bytes(&c.h) + also.get(&i).into_iter().flatten().map(src_bytes).sum::<usize>()
     };
-    for r in byte_chunks(order.len(), |k| row_bytes(&cands[order[k]]), batch_rows(), batch_bytes()) {
+    // The row groups are cut first, by the text's own size, then each into batches. The writer's own byte limit
+    // (set_max_row_group_bytes) guarantees nothing: it writes the first batch of a group whole and splits later ones by
+    // the average row so far. A row larger than `group` is a group of its own; the writer also cuts at 1 Mi rows.
+    let sizes: Vec<usize> = order.iter().map(|&i| row_bytes(i)).collect();
+    let groups = byte_chunks(order.len(), |k| sizes[k], usize::MAX, group);
+    let batches = groups.iter().flat_map(|g| byte_chunks(g.len(), |k| sizes[g.start + k], batch_rows(), batch_bytes())
+        .into_iter().map(|r| (g.start + r.start..g.start + r.end, g.end)));
+    for (r, group_end) in batches {
+        let last = r.end == group_end;
         let rows = &order[r];
         let strs = |f: &dyn Fn(&Cand) -> Option<&str>| -> ArrayRef { Arc::new(rows.iter().map(|&i| f(&cands[i])).collect::<StringArray>()) };
         let mut hb = Int64Builder::new();
@@ -261,6 +287,9 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
             Arc::new(rows.iter().map(|i| first_of.get(i).and_then(|t| t[3])).collect::<Int64Array>()),
         ];
         w.write(&RecordBatch::try_new(schema.clone(), cols).unwrap()).unwrap();
+        if last {
+            w.flush().unwrap(); // closes the row group
+        }
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
     fs::rename(&tmp, &existing).unwrap(); // atomic: readers see the old month or the new one, never half

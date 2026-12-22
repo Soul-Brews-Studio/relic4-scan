@@ -357,6 +357,57 @@ fn a_month_written_in_byte_capped_batches_holds_the_same_rows() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The row groups of a month file: (rows, bytes before compression of its largest column chunk, of all of them).
+fn groups_of(p: &Path) -> Vec<(i64, i64, i64)> {
+    let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p).unwrap()).unwrap();
+    b.metadata().row_groups().iter().map(|g| (g.num_rows(), g.columns().iter().map(|c| c.uncompressed_size()).max().unwrap(), g.total_byte_size())).collect()
+}
+
+#[test]
+fn a_month_is_cut_into_row_groups_by_bytes() {
+    // one row group per month made a `body` chunk over 2 GiB, which DuckDB cannot read on macOS (#89)
+    use super::merge::merge_month_in_groups;
+    let d = tmp("groups");
+    let src = d.join("s.jsonl");
+    // text zstd cannot shrink, of uneven size (0 to 6 KB, small ones first), and one row far above the cap
+    let noise = |seed: usize, n: usize| (0..n / 32).map(|k| blake2b_simd::blake2b(format!("{seed}-{k}").as_bytes()).to_hex()[..32].to_string()).collect::<String>();
+    let result = |i: usize, body: &str| format!(r#"{{"type":"user","sessionId":"s1","timestamp":"2026-07-04T00:{:02}:{:02}.000Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"n{i}","content":"{body}"}}]}}}}"#, i / 60, i % 60) + "\n";
+    let noisy: String = (0..200).map(|i| result(i, &noise(i, if i == 150 { 300_000 } else { i * 32 }))).collect();
+    let full = lines(2, 30) + &noisy + &lines(5, 30);
+    let sp = src.to_str().unwrap().to_string();
+    let job = |ctx: Ctx| Job { path: sp.clone(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx };
+    let cap = 64 << 10;
+    // the parts of two runs over a growing file, and of one cold run over all of it
+    let (one, two, cold) = (d.join("one"), d.join("two"), d.join("cold"));
+    fs::write(&src, &full[..full.len() / 2]).unwrap();
+    let c = run(vec![job(Ctx::default())], &one, "t@x", 2, false, true, None)[&sp].clone();
+    fs::write(&src, &full).unwrap();
+    run(vec![job(c)], &two, "t@x", 2, false, true, None);
+    run(vec![job(Ctx::default())], &cold, "t@x", 2, false, true, None);
+    let month = |o: &str| d.join(o).join("2026-07.parquet");
+    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("whole"), "t@x", usize::MAX);
+    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("cut"), "t@x", cap);
+    let g = groups_of(&month("cut"));
+    assert_eq!(groups_of(&month("whole")).len(), 1);
+    assert!(g.len() > 5, "{g:?}");
+    assert!(g.iter().all(|&(rows, chunk, _)| rows == 1 || chunk <= cap as i64), "a chunk above the cap: {g:?}");
+    assert_eq!(g.iter().filter(|x| x.1 > cap as i64).count(), 1, "the one huge row is a group of its own: {g:?}");
+    assert!(g.windows(2).all(|w| w[0].2 + w[1].2 > cap as i64), "two neighbours would have fitted in one group: {g:?}");
+    let rows = month_rows(&month("whole"));
+    assert_eq!(month_rows(&month("cut")), rows);
+    // a second run reads the month in its many groups and writes what a cold run writes, group for group
+    merge_month_in_groups(&one.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap);
+    assert!(groups_of(&month("inc")).len() > 1);
+    merge_month_in_groups(&two.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap);
+    assert_eq!(month_rows(&month("inc")), rows);
+    assert_eq!(groups_of(&month("inc")), g);
+    // the manifest and a session's export read every group
+    let keys = |o: &str| crate::manifest::build_at(&d.join(o), "2026-07").into_iter().map(|e| (e.month, e.rows, e.keys)).collect::<Vec<_>>();
+    assert_eq!(keys("cut"), keys("whole"));
+    assert_eq!(crate::export::session(&d.join("cut"), "s1", &["2026-07".into()]).unwrap().len(), rows.len());
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_channel_message_names_the_sessions_channel() {
     let m = engine::channel_of(r#"<channel source="plugin:discord:discord" chat_id="1551543230984757350" message_id="1" user="emraccoon" user_id="2" ts="2026-10-01T05:44:15.702Z"> hello </channel>"#);
