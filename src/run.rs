@@ -124,7 +124,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let agent = agent.unwrap_or_else(default_agent);
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
-    let mut r = with_ticker(|| scan::run(&roots, depth, threads, &exclude, false));
+    let known = sniff::Known::load(outp);
+    let mut r = with_ticker(|| scan::run(&roots, depth, threads, &exclude, false, &known));
+    if !dry_run && !CANCEL.load(Relaxed) {
+        known.save(outp, &r.loose); // before --kind drops some of them
+    }
     let unreadable = scan::take_unreadable();
     let vaults = scan::take_vaults();
     if !unreadable.is_empty() {
@@ -406,7 +410,7 @@ mod tests {
         let r = run_inner(args(&root, &out, true), None, false);
         assert_eq!((r.new, r.files, r.unchanged), (1, 1, 0));
         assert!(r.dry_run && r.bytes > 0);
-        assert!(!out.join("_state.tsv").exists() && !out.join(".lock").exists(), "a dry run writes nothing");
+        assert!(!out.join("_state.tsv").exists() && !out.join(".lock").exists() && !out.join("meta/sniff.tsv").exists(), "a dry run writes nothing");
 
         let r = run_inner(args(&root, &out, false), None, false);
         assert_eq!((r.new, r.dry_run), (1, false));
