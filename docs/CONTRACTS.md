@@ -45,7 +45,8 @@ Every run counts that on the real files instead.
 A run that reads lines of a type the parser does not know says so on stderr, and in `unknown_types` of the run report and
 of its line in `_scans.jsonl`: `{"codex response_item/agent_message": 185}`. The key is the agent and the line's `type`,
 for Codex with the `payload.type`, for Claude and omp with the type of a content block (`claude assistant/<block>`).
-`(no type)` is a line without one. A line is counted by the run that reads it, so the next run is silent until new ones come.
+`(no type)` is a line without one. Of a line with unknown blocks, each block counts. A line is counted by the run that
+reads it, so the next run is silent until new ones come.
 At most 40 types are named; the lines of the others are counted together under `(more types)`.
 
 1. Look at real lines of that type: which fields, how long, and does another line say the same?
