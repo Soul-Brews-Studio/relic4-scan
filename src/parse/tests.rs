@@ -268,6 +268,18 @@ fn a_session_says_where_it_ran_what_it_is_called_and_on_which_branch() {
 }
 
 #[test]
+fn a_version_is_the_agents_own_never_the_file_formats() {
+    let v = |s: &str| engine::sess_meta_of(serde_json::from_str::<serde_json::Value>(s).unwrap().as_object().unwrap()).version;
+    assert_eq!(v(r#"{"type":"user","version":"2.1.1"}"#), "2.1.1", "Claude Code");
+    assert_eq!(v(r#"{"type":"model_change","runtime":{"version":"19.2.1"}}"#), "19.2.1", "omp");
+    assert_eq!(v(r#"{"type":"session","version":3,"id":"s","runtime":{"version":"19.2.1"}}"#), "19.2.1");
+    for format in [r#"{"type":"session","version":3,"id":"s"}"#, r#"{"type":"session","version":"3","id":"s"}"#, r#"{"type":"title","v":1}"#,
+                   r#"{"type":"header","version":"1","id":"h","cwd":"/x"}"#, r#"{"type":"title","version":1}"#, r#"{"type":"message","runtime":{}}"#] {
+        assert_eq!(v(format), "", "{format}");
+    }
+}
+
+#[test]
 fn a_zst_rollout_gives_the_rows_of_the_plain_one_and_is_read_once() {
     let d = tmp("zst");
     let body = [

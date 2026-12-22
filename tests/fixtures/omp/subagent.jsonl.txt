@@ -1,5 +1,6 @@
 {"type":"session","version":3,"id":"55555555-eeee-4eee-8eee-000000000005","timestamp":"2026-07-03T03:00:00.000Z","cwd":"/work/shop"}
-{"type":"message","id":"e1","timestamp":"2026-07-03T03:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Read the supplier list."}]}}
-{"type":"message","id":"e2","timestamp":"2026-07-03T03:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"torn <FF> bytes"}]}}
-{"type":"message","id":"e3","timestamp":"2026-07-03T03:00:03.000Z","message":{"role":"assistant","model":"glm-5.3","responseId":"resp_3","usage":{"input":3,"output":7,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"Two suppliers."}]}}
-{"type":"message","id":"e4","timestamp":"2026-07-03T03:00:04.000Z","message":{"role":"assistant","model":"glm-5.3","responseId":"resp_4","usage":{"input":4,"output":6,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"Both are local."}]}}
+{"type":"model_change","id":"m1","timestamp":"2026-07-03T03:00:00.100Z","model":"glm-5.3","runtime":{"version":"18.12.3"}}
+{"type":"message","id":"e1","timestamp":"2026-07-03T03:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Read the supplier list."}]},"runtime":{"version":"18.12.3"}}
+{"type":"message","id":"e2","timestamp":"2026-07-03T03:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"torn <FF> bytes"}]},"runtime":{"version":"18.12.3"}}
+{"type":"message","id":"e3","timestamp":"2026-07-03T03:00:03.000Z","message":{"role":"assistant","model":"glm-5.3","responseId":"resp_3","usage":{"input":3,"output":7,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"Two suppliers."}]},"runtime":{"version":"18.12.3"}}
+{"type":"message","id":"e4","timestamp":"2026-07-03T03:00:04.000Z","message":{"role":"assistant","model":"glm-5.3","responseId":"resp_4","usage":{"input":4,"output":6,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"Both are local."}]},"runtime":{"version":"18.12.3"}}
