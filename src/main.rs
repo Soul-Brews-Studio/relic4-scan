@@ -294,7 +294,7 @@ fn main() {
         }
         Cmd::Scan { roots, depth, threads, json, index, exclude, full } => {
             let roots = if roots.is_empty() { vec!["~".to_string(), "/opt/Code".to_string()] } else { roots };
-            let r = scan::run(&roots, depth, threads, &exclude, full);
+            let r = scan::run(&roots, depth, threads, &exclude, full, &Default::default());
             let (files, bytes, dups): (u64, u64, u64) =
                 r.homes.iter().fold((0, 0, 0), |a, h| (a.0 + h.files, a.1 + h.bytes, a.2 + h.dup_files));
             if let Some(p) = &index {
