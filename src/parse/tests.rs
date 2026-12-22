@@ -409,6 +409,23 @@ fn a_month_is_cut_into_row_groups_by_bytes() {
 }
 
 #[test]
+fn the_sources_list_counts_towards_a_row_group() {
+    // short texts read from a long path: `sources` is the big column, and it is under the cap too
+    let d = tmp("group-sources");
+    let deep = (0..3).fold(d.clone(), |p, _| p.join("p".repeat(200)));
+    fs::create_dir_all(&deep).unwrap();
+    let src = deep.join("s.jsonl");
+    fs::write(&src, lines(2, 60)).unwrap();
+    let j = Job { path: src.to_str().unwrap().into(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx: Ctx::default() };
+    run(vec![j], &d.join("out"), "t@x", 2, false, true, None);
+    let cap = 32 << 10;
+    super::merge::merge_month_in_groups(&d.join("out/_parts"), "2026-07", &d.join("cut"), "t@x", cap);
+    let g = groups_of(&d.join("cut/2026-07.parquet"));
+    assert!(g.len() > 1 && g.iter().all(|x| x.1 <= cap as i64), "a chunk above the cap: {g:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_channel_message_names_the_sessions_channel() {
     let m = engine::channel_of(r#"<channel source="plugin:discord:discord" chat_id="1551543230984757350" message_id="1" user="emraccoon" user_id="2" ts="2026-10-01T05:44:15.702Z"> hello </channel>"#);
     assert_eq!((m.via.as_str(), m.chat.as_str(), m.from_user.as_str()), ("plugin:discord:discord", "1551543230984757350", "emraccoon"));
