@@ -94,6 +94,15 @@ token columns of `meta/sessions.parquet` count only the months that have them. C
 tokens until their file is read again from its start. Re-index from scratch
 (move `~/.relic-scan` aside, then `relic-scan run`) to get the current shape.
 
+A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
+group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next
+run that adds a row to it. A sealed month is not written again unless a late row arrives: while no index runs, rewrite it in
+`~/.relic-scan` (same rows and keys, so its seal holds), then `relic-scan run`. A copy already exported then needs `--overwrite`.
+
+```sh
+M=2026-10; uv run --with pyarrow python -c 'import sys, pyarrow.parquet as p; f = p.ParquetFile(sys.argv[1]); w = p.ParquetWriter(sys.argv[2], f.schema_arrow, compression="zstd"); [w.write_batch(b) for b in f.iter_batches(10000)]; w.close()' $M.parquet $M.new && mv -f $M.new $M.parquet
+```
+
 ```sh
 # sessions per repository
 duckdb -c "select cat as repo, count(*) as sessions, sum(n_rows) as n_rows from 'meta/sessions.parquet' group by 1 order by sessions desc limit 10"
