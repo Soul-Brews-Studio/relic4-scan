@@ -25,6 +25,12 @@ fn group_bytes() -> usize {
     std::env::var("RELIC_SCAN_GROUP_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(256 << 20)
 }
 
+/// RELIC_SCAN_DAY_GROUPS=1: a row group never holds rows of two Bangkok days, so a later run can copy the days it does not
+/// touch (#99). Off until that is timed on a big store.
+fn day_groups() -> bool {
+    std::env::var("RELIC_SCAN_DAY_GROUPS").is_ok_and(|v| v == "1")
+}
+
 /// Split 0..n into ranges of at most `max_rows` rows and at most `max_bytes` bytes (by `size(i)`); a single row larger
 /// than `max_bytes` gets a range of its own.
 pub(super) fn byte_chunks(n: usize, size: impl Fn(usize) -> usize, max_rows: usize, max_bytes: usize) -> Vec<std::ops::Range<usize>> {
@@ -161,11 +167,12 @@ pub(super) fn content_key(c: &Cand) -> [u8; 16] {
 /// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts -> out/<month>.parquet.
 /// Returns (rows, new copies read).
 pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {
-    merge_month_in_groups(parts_dir, month, out, agent, group_bytes())
+    merge_month_in_groups(parts_dir, month, out, agent, group_bytes(), day_groups())
 }
 
-/// merge_month with row groups of at most `group` text bytes (a parameter, so tests need no environment variable).
-pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> (usize, usize) {
+/// merge_month with row groups of at most `group` text bytes, cut at each new day too if `by_day` (parameters, so tests
+/// need no environment variable).
+pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
     let mut cands: Vec<Cand> = vec![];
     let mut srcs: HashMap<i64, BTreeMap<String, i64>> = HashMap::new();
     let existing = out.join(format!("{month}.parquet"));
@@ -266,7 +273,14 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     // (set_max_row_group_bytes) guarantees nothing: it writes the first batch of a group whole and splits later ones by
     // the average row so far. A row larger than `group` is a group of its own; the writer also cuts at 1 Mi rows.
     let sizes: Vec<usize> = order.iter().map(|&i| row_bytes(i)).collect();
-    let groups = byte_chunks(order.len(), |k| sizes[k], usize::MAX, group);
+    // The rows are in the order of `ts`, so a day's rows stand together.
+    let day = |i: &usize| cands[*i].ts_th.as_deref().and_then(|t| t.get(..10));
+    let mut groups = vec![];
+    let mut start = 0;
+    for rows in order.chunk_by(|a, b| !by_day || day(a) == day(b)) {
+        groups.extend(byte_chunks(rows.len(), |k| sizes[start + k], usize::MAX, group).into_iter().map(|g| start + g.start..start + g.end));
+        start += rows.len();
+    }
     let batches = groups.iter().flat_map(|g| byte_chunks(g.len(), |k| sizes[g.start + k], batch_rows(), batch_bytes())
         .into_iter().map(|r| (g.start + r.start..g.start + r.end, g.end)));
     for (r, group_end) in batches {
