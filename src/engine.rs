@@ -193,9 +193,10 @@ pub fn usage_of(r: &Map<String, Value>) -> Usage {
     }
 }
 
-/// What a line says about its session as a whole: where it ran, what it is called, the branch, the Claude version.
+/// What a line says about its session as a whole: where it ran, what it is called, the branch, the agent's version.
 /// Claude writes `cwd`, `gitBranch` and `version` on its lines and the name as a `custom-title` (or `ai-title`) line;
-/// Codex writes `cwd` in the payload of its session_meta and turn_context lines.
+/// Codex writes `cwd` in the payload of its session_meta and turn_context lines; omp writes its version as
+/// `runtime.version` on the lines after its `session` line.
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct SessMeta {
     pub cwd: String,
@@ -220,7 +221,14 @@ pub fn sess_meta_of(r: &Map<String, Value>) -> SessMeta {
         "ai-title" => gstr(r.get("aiTitle")),
         _ => String::new(),
     };
-    SessMeta { cwd, title, branch: gstr(r.get("gitBranch")), version: gstr(r.get("version")), ..Default::default() }
+    SessMeta { cwd, title, branch: gstr(r.get("gitBranch")), version: version_of(r, &typ), ..Default::default() }
+}
+
+/// The version of the agent that wrote the line. The `version` of the line that opens an omp/pi (`session`) or thclaws
+/// (`header`) file is the number of the file format, and so is any `version` that is not a string.
+fn version_of(r: &Map<String, Value>, typ: &str) -> String {
+    let own = r.get("version").filter(|_| !matches!(typ, "session" | "header"));
+    get(r.get("runtime"), "version").or(own).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
 /// The channel a user message came in by: `<channel source="plugin:discord:discord" chat_id="…" user="…" …>`.
