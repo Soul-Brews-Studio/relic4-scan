@@ -317,7 +317,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
         ("chat", utf8(rows.iter().map(|r| Some(r.2.meta.chat.clone()).filter(|x| !x.is_empty())))),
         ("from_user", utf8(rows.iter().map(|r| Some(r.2.meta.from_user.clone()).filter(|x| !x.is_empty())))),
         // the models that answered (most answers first) and their answer counts; tokens summed over the session's API
-        // responses, each once (NULL-free: 0 when the transcript records none, as for Codex)
+        // responses, each once (NULL-free: 0 when the transcript records none)
         ("models", lists(ranked.iter().map(|r| r.0.clone()))),
         ("model_msgs", int_lists(ranked.iter().map(|r| r.1.clone()))),
         ("in_tokens", i64s(rows.iter().map(|r| Some(r.2.usage.inp)))),

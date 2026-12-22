@@ -6,7 +6,7 @@ session with the `expected.json` beside it. Run it with `cargo test --release --
 | Folder in `tests/fixtures/` | What it holds |
 |---|---|
 | `claude` | a main session and a subagent; rows on both sides of a Bangkok month's end |
-| `codex` | a current rollout, and an older one archived as `.jsonl.zst` |
+| `codex` | a current rollout (`token_usage_record` lines), and an older one archived as `.jsonl.zst` (only `token_count`) |
 | `omp` | a main session, during which omp was updated, and a subagent named for its task |
 | `omx` | a turns log: not a transcript, so no rows (the conversation is in the `.codex` sessions omx drives) |
 

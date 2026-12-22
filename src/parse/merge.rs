@@ -117,6 +117,18 @@ pub(super) fn cands_from(b: &RecordBatch, srcs: &mut HashMap<i64, BTreeMap<Strin
     }
 }
 
+/// `win` stays and `lose` folds into it: it takes the response id (its tokens follow the id) and the model only the other
+/// copy knows. An earlier run wrote a Codex row before its token line came: the row read again brings them. Of two ids
+/// the smaller one stays, so the order the copies were read in does not matter.
+fn lend(cands: &mut [Cand], win: usize, lose: usize) {
+    if let Some(id) = &cands[lose].msg_id && cands[win].msg_id.as_ref().is_none_or(|w| id < w) {
+        cands[win].msg_id = Some(id.clone());
+    }
+    if cands[win].model.is_none() && cands[lose].model.is_some() {
+        cands[win].model = cands[lose].model.clone();
+    }
+}
+
 /// What a row says, as one key: text and thinking by (sid, s, role, ts, text); a tool row by (sid, s, ts, idx, kind,
 /// call_id, name, body, err). Two rows with the same key are the same message, whichever line held them.
 pub(super) fn content_key(c: &Cand) -> [u8; 16] {
@@ -173,14 +185,29 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
         }
     }
     let copies = cands.len() - had;
+    // each response's tokens, the largest any copy recorded: taken before the copies are folded
+    let mut tokens: HashMap<String, [Option<i64>; 4]> = HashMap::new();
+    for c in &cands {
+        if let (Some(id), true) = (&c.msg_id, c.tok[0].is_some()) {
+            match tokens.get_mut(id) {
+                Some(t) => (0..4).for_each(|k| t[k] = t[k].max(c.tok[k])),
+                None => {
+                    tokens.insert(id.clone(), c.tok);
+                }
+            }
+        }
+    }
     // first copy wins: lowest (file, line) per (s, h, idx)
     let mut keep: HashMap<(String, i64, i64), usize> = HashMap::with_capacity(cands.len());
-    for (i, c) in cands.iter().enumerate() {
-        let k = (c.s.clone(), c.h, c.idx);
-        match keep.get(&k) {
-            Some(&o) if cands[o].first <= c.first => {}
-            _ => {
-                keep.insert(k, i);
+    for i in 0..cands.len() {
+        match keep.entry((cands[i].s.clone(), cands[i].h, cands[i].idx)) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let (win, lose) = if cands[*o.get()].first <= cands[i].first { (*o.get(), i) } else { (i, *o.get()) };
+                lend(&mut cands, win, lose);
+                o.insert(win);
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(i);
             }
         }
     }
@@ -193,7 +220,10 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     kept.sort_by(|&a, &b| cands[a].first.cmp(&cands[b].first).then(cands[a].h.cmp(&cands[b].h)).then(cands[a].idx.cmp(&cands[b].idx)));
     for i in kept {
         match same.entry(content_key(&cands[i])) {
-            std::collections::hash_map::Entry::Occupied(o) => also.entry(*o.get()).or_default().push(cands[i].h),
+            std::collections::hash_map::Entry::Occupied(o) => {
+                also.entry(*o.get()).or_default().push(cands[i].h);
+                lend(&mut cands, *o.get(), i);
+            }
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(i);
             }
@@ -204,18 +234,10 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
         let (x, y) = (&cands[a], &cands[b]);
         (x.ts.as_deref(), x.s.as_str(), x.h, x.idx).cmp(&(y.ts.as_deref(), y.s.as_str(), y.h, y.idx))
     });
-    // one API response is several rows (one per content block, and every copy of its lines): its output tokens stay on
-    // the first of them only, the largest any copy recorded, so sum(out_tokens) counts each response once
-    let mut tokens: HashMap<&str, (usize, [Option<i64>; 4])> = HashMap::new();
-    for &i in &order {
-        if let (Some(id), true) = (cands[i].msg_id.as_deref(), cands[i].tok[0].is_some()) {
-            let e = tokens.entry(id).or_insert((i, cands[i].tok));
-            for k in 0..4 {
-                e.1[k] = e.1[k].max(cands[i].tok[k]);
-            }
-        }
-    }
-    let first_of: HashMap<usize, [Option<i64>; 4]> = tokens.into_values().collect();
+    // one API response is several rows (one per content block, and every copy of its lines): its tokens stay on the first
+    // of them only, so sum(out_tokens) counts each response once
+    let first_of: HashMap<usize, [Option<i64>; 4]> = order.iter()
+        .filter_map(|&i| tokens.remove(cands[i].msg_id.as_deref()?).map(|t| (i, t))).collect();
     let u = |n: &str| Field::new(n, DataType::Utf8, true);
     let list = |n: &str| Field::new(n, DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true);
     let schema = Arc::new(Schema::new(vec![

@@ -167,7 +167,8 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                     touched.push(k.clone()); // a row counts once per session, however many of its copies it holds
                 }
             }
-            // an answer: the row that carries its tokens, or an assistant text row with no response id (Codex)
+            // an answer: the row that carries its tokens, or an assistant text row with no response id (a
+            // Codex response that was interrupted, or a transcript that records no tokens)
             let n = |c: Option<&Int64Array>| c.and_then(|a| (!a.is_null(i)).then(|| a.value(i))).unwrap_or(0);
             let has_tokens = t_out.is_some_and(|a| !a.is_null(i));
             let answer = has_tokens || (is_text && opt(role, i) == Some("assistant") && msg_id.is_none_or(|a| a.is_null(i)));
