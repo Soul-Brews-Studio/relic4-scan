@@ -7,7 +7,7 @@ session with the `expected.json` beside it. Run it with `cargo test --release --
 |---|---|
 | `claude` | a main session and a subagent; rows on both sides of a Bangkok month's end |
 | `codex` | a current rollout, and an older one archived as `.jsonl.zst` |
-| `omp` | a main session and a subagent named for its task |
+| `omp` | a main session, during which omp was updated, and a subagent named for its task |
 | `omx` | a turns log: not a transcript, so no rows (the conversation is in the `.codex` sessions omx drives) |
 
 Every transcript there also has one line with a byte that is not UTF-8 and a last line cut half way. The broken line gives
@@ -23,7 +23,8 @@ not counted: its agent is still writing it. When it is complete, the next run ad
 - `known_gaps` in it lists where the output is wrong today, word for word as the test prints it. Fixing the parser makes the
   test fail until the entry is removed.
 
-The omp fixture is made from the fields the parser reads, not from a real omp file.
+The omp fixture has the line types and the `title`, `session` and `runtime` fields seen in real omp files (#106). The rest of its
+lines is the fields the parser reads, not copied from a real file.
 
 ## A new agent
 
