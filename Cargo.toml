@@ -1,6 +1,6 @@
 [package]
 name = "relic-scan"
-version = "26.12.22-alpha.1018"
+version = "26.12.22-alpha.1127"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
