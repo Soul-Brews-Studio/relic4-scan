@@ -32,6 +32,8 @@ pub struct Report {
     pub copies: u64,
     pub resumed: u64,
     pub past_changed: u64,
+    /// lines read that were not JSON (a torn write, bad UTF-8): skipped, the rest of their file is indexed
+    pub bad_lines: u64,
 }
 
 
@@ -218,18 +220,17 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         eprintln!("run: {} files could not be opened (no permission); they are listed in meta/unreadable.json", num(unopenable.len() as u64));
     }
     // the ledger: what each new or rewritten path is, wherever its lines were read before (ledger.rs)
-    let mut ledg = ledger::load(outp);
-    if ledg.is_none() && !dry_run && !st.is_empty() {
+    if !ledger::exists(outp) && !dry_run && !st.is_empty() {
         let tl = std::time::Instant::now();
         let n = ledger::seed(outp, &mut st, threads);
         eprintln!("ledger: seeded {} files from the state in {:.1}s -> {}/_ledger.tsv", num(n as u64), tl.elapsed().as_secs_f64(), out);
-        ledg = ledger::load(outp);
     }
     let mut copies: Vec<(String, ledger::Version)> = vec![];
     let (mut resumed, mut past_changed, mut never) = (0u64, 0u64, 0u64);
-    if let Some(l) = ledg.as_ref().filter(|l| l.entries > 0) {
-        let fresh: Vec<String> = jobs.iter().filter(|j| j.ctx.offset == 0).map(|j| j.path.clone()).collect();
-        let answers: HashMap<String, ledger::Answer> = fresh.iter().cloned().zip(ledger::answer_all(l, &fresh, threads)).collect();
+    // only a file read from its start is looked up; a run where files only grew does not open the ledger (#96)
+    let fresh: Vec<String> = jobs.iter().filter(|j| j.ctx.offset == 0).map(|j| j.path.clone()).collect();
+    if let Some(answers) = (!fresh.is_empty()).then(|| ledger::answer_all(outp, &fresh, threads)).flatten() {
+        let answers: HashMap<String, ledger::Answer> = fresh.iter().cloned().zip(answers).collect();
         let at: HashMap<String, usize> = changes.iter().enumerate().map(|(i, c)| (c.1.clone(), i)).collect();
         jobs.retain_mut(|j| {
             let Some(a) = answers.get(&j.path) else { return true };
@@ -321,10 +322,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let sizes: std::collections::HashMap<String, (u64, u64, u64)> =
         r.files.iter().map(|f| (f.path.clone(), (f.dev, f.ino, f.size))).collect();
     PHASE.store(2, Relaxed);
-    let done = if jobs.is_empty() { Default::default() } else { parse::run(jobs, outp, &agent, threads, jt_compat, false, range.as_ref()) };
+    let (done, bad_lines) = if jobs.is_empty() { Default::default() } else { parse::run_counted(jobs, outp, &agent, threads, jt_compat, false, range.as_ref()) };
     if CANCEL.load(Relaxed) && PHASE.load(Relaxed) == 2 {
         return stopped(report); // parse::run stopped before its merge: OUT and the state are as they were
     }
+    let report = Report { bad_lines, ..report };
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
         let (dev, ino, size) = sizes.get(&p).copied().unwrap_or_default();
@@ -427,6 +429,39 @@ mod tests {
         assert_eq!(log[2]["diff"], serde_json::json!([["grown", f.display().to_string(), std::fs::metadata(&f).unwrap().len(),
                                                        std::fs::metadata(&f).unwrap().len() - more.len() as u64]]));
         assert!(log[0]["rows"].as_i64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A run where files only grew still appends to the ledger; a missing ledger is seeded by a run, never by a check (#96).
+    #[test]
+    fn the_ledger_is_kept_when_nothing_is_looked_up() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-lazy", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (root, out) = (d.join("root"), d.join("out"));
+        let proj = root.join(".claude/projects/-tmp-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let f = proj.join("0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl");
+        let line = |w: &str| format!(r#"{{"type":"user","sessionId":"s1","timestamp":"2026-07-01T00:00:00.000Z","message":{{"role":"user","content":"{w}"}}}}"#) + "\n";
+        let grow = |w: &str| std::fs::OpenOptions::new().create(true).append(true).open(&f).unwrap().write_all(line(w).as_bytes()).unwrap();
+        let hows = || -> Vec<String> {
+            std::fs::read_to_string(ledger::path(&out)).unwrap().lines().skip(1).map(|l| l.rsplit('\t').next().unwrap().to_string()).collect()
+        };
+        grow("one");
+        run_inner(args(&root, &out, false), None, false);
+        grow("two");
+        assert_eq!(run_inner(args(&root, &out, false), None, false).grown, 1);
+        assert_eq!(hows(), ["read", "read"]);
+        assert_eq!(ledger::load(&out, None).unwrap().by_first.values().map(|v| v.len()).collect::<Vec<_>>(), [2]);
+
+        // an index from before the ledger: its state has no chains
+        std::fs::remove_file(ledger::path(&out)).unwrap();
+        let mut st = state::load(&out);
+        st.values_mut().for_each(|s| s.ctx.chain = Default::default());
+        state::save(&out, &st);
+        run_inner(args(&root, &out, true), None, false);
+        assert!(!ledger::exists(&out), "a check does not seed");
+        run_inner(args(&root, &out, false), None, false);
+        assert_eq!(hows(), ["seed"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

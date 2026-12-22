@@ -18,13 +18,13 @@
 //! repo, anywhere under the roots. They are not parsed into months; they are listed in meta/jsonl.parquet with
 //! a verdict, so every .jsonl on the machine is accounted for in one pass.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
-use ignore::{WalkBuilder, WalkState};
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::Serialize;
 
 /// Live counters for the progress line while a scan runs (the walk takes ~10 s on an M5 Mac and prints nothing else).
@@ -246,62 +246,78 @@ pub fn vault_of(path: &str) -> Option<&str> {
     path.rfind("/ψ/").map(|i| &path[..i + "/ψ".len()])
 }
 
-/// Every *.jsonl under one home (no depth limit).
-fn list_home(home: &Path, kind: &'static str, threads: usize, by_shape: bool) -> Vec<FileEntry> {
-    let out: Arc<Mutex<Vec<FileEntry>>> = Arc::default();
-    let label = home.to_string_lossy().to_string();
-    let o = out.clone();
-    walker(home, None, threads)
-        .filter_entry(move |e| {
-            !e.file_name().to_str().is_some_and(|n| {
-                SKIP_IN_HOME.contains(&n) || n == "node_modules" || n == ".git"
-                    // a shape home lists named homes inside it on their own (they are homes too); a named home
-                    // keeps what is nested in it (~/.claude/jobs/*/tmp/.thclaws was never seen by the home walk)
-                    || (by_shape && e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && agent_kind(n).is_some())
-            })
+/// Every *.jsonl under the homes (no depth limit), in one walk with every home as a root: a pool of threads per home
+/// cost more than the listing itself on a machine with 10,000 small homes (#95). Homes in the order given, files by
+/// path inside each. A home inside another is its own root, so a file under both is listed once for each.
+fn list_homes(homes: &[(PathBuf, &'static str)], threads: usize) -> Vec<FileEntry> {
+    let Some(((first, _), rest)) = homes.split_first() else { return vec![] };
+    let index: HashMap<&Path, usize> = homes.iter().enumerate().map(|(i, (p, _))| (p.as_path(), i)).collect();
+    let labels: Vec<String> = homes.iter().map(|(p, _)| p.to_string_lossy().to_string()).collect();
+    let out: Mutex<Vec<(usize, FileEntry)>> = Mutex::default();
+    let mut w = walker(first, None, threads);
+    for (p, _) in rest {
+        w.add(p);
+    }
+    w.filter_entry(|e| {
+        !e.file_name().to_str().is_some_and(|n| {
+            SKIP_IN_HOME.contains(&n) || n == "node_modules" || n == ".git"
+                // a shape home lists named homes inside it on their own (they are homes too); a named home
+                // keeps what is nested in it (~/.claude/jobs/*/tmp/.thclaws was never seen by the home walk)
+                || (e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && agent_kind(n).is_some()
+                    && root_of(e).is_some_and(by_shape))
         })
-        .build_parallel()
-        .run(|| {
-            let o = o.clone();
-            let label = label.clone();
-            Box::new(move |res| {
-                if crate::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
-                        return WalkState::Quit; // Stop on the page: the walk ends, the run then stops before writing
-                    }
-                    let e = match res {
-                        Ok(e) => e,
-                        Err(err) => {
-                            note_unreadable(&err);
-                            return WalkState::Continue;
-                        }
-                    };
-                if !is_jsonl(e.path()) {
+    })
+    .build_parallel()
+    .run(|| {
+        Box::new(|res| {
+            if crate::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                return WalkState::Quit; // Stop on the page: the walk ends, the run then stops before writing
+            }
+            let e = match res {
+                Ok(e) => e,
+                Err(err) => {
+                    note_unreadable(&err);
                     return WalkState::Continue;
                 }
-                // follow a symlinked file (dead links drop here), like statSync in jt
-                let Ok(md) = std::fs::metadata(e.path()) else { return WalkState::Continue };
-                if !md.is_file() {
-                    return WalkState::Continue;
-                }
-                let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-                LISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                o.lock().unwrap().push(FileEntry {
-                    path: e.path().to_string_lossy().to_string(),
-                    home: label.clone(),
-                    kind: kind.to_string(),
-                    agent: String::new(),
-                    verdict: String::new(),
-                    size: md.len(),
-                    mtime,
-                    dev: md.dev(),
-                    ino: md.ino(),
-                });
-                WalkState::Continue
-            })
-        });
-    let mut v = std::mem::take(&mut *out.lock().unwrap());
-    v.sort_by(|a, b| a.path.cmp(&b.path));
-    v
+            };
+            if !is_jsonl(e.path()) {
+                return WalkState::Continue;
+            }
+            // follow a symlinked file (dead links drop here), like statSync in jt
+            let Ok(md) = std::fs::metadata(e.path()) else { return WalkState::Continue };
+            if !md.is_file() {
+                return WalkState::Continue;
+            }
+            let Some(&i) = root_of(&e).and_then(|r| index.get(r)) else { return WalkState::Continue };
+            let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            LISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out.lock().unwrap().push((i, FileEntry {
+                path: e.path().to_string_lossy().to_string(),
+                home: labels[i].clone(),
+                kind: homes[i].1.to_string(),
+                agent: String::new(),
+                verdict: String::new(),
+                size: md.len(),
+                mtime,
+                dev: md.dev(),
+                ino: md.ino(),
+            }));
+            WalkState::Continue
+        })
+    });
+    let mut v = out.into_inner().unwrap();
+    v.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+    v.into_iter().map(|(_, f)| f).collect()
+}
+
+/// The walk root an entry was reached from: its ancestor, as many levels up as the entry is deep.
+fn root_of(e: &DirEntry) -> Option<&Path> {
+    e.path().ancestors().nth(e.depth())
+}
+
+/// A home whose name does not say it is one: it was found by the shape of the transcripts in it.
+fn by_shape(home: &Path) -> bool {
+    home.file_name().and_then(|n| n.to_str()).and_then(agent_kind).is_none()
 }
 
 /// Every `ψ` folder (or link to one) the walk passed; vault::index reads them once the scan is done.
@@ -360,17 +376,17 @@ pub fn run(roots: &[String], depth: usize, threads: usize, exclude: &[String], f
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut files = Vec::new();
     let mut out = Vec::new();
+    let mut listed = list_homes(&homes, threads);
+    sniff_all(&mut listed, threads, full);
+    let mut listed = listed.into_iter().peekable();
     for (path, kind) in &homes {
         let mut h = Home {
             path: path.to_string_lossy().to_string(), kind: kind.to_string(), origin: origin(&path.to_string_lossy()).to_string(), files: 0, bytes: 0, dup_files: 0,
             newest: None, main: 0, subagent: 0, workflow_agent: 0, transcripts: 0, empty_sessions: 0, not_transcripts: 0,
-            found_by: if path.file_name().and_then(|n| n.to_str()).and_then(agent_kind).is_some() { "name".into() } else { "shape".into() },
+            found_by: if by_shape(path) { "shape".into() } else { "name".into() },
         };
         let mut newest = 0i64;
-        let by_shape = path.file_name().and_then(|n| n.to_str()).and_then(agent_kind).is_none();
-        let mut listed = list_home(path, kind, threads, by_shape);
-        sniff_all(&mut listed, threads, full);
-        for f in listed {
+        while let Some(f) = listed.next_if(|f| f.home == h.path) {
             if !seen.insert((f.dev, f.ino)) {
                 h.dup_files += 1; // the same inode under an earlier home
                 continue;
@@ -484,5 +500,58 @@ mod tests {
         assert_eq!(shape_root(Path::new("/m/sessions/2026/07/01/rollout-a.jsonl")).unwrap(), (PathBuf::from("/m/sessions"), "codex"));
         assert_eq!(vault_of("/r/neo/ψ/memory/x.jsonl"), Some("/r/neo/ψ"));
         assert_eq!(vault_of("/r/neo/x.jsonl"), None);
+    }
+
+    /// One walk over nested, linked and empty homes gives what a walk per home gives: the same home for every file,
+    /// in the same order (#95).
+    #[test]
+    fn one_walk_keeps_each_file_with_its_home() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-one-walk", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let u = |n: u8| format!("0b867d73-405b-4b03-8c46-aee7648f1b{n:02x}.jsonl");
+        let line = "{\"type\":\"user\",\"sessionId\":\"s\",\"uuid\":\"u\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        let put = |rel: &str, text: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        put(&format!("a/.claude/projects/p/{}", u(1)), line);
+        put("a/.claude/jobs/j/tmp/.thclaws/sessions/in-named.jsonl", line); // stays with the named home around it
+        put("a/.claude/plugins/x/skipped.jsonl", line);
+        put(&format!("copy/projects/p/{}", u(2)), line); // makes copy/projects a home by shape
+        put(&format!("copy/projects/p/.codex/sessions/{}", u(3)), line); // a named home inside it
+        put(&format!("copy/projects/p/.codex/sub/.omx/{}", u(4)), line); // and one inside that: part of .codex
+        put(&format!("junk/x/{}", u(5)), ""); // a shape home with no transcript is dropped
+        put("z/.omx/logs/turns.jsonl", line);
+        std::fs::create_dir_all(d.join("empty/.omx")).unwrap();
+        std::fs::hard_link(d.join(format!("a/.claude/projects/p/{}", u(1))), d.join("z/.omx/logs/again.jsonl")).unwrap();
+        std::os::unix::fs::symlink(d.join("z/.omx/logs/turns.jsonl"), d.join("z/.omx/logs/zlink.jsonl")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("z/.omx/logs/dead.jsonl")).unwrap();
+
+        let root = d.to_string_lossy().to_string();
+        let (homes, _) = find_homes(std::slice::from_ref(&root), 12, 4, &[]);
+        let key = |v: Vec<FileEntry>| -> Vec<(String, String, String)> {
+            v.into_iter().map(|f| (f.home.replace(&root, ""), f.path.replace(&f.home, ""), f.kind)).collect()
+        };
+        let one_by_one: Vec<_> = homes.iter().flat_map(|h| key(list_homes(std::slice::from_ref(h), 1))).collect();
+        assert_eq!(key(list_homes(&homes, 4)), one_by_one);
+        assert!(list_homes(&[], 4).is_empty());
+
+        let r = run(std::slice::from_ref(&root), 12, 4, &[], true);
+        let got: Vec<(String, String)> = r.files.iter().map(|f| (f.home.replace(&root, ""), f.path.replace(&f.home, ""))).collect();
+        let want = [
+            ("/a/.claude", "/jobs/j/tmp/.thclaws/sessions/in-named.jsonl".to_string()),
+            ("/a/.claude", format!("/projects/p/{}", u(1))),
+            ("/copy/projects", format!("/p/{}", u(2))),
+            ("/copy/projects/p/.codex", format!("/sessions/{}", u(3))),
+            ("/copy/projects/p/.codex", format!("/sub/.omx/{}", u(4))),
+            ("/z/.omx", "/logs/turns.jsonl".to_string()),
+        ];
+        assert_eq!(got, want.map(|(h, p)| (h.to_string(), p)));
+        let homes: Vec<(String, u64, u64)> = r.homes.iter().map(|h| (h.path.replace(&root, ""), h.files, h.dup_files)).collect();
+        assert_eq!(homes, [("/a/.claude", 2, 0), ("/copy/projects", 1, 0), ("/copy/projects/p/.codex", 2, 0), ("/empty/.omx", 0, 0), ("/z/.omx", 1, 2)]
+            .map(|(p, f, n)| (p.to_string(), f, n)));
+        assert_eq!(r.loose.iter().map(|f| f.path.replace(&root, "")).collect::<Vec<_>>(), [format!("/junk/x/{}", u(5))]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

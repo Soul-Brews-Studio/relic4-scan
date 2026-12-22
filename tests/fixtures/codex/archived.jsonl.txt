@@ -1,0 +1,7 @@
+{"timestamp":"2026-07-02T03:00:00.000Z","type":"session_meta","payload":{"id":"33333333-cccc-4ccc-8ccc-000000000003","timestamp":"2026-07-02T03:00:00.000Z","cwd":"/work/shop","cli_version":"0.90.0"}}
+{"timestamp":"2026-07-02T03:00:01.000Z","type":"turn_context","payload":{"cwd":"/work/shop","model":"gpt-6-astra"}}
+{"timestamp":"2026-07-02T03:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Show the readme."}]}}
+{"timestamp":"2026-07-02T03:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"torn <FF> bytes"}]}}
+{"timestamp":"2026-07-02T03:00:04.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"cat\",\"README.md\"]}","call_id":"call_9"}}
+{"timestamp":"2026-07-02T03:00:05.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_9","output":{"content":"# Shop","success":true}}}
+{"timestamp":"2026-07-02T03:00:06.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Cut off in the archive."}]}}

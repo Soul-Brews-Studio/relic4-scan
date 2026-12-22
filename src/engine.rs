@@ -271,6 +271,11 @@ fn block_text(c: Option<&Value>) -> String {
     }
 }
 
+/// A list of content blocks ({"type":"input_text","text":…}, {"type":"input_image",…}), not any other JSON list.
+fn is_blocks(a: &[Value]) -> bool {
+    !a.is_empty() && a.iter().all(|b| b.get("type").is_some_and(|t| matches!(t.as_str(), Some("input_text" | "output_text" | "text" | "input_image"))))
+}
+
 pub struct Tool {
     pub kind: &'static str,
     pub call_id: String,
@@ -296,6 +301,8 @@ pub fn extract_tools(line: &[u8], r: &Map<String, Value>) -> Vec<Tool> {
                 let o = get(p, "output");
                 let body = match o {
                     Some(Value::Object(m)) => gstr(m.get("content")),
+                    // Codex 0.166 writes a custom tool's output as a list of blocks: its text, as for a Claude result
+                    Some(Value::Array(a)) if is_blocks(a) => block_text(o),
                     other => gstr(other),
                 };
                 out.push(Tool { kind: "result", call_id: gstr(get(p, "call_id")), name: String::new(), body, err: false });
