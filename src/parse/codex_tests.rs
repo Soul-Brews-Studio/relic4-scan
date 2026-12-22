@@ -241,3 +241,50 @@ fn random_lines_cut_anywhere_equal_a_cold_run() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Shapes from a store with old Codex files (#121): 0.39 wrote the token_count before the response's rows and a
+/// turn_context between two responses; a response can have no row at all; a session's last token_count can count nothing.
+#[test]
+fn a_token_line_without_rows_gets_a_row_of_its_own() {
+    let d = tmp("codex-alone");
+    let turn = |at, m: &str| line("turn_context", at, &format!(r#"{{"model":"{m}"}}"#));
+    let say = |at, t: &str| line("response_item", at, &format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{t}"}}]}}"#));
+    let nothing = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":999},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":0}}}"#;
+    let l = [
+        line("session_meta", 0, r#"{"id":"x1","cwd":"/work/shop"}"#),
+        turn(1, "gpt-a"), count(2, 1, 1), say(3, "one"), line("response_item", 4, r#"{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}"#),
+        turn(5, "gpt-a"), count(6, 3, 2), say(7, "two"),
+        // an answer without text gives no row; then a response of which nothing was written
+        turn(8, "gpt-b"), say(9, ""), record(10, "resp_3", 4), count(10, 7, 4), record(11, "resp_4", 8), count(11, 15, 8), say(12, "five"),
+        line("event_msg", 13, nothing),
+    ];
+    let p = d.join("rollout-x.jsonl");
+    fs::write(&p, l.concat()).unwrap();
+    let cold = d.join("cold");
+    index(&[(&p, &Ctx::default())], &cold, 1 << 20);
+    let tc = |n: usize| format!("tc_{:016x}", engine::key(l[n].trim_end().as_bytes()));
+    let t = |a: &str, m: &str, id: &str, n: &str| (a.to_string(), m.to_string(), id.to_string(), n.to_string());
+    assert_eq!(told(&cold), vec![
+        t("", "gpt-a", &tc(2), "1,10,100,1"), t("one", "gpt-a", "", ",,,"), t("c1", "gpt-a", "", ",,,"),
+        t("", "gpt-a", &tc(6), "2,20,200,2"), t("two", "gpt-a", "", ",,,"),
+        t("", "gpt-b", "resp_3", "4,40,400,4"), t("", "gpt-b", "resp_4", "8,80,800,8"), t("five", "gpt-b", "", ",,,"),
+    ]);
+    // such a row is a thinking row without text, of the token line's own type
+    let own: Vec<String> = rows(&cold).iter().map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).filter(|c| !c[19].is_empty())
+        .map(|c| format!("{} {} {} {:?}", c[0], c[4], c[5], c[9])).collect();
+    assert_eq!(own, ["thinking thinking event_msg \"\"", "thinking thinking event_msg \"\"", "thinking thinking token_usage_record \"\"",
+                     "thinking thinking token_usage_record \"\""]);
+    // the session's sum is the file's last total that counts something: 15 of each unit
+    let sum: i64 = told(&cold).iter().filter_map(|x| x.3.split(',').next().unwrap().parse::<i64>().ok()).sum();
+    assert_eq!(sum, 15);
+    // a run that ends anywhere and goes on gives the same rows: no row twice, none missing
+    for a in 1..l.len() {
+        let o = d.join(format!("cut-{a}"));
+        fs::write(&p, l[..a].concat()).unwrap();
+        let c = index(&[(&p, &Ctx::default())], &o, 1 << 20).remove(0);
+        fs::write(&p, l.concat()).unwrap();
+        index(&[(&p, &c)], &o, 1 << 20);
+        assert_eq!(rows(&o), rows(&cold), "cut after line {a}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}

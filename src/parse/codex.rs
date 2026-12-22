@@ -2,6 +2,10 @@
 //! response's id and, right after it, an `event_msg` `token_count` (older versions: only the token_count). So the rows
 //! the model wrote wait here until that line comes, then all of them get its msg_id and tokens (the merge keeps the
 //! tokens on one row per msg_id, as for Claude).
+//!
+//! A token line that finds no row waiting gets a row of its own (`alone`), so the session's sums still equal the file's
+//! total: a response whose output was not saved (an empty answer), and every response of Codex 0.39 and thereabouts,
+//! which wrote the token_count before the response's rows and a turn_context between two responses.
 
 use serde_json::{Map, Value};
 
@@ -14,6 +18,12 @@ pub(super) struct Cost {
     inp: i64,
     cache_read: Option<i64>,
     cache_write: Option<i64>,
+}
+
+impl Cost {
+    fn is_nothing(&self) -> bool {
+        (self.out, self.inp, self.cache_read.unwrap_or(0), self.cache_write.unwrap_or(0)) == (0, 0, 0, 0)
+    }
 }
 
 fn cost(u: &Value) -> Option<Cost> {
@@ -42,7 +52,9 @@ pub(super) fn mark_of(r: &Map<String, Value>) -> Option<Mark> {
         "event_msg" => match p.get("type")?.as_str()? {
             "task_started" | "turn_aborted" => Some(Mark::Turn),
             // info is null when the line only tells the rate limits
-            "token_count" => Some(Mark::Count(p.get("info")?.get("total_token_usage")?.clone(), cost(p.get("info")?.get("last_token_usage")?)?)),
+            // and a line that counts nothing (seen as a session's last one, with a total of nothing too) is no response
+            "token_count" => Some(Mark::Count(p.get("info")?.get("total_token_usage")?.clone(),
+                                              cost(p.get("info")?.get("last_token_usage")?).filter(|c| !c.is_nothing())?)),
             _ => None,
         },
         _ => None,
@@ -65,28 +77,34 @@ impl Held {
         self.rows.push((r, old));
     }
 
-    pub(super) fn mark(&mut self, m: Mark, line: &[u8], emit: &mut dyn FnMut(Raw)) {
-        match m {
+    /// Returns the response the line tells the cost of, if no row was waiting for it: `alone` makes its row.
+    pub(super) fn mark(&mut self, m: Mark, line: &[u8], emit: &mut dyn FnMut(Raw)) -> Option<(String, Cost)> {
+        let usage = match m {
             Mark::Turn => {
                 self.flush(None, emit);
                 self.twin = None; // nothing from before the turn is waited for: look_back may start here
+                return None;
             }
             Mark::Record(id, c) => {
-                self.flush(Some((id, c)), emit);
                 self.twin = Some(c);
+                (id, c)
             }
             Mark::Count(total, c) => {
                 if self.total.as_ref() == Some(&total) {
-                    return;
+                    return None;
                 }
                 self.total = Some(total);
-                if self.twin.take() != Some(c) {
-                    // it names no response: its own hash is the id, the same in every copy of the file (without the
-                    // line's end, which a last line may not have yet)
-                    self.flush(Some((format!("tc_{:016x}", engine::key(line.trim_ascii_end())), c)), emit);
+                if self.twin.take() == Some(c) {
+                    return None;
                 }
+                // it names no response: its own hash is the id, the same in every copy of the file (without the
+                // line's end, which a last line may not have yet)
+                (format!("tc_{:016x}", engine::key(line.trim_ascii_end())), c)
             }
-        }
+        };
+        let none = self.rows.is_empty();
+        self.flush(Some(usage.clone()), emit);
+        none.then_some(usage)
     }
 
     /// Let the rows go: with their response's id and tokens, or without (a turn or the file ends first).
@@ -100,6 +118,19 @@ impl Held {
             }
             emit(r);
         }
+    }
+}
+
+/// The row of a response that has no other: a thinking row without text (the model worked, nothing of it was saved), with
+/// the token line's own type, hash and time. It carries the response's id and tokens.
+pub(super) fn alone(p: &At, typ: &str, (id, c): (String, Cost)) -> Raw {
+    let stp = engine::stamp(p.ts);
+    Raw {
+        month: stp.month, s: "thinking", h: p.h, idx: 0, engine: p.eng, role: Some("thinking".into()), typ: Some(typ.into()),
+        sid: p.session.to_string(), ts: stp.ts, ts_th: stp.ts_th, text: Some(String::new()), kind: None, call_id: None, name: None,
+        body: None, err: None, red: None, model: (!p.turn.is_empty()).then(|| p.turn.to_string()), msg_id: Some(id),
+        out_tokens: Some(c.out), in_tokens: Some(c.inp), cache_read: c.cache_read, cache_write: c.cache_write,
+        file: p.file.clone(), line: p.line,
     }
 }
 
