@@ -195,3 +195,49 @@ fn a_file_that_changes_its_source_and_odd_usage() {
 fn told_all(out: &Path) -> Vec<(String, bool, String)> {
     rows(out).iter().map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).map(|c| (c[9].clone(), !c[19].is_empty(), c[20..24].join(","))).collect()
 }
+
+/// Made-up files of random lines, each cut at two random places. Model rows may stand between a record and its token_count;
+/// a repeated token_count may not (Codex writes the two together).
+#[test]
+fn random_lines_cut_anywhere_equal_a_cold_run() {
+    let d = tmp("codex-random");
+    let mut x = 7u64;
+    let mut rnd = |n: usize| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) as usize % n
+    };
+    for round in 0..60 {
+        let (mut l, mut total, mut last, mut ids, mut due) = (vec![], 0, 0, 0, false);
+        for at in 0..8 + rnd(30) {
+            l.push(match rnd(10) {
+                0..=3 => line("response_item", at, &format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"m{at}"}}]}}"#)),
+                4 | 5 => {
+                    (ids, last, due) = (ids + 1, 1 + rnd(3) as i64, true);
+                    record(at, &format!("resp_{ids}"), last)
+                }
+                6 if last > 0 => {
+                    (total, due) = (total + last, false);
+                    count(at, total, last)
+                }
+                7 if total > 0 && !due => count(at, total, last),
+                8 => line("turn_context", at, &format!(r#"{{"model":"gpt-{at}"}}"#)),
+                _ => line("event_msg", at, [r#"{"type":"turn_aborted"}"#, r#"{"type":"token_count","info":null}"#, r#"{"type":"other"}"#][rnd(3)]),
+            });
+        }
+        let p = d.join("rollout-x.jsonl");
+        fs::write(&p, l.concat()).unwrap();
+        let (cold, o) = (d.join(format!("cold-{round}")), d.join(format!("cut-{round}")));
+        index(&[(&p, &Ctx::default())], &cold, 1 << 20);
+        if !cold.join("2026-07.parquet").exists() {
+            continue;
+        }
+        let a = 1 + rnd(l.len() - 1);
+        let mut ctx = Ctx::default();
+        for n in [a, a + rnd(l.len() - a), l.len()] {
+            fs::write(&p, l[..n].concat()).unwrap();
+            ctx = index(&[(&p, &ctx)], &o, 1 << 20).remove(0);
+        }
+        assert_eq!(rows(&o), rows(&cold), "round {round}, cut after line {a}:\n{}", l.concat());
+    }
+    let _ = fs::remove_dir_all(&d);
+}

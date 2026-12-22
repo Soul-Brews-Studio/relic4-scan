@@ -67,7 +67,10 @@ impl Held {
 
     pub(super) fn mark(&mut self, m: Mark, line: &[u8], emit: &mut dyn FnMut(Raw)) {
         match m {
-            Mark::Turn => self.flush(None, emit),
+            Mark::Turn => {
+                self.flush(None, emit);
+                self.twin = None; // nothing from before the turn is waited for: look_back may start here
+            }
             Mark::Record(id, c) => {
                 self.flush(Some((id, c)), emit);
                 self.twin = Some(c);
@@ -122,21 +125,29 @@ pub(super) fn look_back(path: &str, end: u64) -> Option<(Vec<u8>, Held)> {
         if pos < buf.len() && memchr::memmem::find(&buf[pos..], b"\"payload\"").is_none() {
             return None;
         }
-        // the last mark, the total before it, and whether both are sure
-        let (mut at, mut before, mut sure, mut total) = (pos, None, from == 0, None);
+        // the last mark and the total before it: sure once a total was seen (the first one may repeat one before the
+        // window), or when the file starts here. As in Held::mark, a record's own token_count is no mark
+        let (mut at, mut before, mut sure, mut total, mut twin) = (pos, None, from == 0, None, None);
         for line in split_lines(&buf[pos..]) {
             let m = MARKS.iter().any(|k| memchr::memmem::find(line, k).is_some()).then(|| engine::parse(line)).flatten();
-            match m.as_ref().and_then(Value::as_object).and_then(mark_of) {
-                Some(Mark::Count(t, _)) => {
-                    // the first total seen may repeat one before the window: it is a mark only when the file starts here
-                    if (total.is_some() || from == 0) && total.as_ref() != Some(&t) {
-                        (at, before, sure) = (pos, total, true);
-                    }
-                    total = Some(t);
+            let m = m.as_ref().and_then(Value::as_object).and_then(mark_of);
+            let ends = match &m {
+                None => false,
+                Some(Mark::Turn) => {
+                    twin = None;
+                    true
                 }
-                Some(Mark::Record(..)) => (at, before, sure) = (pos, total.clone(), true),
-                Some(Mark::Turn) => (at, before, sure) = (pos, total.clone(), from == 0 || total.is_some()),
-                None => {}
+                Some(Mark::Record(_, c)) => {
+                    twin = Some(*c);
+                    true
+                }
+                Some(Mark::Count(t, c)) => total.as_ref() != Some(t) && twin.take() != Some(*c),
+            };
+            if ends {
+                (at, before, sure) = (pos, total.clone(), from == 0 || total.is_some());
+            }
+            if let Some(Mark::Count(t, _)) = m {
+                total = Some(t);
             }
             pos += line.len();
         }
