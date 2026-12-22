@@ -348,6 +348,8 @@ fn rows_of(line: &[u8], r: &serde_json::Map<String, serde_json::Value>, x: engin
 mod codex;
 #[cfg(test)]
 mod codex_tests;
+#[cfg(test)]
+mod partial_tests;
 pub(crate) mod merge;
 mod parts;
 #[cfg(test)]
