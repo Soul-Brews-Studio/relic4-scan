@@ -81,7 +81,9 @@ response they belong to (Claude `message.id`, omp `responseId`): one response is
 `out_tokens` (the response's output tokens) is on **one row per `msg_id`**, so `sum(out_tokens)` counts each response
 once and `count(distinct msg_id)` counts API calls. Codex writes a response's id and tokens on a line after its rows
 (`token_usage_record`); an older Codex writes only a `token_count`, and `msg_id` is then `tc_` and that line's hash, not an API
-id. Codex counts cached tokens in its input; `in_tokens` leaves them out for every agent. An interrupted Codex response, and
+id. A Codex token line with no row of its response before it (a response of which nothing was saved; every response of
+Codex 0.39, which wrote the line first) has a row of its own: `role = 'thinking'`, empty `text`, `type` `event_msg` or
+`token_usage_record`. Codex counts cached tokens in its input; `in_tokens` leaves them out for every agent. An interrupted Codex response, and
 the parent's turn copied into a forked subagent's file, have a model but no `msg_id` or tokens. User text and tool results
 have none of the three.
 
@@ -91,7 +93,7 @@ and omp subagents were missing from `meta/sessions.parquet`. Indexes written by 
 `model`, `msg_id` or `out_tokens` (the columns read as NULL), and `meta/sessions.parquet` has no `cwd`, `title`, `branch` or `version` until the files are read again. Before #106 the `version` of an omp session was `3`, its file format's number: the next
 `relic-scan run` puts omp's own version there. Months written before the input and cache token columns (`in_tokens`, `cache_read`, `cache_write`) read them as NULL, and the
 token columns of `meta/sessions.parquet` count only the months that have them. Codex rows indexed before #107 have no `msg_id` or
-tokens until their file is read again from its start. Re-index from scratch
+tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121. Re-index from scratch
 (move `~/.relic-scan` aside, then `relic-scan run`) to get the current shape.
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
