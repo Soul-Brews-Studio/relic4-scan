@@ -2,7 +2,7 @@
 //!
 //!   {"at": unix s, "job": "index" | "check", "range": "2026-10" | null, "kind": [...], "only": [...],
 //!    "new", "grown", "rewritten", "unchanged", "gone", "before_range", "files", "bytes", "scan_secs", "secs",
-//!    "rows", "sessions" (index only: the totals after it),
+//!    "bad_lines" (lines read that were not JSON), "rows", "sessions" (index only: the totals after it),
 //!    "diff": [[status, path, size, from], ...], "diff_total"}
 //!
 //! `diff` lists the files the run read (or a check would read) and the files gone from disk: status is new,
