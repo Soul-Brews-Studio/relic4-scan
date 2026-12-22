@@ -128,7 +128,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let agent = agent.unwrap_or_else(default_agent);
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
-    let mut r = with_ticker(|| scan::run(&roots, depth, threads, &exclude, false));
+    let known = sniff::Known::load(outp);
+    let mut r = with_ticker(|| scan::run(&roots, depth, threads, &exclude, false, &known));
+    if !dry_run && !CANCEL.load(Relaxed) {
+        known.save(outp, &r.loose); // before --kind drops some of them
+    }
     let unreadable = scan::take_unreadable();
     let vaults = scan::take_vaults();
     if !unreadable.is_empty() {
@@ -140,6 +144,9 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let t_scan = t0.elapsed().as_secs_f64();
     let mut st = state::load(outp);
+    if !dry_run {
+        reread_versions(&mut st);
+    }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -388,6 +395,26 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     finish(report, changes, Some((m.rows, m.sessions)))
 }
 
+/// States written before #106 hold the file-format number of omp's `session` line as the version. An unchanged file is not
+/// read again, and one read from its start is a copy to the ledger, so those files are asked for their version here. Once:
+/// no agent's own version is a bare number, and what is found (or nothing) replaces it. A file that cannot be read waits.
+/// Any line with a version is asked, not only omp's: a number on a later line had also replaced a version written as a string.
+fn reread_versions(st: &mut HashMap<String, state::FileState>) {
+    let version = memchr::memmem::Finder::new("\"version\"");
+    for (p, s) in st.iter_mut().filter(|(_, s)| s.ctx.meta.version.parse::<u64>().is_ok()) {
+        let mut m = engine::SessMeta::default();
+        let read = parse::each_line(p, 0, 8 << 20, &Default::default(), &mut |line: &[u8]| {
+            if version.find(line).is_some() && let Some(serde_json::Value::Object(r)) = engine::parse(line) {
+                m.take(engine::sess_meta_of(&r));
+            }
+            true
+        });
+        if read.is_some() {
+            s.ctx.meta.version = m.version;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +441,7 @@ mod tests {
         let r = run_inner(args(&root, &out, true), None, false);
         assert_eq!((r.new, r.files, r.unchanged), (1, 1, 0));
         assert!(r.dry_run && r.bytes > 0);
-        assert!(!out.join("_state.tsv").exists() && !out.join(".lock").exists(), "a dry run writes nothing");
+        assert!(!out.join("_state.tsv").exists() && !out.join(".lock").exists() && !out.join("meta/sniff.tsv").exists(), "a dry run writes nothing");
 
         let r = run_inner(args(&root, &out, false), None, false);
         assert_eq!((r.new, r.dry_run), (1, false));
@@ -467,6 +494,41 @@ mod tests {
         assert!(!ledger::exists(&out), "a check does not seed");
         run_inner(args(&root, &out, false), None, false);
         assert_eq!(hows(), ["seed"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A state from before #106 says "3" for an omp session: the next run puts omp's own version there without a new row (#106).
+    #[test]
+    fn a_format_number_kept_as_the_version_is_replaced_once() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-version", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (root, out) = (d.join("root"), d.join("out"));
+        let dir = root.join(".omp/agent/sessions/-tmp-x");
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-07-01T00:00:00.000Z","cwd":"/tmp/x"}"#;
+        let line = |w: &str, more: &str| format!(r#"{{"type":"message","timestamp":"2026-07-01T00:00:01.000Z","message":{{"role":"user","content":"{w}"}}{more}}}"#) + "\n";
+        let file = |n: u32| dir.join(format!("2026-07-01T00-00-00-000Z_0b867d73-405b-4b03-8c46-aee7648f1bd{n}.jsonl"));
+        let (old, new) = (r#","runtime":{"version":"18.12.3"}"#, r#","runtime":{"version":"19.2.1"}"#);
+        // unchanged, grown by a line without a version, one that never names a version, and a string before a number
+        let string = line("f", r#","version":"7.1""#) + &line("g", r#","version":3"#);
+        for (n, body) in [(1, line("a", old) + &line("b", new)), (2, line("c", new)), (3, line("d", "")), (4, string)] {
+            std::fs::write(file(n), format!("{session}\n{body}")).unwrap();
+        }
+        run_inner(args(&root, &out, false), None, false);
+        let mut st = state::load(&out);
+        st.values_mut().for_each(|s| s.ctx.meta.version = "3".into());
+        state::save(&out, &st);
+        std::fs::OpenOptions::new().append(true).open(file(2)).unwrap().write_all(line("e", "").as_bytes()).unwrap();
+
+        let versions = || {
+            let st = state::load(&out);
+            [1, 2, 3, 4].map(|n| st[&file(n).display().to_string()].ctx.meta.version.clone())
+        };
+        run_inner(args(&root, &out, true), None, false);
+        assert_eq!(versions(), ["3", "3", "3", "3"], "a check writes nothing");
+        let r = run_inner(args(&root, &out, false), None, false);
+        assert_eq!((r.unchanged, r.grown, r.rewritten, r.new), (3, 1, 0, 0), "no file is indexed again for it");
+        assert_eq!(versions(), ["19.2.1", "19.2.1", "", "7.1"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
