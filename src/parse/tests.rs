@@ -397,8 +397,8 @@ fn a_month_is_cut_into_row_groups_by_bytes() {
     run(vec![job(c)], &two, "t@x", 2, false, true, None);
     run(vec![job(Ctx::default())], &cold, "t@x", 2, false, true, None);
     let month = |o: &str| d.join(o).join("2026-07.parquet");
-    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("whole"), "t@x", usize::MAX);
-    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("cut"), "t@x", cap);
+    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("whole"), "t@x", usize::MAX, false);
+    merge_month_in_groups(&cold.join("_parts"), "2026-07", &d.join("cut"), "t@x", cap, false);
     let g = groups_of(&month("cut"));
     assert_eq!(groups_of(&month("whole")).len(), 1);
     assert!(g.len() > 5, "{g:?}");
@@ -408,15 +408,65 @@ fn a_month_is_cut_into_row_groups_by_bytes() {
     let rows = month_rows(&month("whole"));
     assert_eq!(month_rows(&month("cut")), rows);
     // a second run reads the month in its many groups and writes what a cold run writes, group for group
-    merge_month_in_groups(&one.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap);
+    merge_month_in_groups(&one.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap, false);
     assert!(groups_of(&month("inc")).len() > 1);
-    merge_month_in_groups(&two.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap);
+    merge_month_in_groups(&two.join("_parts"), "2026-07", &d.join("inc"), "t@x", cap, false);
     assert_eq!(month_rows(&month("inc")), rows);
     assert_eq!(groups_of(&month("inc")), g);
     // the manifest and a session's export read every group
     let keys = |o: &str| crate::manifest::build_at(&d.join(o), "2026-07").into_iter().map(|e| (e.month, e.rows, e.keys)).collect::<Vec<_>>();
     assert_eq!(keys("cut"), keys("whole"));
     assert_eq!(crate::export::session(&d.join("cut"), "s1", &["2026-07".into()]).unwrap().len(), rows.len());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_row_group_holds_one_day_when_asked() {
+    use super::merge::merge_month_in_groups;
+    let d = tmp("day-groups");
+    let src = d.join("s.jsonl");
+    // 17:00 UTC is midnight in Bangkok: the 4th there begins on the 3rd here
+    let at = |ts: &str, w: &str| format!(r#"{{"type":"user","sessionId":"s1","timestamp":"{ts}","message":{{"role":"user","content":"{w}"}}}}"#) + "\n";
+    let edge = at("2026-07-03T16:59:59.999Z", "last of the 3rd") + &at("2026-07-03T17:00:00.000Z", "first of the 4th");
+    let full = lines(2, 40) + &edge + &lines(5, 40) + &lines(6, 1);
+    let sp = src.to_str().unwrap().to_string();
+    let job = |ctx: Ctx| Job { path: sp.clone(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx };
+    let (one, two, cold) = (d.join("one"), d.join("two"), d.join("cold"));
+    fs::write(&src, &full[..full.len() / 2]).unwrap();
+    let c = run(vec![job(Ctx::default())], &one, "t@x", 2, false, true, None)[&sp].clone();
+    fs::write(&src, &full).unwrap();
+    run(vec![job(c)], &two, "t@x", 2, false, true, None);
+    run(vec![job(Ctx::default())], &cold, "t@x", 2, false, true, None);
+    let merge = |parts: &Path, o: &str, cap: usize, by_day: bool| { merge_month_in_groups(&parts.join("_parts"), "2026-07", &d.join(o), "t@x", cap, by_day); };
+    let month = |o: &str| d.join(o).join("2026-07.parquet");
+    // the days of each row group, in order
+    let days = |o: &str| -> Vec<Vec<String>> {
+        let open = || parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(month(o)).unwrap()).unwrap();
+        (0..open().metadata().num_row_groups()).map(|g| {
+            let mut v: Vec<String> = open().with_row_groups(vec![g]).build().unwrap().flat_map(|b| {
+                let b = b.unwrap();
+                (0..b.num_rows()).map(|i| super::merge::col_str(&b, "ts_th").value(i)[..10].to_string()).collect::<Vec<_>>()
+            }).collect();
+            v.dedup();
+            v
+        }).collect()
+    };
+    merge(&cold, "plain", usize::MAX, false);
+    merge(&cold, "day", usize::MAX, true);
+    merge(&cold, "small", 2 << 10, true);
+    assert_eq!(days("plain").len(), 1, "off: one group, as before");
+    let one_each = days("day");
+    assert!(one_each.len() >= 5 && one_each.iter().all(|g| g.len() == 1), "{one_each:?}");
+    assert!(one_each.windows(2).all(|w| w[0] < w[1]), "a day has one group while it fits: {one_each:?}");
+    let small = days("small");
+    assert!(small.len() > one_each.len() && small.iter().all(|g| g.len() == 1), "a big day has several: {small:?}");
+    let rows = month_rows(&month("plain"));
+    assert_eq!(month_rows(&month("day")), rows);
+    assert_eq!(month_rows(&month("small")), rows);
+    // a month written without them gets day groups on its next merge, the same as a cold one
+    merge(&one, "inc", usize::MAX, false);
+    merge(&two, "inc", usize::MAX, true);
+    assert_eq!((month_rows(&month("inc")), days("inc")), (rows, one_each));
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -431,7 +481,7 @@ fn the_sources_list_counts_towards_a_row_group() {
     let j = Job { path: src.to_str().unwrap().into(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx: Ctx::default() };
     run(vec![j], &d.join("out"), "t@x", 2, false, true, None);
     let cap = 32 << 10;
-    super::merge::merge_month_in_groups(&d.join("out/_parts"), "2026-07", &d.join("cut"), "t@x", cap);
+    super::merge::merge_month_in_groups(&d.join("out/_parts"), "2026-07", &d.join("cut"), "t@x", cap, false);
     let g = groups_of(&d.join("cut/2026-07.parquet"));
     assert!(g.len() > 1 && g.iter().all(|x| x.1 <= cap as i64), "a chunk above the cap: {g:?}");
     let _ = fs::remove_dir_all(&d);
