@@ -13,9 +13,11 @@
 //!                 (old rows stay, as everywhere in relic-scan)
 //!   never         its first line was never seen: read it all
 //! Only a file whose first line is known is hashed through, so a never-seen file costs one line to answer.
+//! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
+//! ledger only the versions that begin with one of their first lines (#96: 713 MB on an M5 Mac, read whole every run).
 //! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -71,20 +73,19 @@ impl Version {
     }
 }
 
-/// Every known version, by the hash of its first line; one entry per (first, lines, chain), the first path seen.
+/// The loaded versions, by the hash of their first line; one entry per (first, lines, chain), the first path seen.
 #[derive(Default)]
 pub struct Ledger {
     pub by_first: HashMap<i64, Vec<Version>>,
+    /// every line of the file that names a version, loaded or not
     pub entries: usize,
 }
 
 impl Ledger {
     fn add(&mut self, v: Version) {
-        self.entries += 1;
         let vs = self.by_first.entry(v.first).or_default();
         if !vs.iter().any(|x| x.lines == v.lines && x.chain == v.chain) {
-            vs.push(v);
-            vs.sort_by_key(|x| x.lines);
+            vs.push(v); // load() sorts once, at the end
         }
     }
 }
@@ -95,17 +96,39 @@ pub fn path(out: &Path) -> PathBuf {
 
 const HEAD: &str = "first\tlines\tbytes\tchain\tsession\tlast_ms\tpath\tat\thow";
 
-/// The ledger, or None when this index has none yet.
-pub fn load(out: &Path) -> Option<Ledger> {
-    let f = fs::File::open(path(out)).ok()?;
+/// Whether this index has a ledger (one that can be read).
+pub fn exists(out: &Path) -> bool {
+    fs::File::open(path(out)).is_ok()
+}
+
+/// The ledger, or None when this index has none yet. With `only`, just the versions whose first line is one of those:
+/// of every other line only the first column is looked at.
+pub fn load(out: &Path, only: Option<&HashSet<i64>>) -> Option<Ledger> {
+    let mut r = BufReader::with_capacity(1 << 20, fs::File::open(path(out)).ok()?);
     let mut l = Ledger::default();
-    for line in BufReader::new(f).lines().skip(1).map_while(Result::ok) {
-        let c: Vec<&str> = line.split('\t').collect();
+    let mut buf = Vec::new();
+    r.read_until(b'\n', &mut buf).ok()?; // the header
+    loop {
+        buf.clear();
+        if !r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+            break;
+        }
+        let end = memchr::memchr(b'\t', &buf).unwrap_or(buf.len());
+        let Some(first) = std::str::from_utf8(&buf[..end]).ok().and_then(|x| x.parse::<i64>().ok()) else { continue };
+        l.entries += 1;
+        if only.is_some_and(|o| !o.contains(&first)) {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { continue };
+        let c: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
         if c.len() < 9 {
             continue; // a line torn by a crash: the rest of the ledger still holds
         }
-        let (Ok(first), Ok(lines), Ok(bytes), Some(chain)) = (c[0].parse(), c[1].parse(), c[2].parse(), unhex(c[3])) else { continue };
+        let (Ok(lines), Ok(bytes), Some(chain)) = (c[1].parse(), c[2].parse(), unhex(c[3])) else { continue };
         l.add(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() });
+    }
+    for vs in l.by_first.values_mut() {
+        vs.sort_by_key(|x| x.lines); // stable: versions of one length stay in the order they were written
     }
     Some(l)
 }
@@ -254,21 +277,43 @@ pub fn seed(out: &Path, st: &mut HashMap<String, crate::state::FileState>, threa
     vs.len()
 }
 
-/// `answer` for many paths at once, in parallel; the answers in the order of `paths`.
-pub fn answer_all(l: &Ledger, paths: &[String], threads: usize) -> Vec<Answer> {
+/// `f` of every path, in parallel; the results in the order of `paths`.
+fn each_path<T: Send>(paths: &[String], threads: usize, f: impl Fn(usize, &str) -> T + Sync) -> Vec<T> {
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let out: Vec<std::sync::Mutex<Option<Answer>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let out: Vec<std::sync::Mutex<Option<T>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|sc| {
         for _ in 0..n.min(paths.len().max(1)) {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(p) = paths.get(i) else { break };
-                *out[i].lock().unwrap() = Some(answer(l, p));
+                *out[i].lock().unwrap() = Some(f(i, p));
             });
         }
     });
-    out.into_iter().map(|m| m.into_inner().unwrap().unwrap_or(Answer::Never)).collect()
+    out.into_iter().map(|m| m.into_inner().unwrap().expect("every path was visited")).collect()
+}
+
+/// The hash of a file's first complete line, or None when it has none yet or cannot be read.
+fn first_line(path: &str) -> Option<i64> {
+    let mut first = None;
+    crate::parse::each_line(path, 0, 1 << 20, &AtomicU64::new(0), &mut |line: &[u8]| {
+        first = Some(crate::engine::key(line));
+        false
+    })?;
+    first
+}
+
+/// What each of these paths is, against the ledger of `out`, in the order of `paths`; None when the ledger is missing
+/// or empty. Their first lines are read first, so only the versions they could match are loaded, and a file whose
+/// first line the ledger does not know is not opened again.
+pub fn answer_all(out: &Path, paths: &[String], threads: usize) -> Option<Vec<Answer>> {
+    let firsts = each_path(paths, threads, |_, p| first_line(p));
+    let l = load(out, Some(&firsts.iter().flatten().copied().collect()))?;
+    (l.entries > 0).then(|| each_path(paths, threads, |i, p| match firsts[i] {
+        Some(h) if l.by_first.contains_key(&h) => answer(&l, p),
+        _ => Answer::Never,
+    }))
 }
 
 #[cfg(test)]
@@ -344,8 +389,47 @@ mod tests {
         let m = mirror.join(name).display().to_string();
         assert_eq!(st[&m].copy_of.as_deref(), Some(home.join(name).display().to_string().as_str()));
         assert_eq!(st[&m].ctx.lines, 20);
-        let led = load(&out).unwrap();
+        let led = load(&out, None).unwrap();
         assert!(led.entries >= 3, "a read, a copy and an update are in the ledger");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The versions a run loads for its new files answer as the whole ledger does (#96).
+    #[test]
+    fn a_partial_load_answers_like_the_whole_ledger() {
+        let d = tmp("partial");
+        let w = |name: &str, s: String| { let p = d.join(name); fs::write(&p, s).unwrap(); p.to_str().unwrap().to_string() };
+        let version = |p: &str| {
+            let c = crate::parse::parse_file(p, &crate::parse::Ctx::default(), false, &crate::parse::Stats::default(), &mut |_| {}).unwrap();
+            Version::of(p, &c)
+        };
+        assert!(!exists(&d) && load(&d, None).is_none() && answer_all(&d, &[], 2).is_none());
+        // written longest first; two versions of 10 lines that differ in their last; many that nobody asks about
+        let fork = body(9, "hello") + &line(9, "fork");
+        let known = [w("v12.jsonl", body(12, "hello")), w("v10.jsonl", body(10, "hello")), w("fork.jsonl", fork.clone()), w("v5.jsonl", body(5, "hello"))];
+        append(&d, &known.iter().map(|p| (version(p), "read")).collect::<Vec<_>>());
+        append(&d, &(0..50).map(|i| (version(&w("x.jsonl", body(2, &format!("x{i}")))), "read")).collect::<Vec<_>>());
+        let mut f = fs::OpenOptions::new().append(true).open(path(&d)).unwrap();
+        f.write_all(b"123\t4\ttorn \xe0\xb8\n").unwrap(); // cut inside a Thai letter: the lines after it still count
+        append(&d, &[(version(&w("late.jsonl", body(3, "late"))), "read")]);
+
+        let ask = [w("a.jsonl", body(12, "hello")), w("b.jsonl", body(11, "hello")), w("c.jsonl", fork.clone()), w("d.jsonl", fork + &line(10, "more")),
+                   w("e.jsonl", line(0, "hello") + &line(1, "other")), w("f.jsonl", body(4, "new")), w("g.jsonl", String::new()),
+                   w("h.jsonl", body(3, "late")), d.join("gone.jsonl").display().to_string()];
+        let whole = load(&d, None).unwrap();
+        let got = answer_all(&d, &ask, 3).unwrap();
+        assert_eq!(got, ask.iter().map(|p| answer(&whole, p)).collect::<Vec<_>>());
+        assert_eq!(got.iter().map(Answer::name).collect::<Vec<_>>(),
+                   ["same", "update", "same", "update", "past-changed", "never", "never", "same", "never"]);
+        let Answer::Update(v) = &got[1] else { unreachable!() };
+        assert_eq!((v.lines, v.path.as_str()), (10, known[1].as_str()), "the longest version that is a prefix");
+
+        let hello = first_line(&known[0]).unwrap();
+        let some = load(&d, Some(&HashSet::from([hello]))).unwrap();
+        assert_eq!(some.by_first.keys().collect::<Vec<_>>(), [&hello]);
+        assert_eq!(some.by_first[&hello], whole.by_first[&hello]);
+        assert_eq!(whole.by_first[&hello].iter().map(|v| v.lines).collect::<Vec<_>>(), [5, 10, 10, 12]);
+        assert_eq!((some.entries, whole.entries), (56, 56));
         let _ = fs::remove_dir_all(&d);
     }
 }
