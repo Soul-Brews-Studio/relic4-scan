@@ -139,6 +139,26 @@ fn incremental_equals_cold() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// What a failed run wrote is of no use to anybody; on a full disk it would keep the disk full until the next run.
+#[test]
+fn a_failed_run_takes_its_own_files_away() {
+    let d = tmp("failed-run");
+    let (src, out) = (d.join("s.jsonl"), d.join("out"));
+    fs::write(&src, lines(2, 10)).unwrap();
+    let run = || run(vec![Job { path: src.display().to_string(), size: 1, verdict: String::new(), ctx: Ctx::default() }], &out, "t@x", 2, false, false, None);
+    let files = || {
+        let mut f: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        f.sort();
+        f
+    };
+    fs::create_dir_all(out.join("2026-07.parquet.part/x")).unwrap(); // a folder where the merge makes its file
+    assert!(std::panic::catch_unwind(run).is_err());
+    assert_eq!(files(), Vec::<String>::new());
+    run();
+    assert_eq!(files(), ["2026-07.parquet"]);
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_range_keeps_exactly_its_days() {
     let d = tmp("range-rows");

@@ -468,6 +468,15 @@ pub struct Parsed {
     pub unknown_types: BTreeMap<String, u64>,
 }
 
+/// A file or folder of work in hand, gone when this is dropped, however the work ended (what is finished was renamed by
+/// then). What a run left behind that failed on a full disk would keep the disk full.
+pub(crate) struct Scratch(pub PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0).or_else(|_| fs::remove_file(&self.0));
+    }
+}
+
 /// `run`, with the counts of the lines it read and could not use.
 pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
                    range: Option<&crate::range::Range>) -> Parsed {
@@ -477,6 +486,7 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     let new_ctx: Mutex<HashMap<String, Ctx>> = Mutex::default();
     let parts = out.join("_parts");
     let _ = fs::remove_dir_all(&parts);
+    let _gone = (!keep_parts).then(|| Scratch(parts.clone()));
     fs::create_dir_all(&parts).unwrap();
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = AtomicUsize::new(0);
@@ -485,7 +495,19 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     let months: Mutex<HashMap<String, (u64, u64)>> = Mutex::default(); // rows of this run, and bytes of their text
     TOTAL.store(total, Ordering::Relaxed);
     DONE.store(0, Ordering::Relaxed);
-    std::thread::scope(|sc| {
+    // progress on stderr and for the page, while the workers run
+    let progress = || {
+        // an archive counts with all it holds, and in the total with its size on disk
+        let b = st.bytes.load(Ordering::Relaxed).min(total);
+        DONE.store(b, Ordering::Relaxed);
+        let frac = if total > 0 { b as f64 / total as f64 } else { 0.0 };
+        // the bar shrinks on a narrow terminal, and the line is cut to its width (see ui::live)
+        let bw = crate::ui::width().saturating_sub(80).clamp(8, 28);
+        crate::ui::live(&format!("  {} {} ", crate::ui::pink("parse"), crate::ui::bar(frac, bw)), 10 + bw,
+                        &format!("{:>3.0}%  {}/{} files · {:.1}/{:.1} GB · {:.1} GB/s · {} rows", frac * 100.0, st.files.load(Ordering::Relaxed),
+                                 jobs.len(), b as f64 / 1e9, total as f64 / 1e9, b as f64 / 1e9 / t0.elapsed().as_secs_f64(), st.rows.load(Ordering::Relaxed)));
+    };
+    crate::ui::ticking(std::time::Duration::from_secs(1), progress, || std::thread::scope(|sc| {
         for tid in 0..n {
             let (jobs, next, st, parts, months, new_ctx) = (&jobs, &next, &st, &parts, &months, &new_ctx);
             sc.spawn(move || {
@@ -515,25 +537,9 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
                 }
             });
         }
-        // progress on stderr while the workers run
-        let (st, next, nj) = (&st, &next, jobs.len());
-        sc.spawn(move || {
-            while next.load(Ordering::Relaxed) < nj {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                let b = st.bytes.load(Ordering::Relaxed);
-                DONE.store(b, Ordering::Relaxed);
-                let frac = if total > 0 { b as f64 / total as f64 } else { 0.0 };
-                // the bar shrinks on a narrow terminal, and the line is cut to its width (see ui::live)
-                let bw = crate::ui::width().saturating_sub(80).clamp(8, 28);
-                crate::ui::live(&format!("  {} {} ", crate::ui::pink("parse"), crate::ui::bar(frac, bw)), 10 + bw,
-                                &format!("{:>3.0}%  {}/{} files · {:.1}/{:.1} GB · {:.1} GB/s · {} rows", frac * 100.0, st.files.load(Ordering::Relaxed),
-                                         nj, b as f64 / 1e9, total as f64 / 1e9, b as f64 / 1e9 / t0.elapsed().as_secs_f64(), st.rows.load(Ordering::Relaxed)));
-            }
-        });
-    });
-    // stopped before the merge: nothing has been written to OUT yet, so throw the parts away and change nothing
+    }));
+    // stopped before the merge: nothing has been written to OUT yet
     if crate::CANCEL.load(Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&parts);
         eprintln!("\nparse: stopped; nothing written");
         return Parsed::default();
     }
@@ -567,9 +573,6 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
         eprintln!("  {m}: {rows} rows ({copies} new copies merged) -> {}/{m}.parquet", out.display());
     }
     eprintln!("merge: {} months in {:.1}s · total {:.1}s", done.len(), t1.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
-    if !keep_parts {
-        let _ = fs::remove_dir_all(&parts);
-    }
     Parsed { ctx: new_ctx.into_inner().unwrap(), bad_lines: st.bad_json.load(Ordering::Relaxed),
              unknown_types: st.drift.into_inner().unwrap().report() }
 }

@@ -76,6 +76,30 @@ fn status(c: &Ctx) -> serde_json::Value {
     })
 }
 
+/// What the first thread that panicked said, since `keep_cause`. A run works in many threads, and what comes out of them is
+/// only "a scoped thread panicked", not that the disk is full.
+static CAUSE: Mutex<Option<String>> = Mutex::new(None);
+
+fn said(panic: &(dyn std::any::Any + Send)) -> Option<String> {
+    let s = panic.downcast_ref::<String>().map(|s| s.as_str()).or_else(|| panic.downcast_ref::<&str>().copied())?;
+    // the page has room for a few words: the cause first
+    Some(s.strip_prefix("called `Result::unwrap()` on an `Err` value: ").unwrap_or(s).to_string())
+}
+
+fn keep_cause() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    *CAUSE.lock().unwrap() = None;
+    HOOK.call_once(|| {
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            if let Some(why) = said(p.payload()) && let Ok(mut cause) = CAUSE.lock() {
+                cause.get_or_insert(why);
+            }
+            print(p);
+        }));
+    });
+}
+
 /// A path the page draws itself: "/", "/map.html", or one lower-case word ("/scan", "/disk", a view a newer page adds).
 /// Serving the page for any such word keeps a newer page working with an older server.
 fn is_view(p: &str) -> bool {
@@ -214,6 +238,7 @@ fn start(c: &Arc<Ctx>, dry: bool, only: Option<String>) -> Result<(), String> {
     j.started = Some(Instant::now());
     j.last_error = None;
     drop(j);
+    keep_cause();
     let c = c.clone();
     std::thread::spawn(move || {
         let args = crate::RunArgs {
@@ -242,8 +267,7 @@ fn start(c: &Arc<Ctx>, dry: bool, only: Option<String>) -> Result<(), String> {
             Err(_) => {}
         }
         if let Err(e) = r {
-            j.last_error = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_else(|| "the run panicked".into()));
+            j.last_error = CAUSE.lock().unwrap().take().or_else(|| said(&*e)).or(Some("the run panicked".into()));
         }
     });
     Ok(())
@@ -455,6 +479,14 @@ mod tests {
         for v in ["/api/status", "/paths.json", "/favicon.ico", "/Scan", "/../etc", "/a-b"] {
             assert!(!super::is_view(v), "{v}");
         }
+    }
+
+    #[test]
+    fn a_failure_is_told_by_its_cause() {
+        let said = |f: fn()| super::said(&*std::panic::catch_unwind(f).unwrap_err()).unwrap();
+        assert!(said(|| drop(std::fs::File::open("/no/such/file").unwrap())).starts_with("Os { code: 2, "));
+        assert_eq!(said(|| panic!("month {} is damaged", "2026-07")), "month 2026-07 is damaged");
+        assert_eq!(said(|| panic!("no room")), "no room");
     }
 
     #[test]

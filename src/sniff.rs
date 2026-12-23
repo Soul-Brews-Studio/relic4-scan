@@ -188,7 +188,7 @@ impl Known {
         }
         if t != self.text {
             let _ = std::fs::create_dir_all(out.join("meta"));
-            crate::vault::write_atomic(&out.join("meta").join("sniff.tsv"), t.as_bytes());
+            let _ = crate::vault::write_atomic(&out.join("meta").join("sniff.tsv"), t.as_bytes()); // without it the files are looked into again
         }
     }
 }

@@ -44,32 +44,19 @@ pub struct Report {
 
 /// Runs `f` while a line on stderr shows the scan's live counters, so the walk never looks frozen.
 fn with_ticker<T>(f: impl FnOnce() -> T) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let done = AtomicBool::new(false);
-    let t0 = std::time::Instant::now();
-    std::thread::scope(|sc| {
-        sc.spawn(|| {
-            let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-            let mut i = 0;
-            while !done.load(Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                if done.load(Relaxed) {
-                    break;
-                }
-                ui::live(&format!("  {} {} ", ui::pink("scan"), ui::cyan(&spin[i % 10].to_string())), 9,
-                         &format!("{} entries walked · {} homes · {} .jsonl listed · {:.0}s", num(scan::WALKED.load(Relaxed)),
-                                  num(scan::HOMES.load(Relaxed)), num(scan::LISTED.load(Relaxed)), t0.elapsed().as_secs_f64()));
-                i += 1;
-            }
-        });
-        let r = f();
-        done.store(true, Relaxed);
-        if t0.elapsed().as_millis() >= 200 {
-            ui::live("", 0, "");
-            eprint!("\r");
-        }
-        r
-    })
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (t0, turns) = (std::time::Instant::now(), AtomicUsize::new(0));
+    let r = ui::ticking(std::time::Duration::from_millis(200), || {
+        let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][turns.fetch_add(1, Relaxed) % 10];
+        ui::live(&format!("  {} {} ", ui::pink("scan"), ui::cyan(&spin.to_string())), 9,
+                 &format!("{} entries walked · {} homes · {} .jsonl listed · {:.0}s", num(scan::WALKED.load(Relaxed)),
+                          num(scan::HOMES.load(Relaxed)), num(scan::LISTED.load(Relaxed)), t0.elapsed().as_secs_f64()));
+    }, f);
+    if turns.into_inner() > 0 {
+        ui::live("", 0, "");
+        eprint!("\r");
+    }
+    r
 }
 
 pub fn run_cmd(a: RunArgs) {

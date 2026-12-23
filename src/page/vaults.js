@@ -58,7 +58,8 @@ function vaultsRender() {
   if (!v || !$("vq")) return;
   $("vq").oninput = () => { VQ = $("vq").value; VCAP = 200; vnotes(v); };
   $("vopen").onclick = () => kReveal("what=vault&path=" + encodeURIComponent(v.path));
-  $("vexp").onclick = async () => { const items = await vitems(v);
+  $("vexp").onclick = async () => { const items = await vitems(v).catch(() => null);
+    if (!items) { $("vmsg").textContent = "the notes could not be read"; return; }
     $("vmsg").textContent = await xsave(xall(`vault-${v.name}`, ["path", "section", "title", "size_bytes", "modified_bkk"],
       items.map(([rel, sec, t, size, ms]) => [v.path + "/" + rel, sec, t, size, xtime(ms / 1000)])), "csv"); };
   vnotes(v);
@@ -76,9 +77,18 @@ function vdetail(v, secs) {
       <div id="vnotes"><div class="muted">loading the notes…</div></div></div></div>`;
 }
 const vitems = v => VNOTES.has(v.id) ? Promise.resolve(VNOTES.get(v.id))
-  : fetch(`/vaults/${v.id}.json`).then(r => r.json()).then(j => { VNOTES.set(v.id, j.items || []); return j.items || []; });
+  : fetch(`/vaults/${v.id}.json`).then(r => r.ok ? r.json() : Promise.reject(r.status)).then(j => { VNOTES.set(v.id, j.items || []); return j.items || []; });
+// the notes are not where this page's list says: a run may have written both since, so the list is asked for again, once
+async function vgone(v, why) {
+  const j = await fetch("/vaults.json").then(r => r.ok ? r.json() : null).catch(() => null);
+  const now = (j?.vaults || []).find(x => x.path === v.path);
+  if (now && now.id !== v.id) { VAULTS = j.vaults; if (VOPEN === v.id) VOPEN = now.id; vaultsRender(); return; }
+  if (v.id === VOPEN && $("vnotes")) $("vnotes").innerHTML = `<div class="note bad">The notes of this vault could not be read (${esc(String(why))}).
+    Index now writes them again. If that does not help, this server is older than the index: update relic-scan (or the app) and start it again.</div>`;
+}
 async function vnotes(v) {
-  const items = await vitems(v);
+  let items;
+  try { items = await vitems(v); } catch (e) { return vgone(v, e); }
   if (v.id !== VOPEN || !$("vnotes")) return;
   // the groups: ψ/<group>/…, one level by the folder a note sits in under the vault (the section's first folder)
   const grp = rel => rel.includes("/") ? rel.split("/")[0] : "(top)";

@@ -59,7 +59,7 @@ if (SERVED) {
       return setTimeout(poll, 700);
     }
     if (!b.disabled) return;
-    if (s.last_error) { b.disabled = false; b.textContent = "⟳ failed: " + s.last_error.slice(0, 40); }
+    if (s.last_error) { b.disabled = false; b.textContent = "⟳ failed: " + s.last_error.slice(0, 60); b.title = s.last_error; }
     else if (s.job === "check" || s.stopped) { b.disabled = false; b.textContent = "⟳ index"; }
     else location.reload();
   };
