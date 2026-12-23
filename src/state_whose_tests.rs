@@ -103,7 +103,7 @@ fn a_file_that_was_put_back_is_as_old_as_what_it_holds() {
 }
 
 /// The last line of a file can have an earlier time than one before it. The copy with the newest line is ahead all the same. Where a
-/// session began, the copy with the oldest line says, also when it was read on from a version that another file had.
+/// session began, the copy with the oldest line says, also when it was renamed and its rows are of the file that it was.
 #[test]
 fn the_newest_and_the_oldest_line_tell_the_copies_apart() {
     let h = Home::new("ahead");
@@ -114,15 +114,19 @@ fn the_newest_and_the_oldest_line_tell_the_copies_apart() {
     let out = h.index("out", "t@x", &[], &[]);
     assert_eq!(sessions(&out), ["1|2|4|Now|/a|a|2.1.9"]);
 
+    // both copies have the first line. The one on disk says where it was, as in a new index, which reads it whole
     let h = Home::new("began");
-    h.write(&claude(1), &[line(1, 1, "a")]);
+    let backup = claude(1).replace(".claude/", ".claude-backup/");
+    h.write(&backup, &[line(1, 1, "gone")]);
+    h.write(&claude(1), &[line(1, 1, "here")]);
     h.index("out", "t@x", &[], &[]);
+    fs::remove_file(h.path(&backup)).unwrap();
     fs::create_dir_all(h.path("zz/.claude/projects/-w")).unwrap();
     fs::rename(h.path(&claude(1)), h.path(&ahead)).unwrap();
-    h.write(&ahead, &[line(1, 1, "a"), line(1, 6, "a")]);
-    h.write(&claude(1), &[line(1, 5, "late")]);
-    let (out, fresh) = (h.index("out", "t@x", &[], &[]), h.index("fresh", "t@x", &[], &[]));
-    assert_eq!((sessions(&out), sessions(&fresh)), (vec!["1|2|3||/a|a|2.1.9".to_string()], sessions(&out)));
+    h.write(&ahead, &[line(1, 1, "here"), line(1, 6, "here")]);
+    let (out, new) = (h.index("out", "t@x", &[], &[]), h.index("new", "t@x", &[], &[]));
+    crate::carry::carry(&out, &new, 2, false).unwrap();
+    assert_eq!((sessions(&out), sessions(&new)), (vec!["1|1|2||/here|here|2.1.9".to_string()], sessions(&out)));
 }
 
 /// A chat's file is named by whoever saved it: a UUID there is no session's id when its rows name another.
