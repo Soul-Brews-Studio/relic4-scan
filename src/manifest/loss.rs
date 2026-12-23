@@ -9,8 +9,7 @@ use super::*;
 
 pub(crate) type All = BTreeMap<String, Lost>;
 
-/// How many rows a month had and has no more, and when a run found that (unix seconds). Two files of a month for which both are the same
-/// lack the same rows: `at` is another one as soon as somebody else changes the file.
+/// How many rows a month had and has no more, and when a run found that (unix seconds).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lost {
@@ -29,6 +28,10 @@ pub struct Lost {
 }
 
 impl Lost {
+    /// A copy of the month that lacks what `there` says has none of the rows that are missing here.
+    pub(crate) fn within(&self, there: &Lost) -> bool {
+        !self.files.is_empty() && self.files.iter().all(|f| there.files.contains(f)) && self.rows <= there.rows
+    }
     /// The file with these keys is there again. Is it the last one of those that went away?
     fn back(&mut self, keys: &str) -> bool {
         let had = self.files.len();
@@ -74,18 +77,18 @@ pub(super) fn unsaid(out: &Path, months: &[Entry]) -> All {
 /// What was `found` counted in: rows that went away are missing, and a file that was put there has some of them again. `was`: the rows
 /// and keys that the list has of the month; `is`: the keys it has now.
 fn count_in(lost: &mut All, found: &[Changed], was: &dyn Fn(&Changed) -> (u64, String), is: &dyn Fn(&str) -> String) {
-    let at = chrono::Utc::now().timestamp();
+    let now = chrono::Utc::now();
     for c in found.iter().filter(|c| !c.same_keys) {
         let (rows, keys) = was(c);
         let by_run = c.had != rows; // it has put its rows into the month, and then somebody changed that
         let l = lost.entry(c.month.clone()).or_default();
         let first = l.files.is_empty();
         l.more |= by_run;
-        l.at = at;
+        l.at = now.timestamp();
         l.back(&is(&c.month));
         // of what somebody else put there since, nobody misses a row
         if c.had > 0 && (first || l.more) {
-            l.went(if by_run || keys.is_empty() { format!("?{at}") } else { keys });
+            l.went(if by_run || keys.is_empty() { format!("?{}", now.timestamp_millis()) } else { keys });
         }
         l.rows = match (l.rows + c.had).checked_sub(c.now) {
             _ if l.files.is_empty() => 0,

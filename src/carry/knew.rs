@@ -42,13 +42,21 @@ pub(super) fn still(versions: &Ledger, st: &HashMap<String, FileState>, threads:
     }).into_iter().flatten().collect()
 }
 
-/// Until when the last of the transcripts goes that OLD had read, of those with a line at `since` or later, and that no file of this
-/// index (`st`) begins with: deleted, cut back, or not one that it reads. None when there is no such one.
+/// A file is known by the time of its last line, and a line above it can be newer: of an answer that was written before it was done. In
+/// 984 real transcripts that was less than a second. A day is as good as sure, also at the end of a month.
+const NEWER_ABOVE_MS: i64 = 86_400_000;
+
+fn until(v: &ledger::Version) -> i64 {
+    v.last_ms.map_or(i64::MAX, |t| t.saturating_add(NEWER_ABOVE_MS))
+}
+
+/// Until when the last of the transcripts goes that OLD had read, of those that can have a line at `since` or later, and that no file
+/// of this index (`st`) begins with: deleted, cut back, or not one that it reads. None when there is no such one.
 pub(super) fn no_more(old: &Path, st: &HashMap<String, FileState>, since: i64, threads: usize) -> Option<i64> {
     if !ledger::exists(old) {
         return Some(i64::MAX); // nobody knows
     }
-    let versions = ledger::load_of(old, |v| v.last_ms.is_none_or(|t| t >= since));
+    let versions = ledger::load_of(old, |v| until(v) >= since);
     let still = still(&versions, st, threads);
-    versions.by_first.values().flatten().filter(|v| !still.contains(&(v.lines, v.chain))).map(|v| v.last_ms.unwrap_or(i64::MAX)).max()
+    versions.by_first.values().flatten().filter(|v| !still.contains(&(v.lines, v.chain))).map(until).max()
 }

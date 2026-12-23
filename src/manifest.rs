@@ -97,7 +97,7 @@ struct Brought {
 
 impl File {
     fn lacks(&mut self, lost: All) {
-        self.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).map(|l| Lost { rows: l.rows, at: l.at, older: l.older, ..Default::default() }));
+        self.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).cloned());
         self.lost = Some(lost);
     }
 }

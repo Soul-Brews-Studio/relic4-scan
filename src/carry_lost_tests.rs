@@ -249,6 +249,24 @@ fn only_rows_that_no_transcript_gives_are_missed() {
     }
 }
 
+/// A transcript that is gone ended before the month, by its last line, and had a newer one above it.
+#[test]
+fn a_file_can_have_a_newer_line_above_its_last_one() {
+    let h = Home::new("newer-above");
+    november(&h);
+    h.write(&format!("{P}/{}.jsonl", uuid(1)), &[line(1, 1, "stays")]);
+    let f = format!("{P}/{}.jsonl", uuid(2));
+    // December begins at 17:00 UTC of the day before in Bangkok
+    let at = |min: u32, text: &str, time: &str| line(2, min, text).replace(&format!("2026-12-01T02:{min:02}:00.000Z"), time);
+    h.write(&f, &[at(1, "in December", "2026-11-30T17:00:00.010Z"), at(2, "written after it", "2026-11-30T16:59:59.950Z")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    fs::remove_file(month(&old)).unwrap();
+    h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(&f)).unwrap();
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!((carry(&old, &new, 2, false).unwrap().gone, lacks(&new)), (1, vec![(1, 1)]), "the row of November came over, and the other one is lost");
+}
+
 /// What nobody misses any more stays so when the same index is given again; and a copy that came first has what it had lost.
 #[test]
 fn a_loss_that_is_settled_does_not_come_back() {
