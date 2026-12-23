@@ -5,7 +5,7 @@ session with the `expected.json` beside it. Run it with `cargo test --release --
 
 | Folder in `tests/fixtures/` | What it holds |
 |---|---|
-| `claude` | a main session and a subagent; rows on both sides of a Bangkok month's end |
+| `claude` | a main session and a subagent; a response with rows on both sides of a Bangkok month's end; messages that came while the agent worked |
 | `codex` | a current rollout (`token_usage_record` lines), and an older one archived as `.jsonl.zst` (only `token_count`) |
 | `omp` | a main session, during which omp was updated, and a subagent named for its task |
 | `omx` | a turns log: not a transcript, so no rows (the conversation is in the `.codex` sessions omx drives) |
@@ -55,7 +55,7 @@ At most 40 types are named; the lines of the others are counted together under `
    `expected.json`, then list the type in `src/drift.rs`.
 3. It holds none, or repeats another line: list it in `src/drift.rs`.
 4. It holds conversation and nobody has written the reading yet: leave it out of the list, so it keeps showing up. Today that is
-   Codex `response_item/agent_message`, Claude `attachment/queued_command` and `declined-call`.
+   Codex `response_item/agent_message` and Claude `declined-call`.
 
 Only these keys are looked at. A new field, a new kind of Claude `attachment` or `system` line, or a new item inside a
 Codex `item_completed` is not seen. The omp list is the types found on one machine that has it; Gemini, thClaws and Grok Bot
