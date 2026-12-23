@@ -156,7 +156,7 @@ Transcripts hold private work. Read what the human asked you to find; do not cop
 ```sh
 export RELIC_S3_ENDPOINT=http://odin.follow-rankine.ts.net:3920   # unset = AWS S3; Garage and MinIO need an endpoint (path-style)
 export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…                 # never on the command line; RELIC_S3_REGION (default us-east-1)
-relic-scan export --to s3://bucket/relic --dry-run                 # HEAD only: says what would be sent
+relic-scan export --to s3://bucket/relic --dry-run                 # only asks: says what would be sent
 relic-scan export --to s3://bucket/relic                           # sealed months, meta/months.json, export-manifest.json
 relic-scan export --to s3://bucket/relic --verify                  # compare the store with the files; exit 1 if they differ
 relic-scan export --to s3://bucket/relic --list                    # what the store holds: one line per month (rows, dates, size, sha256, seal); reads two small files, lists nothing

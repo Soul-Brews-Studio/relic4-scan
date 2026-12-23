@@ -31,8 +31,9 @@ fn plain_http_is_only_for_this_machine_and_the_tailnet() {
 
 type Store = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
 
-/// A tiny S3: HEAD and PUT in memory, path-style; it checks that the body matches x-amz-content-sha256 and that every
-/// request is signed (Authorization with the five signed headers a PUT carries).
+/// A tiny S3: HEAD, GET and PUT in memory, path-style; it checks that the body matches x-amz-content-sha256 and that every
+/// request is signed (Authorization with the five signed headers a PUT carries). An object named "!GET /bucket/key" is no
+/// object: such a request is answered with the status it holds. An object without a hash has no x-amz-meta-sha256.
 fn fake_s3() -> (String, Store, std::thread::JoinHandle<()>, Arc<Mutex<bool>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = format!("http://{}", l.local_addr().unwrap());
@@ -66,8 +67,10 @@ fn fake_s3() -> (String, Store, std::thread::JoinHandle<()>, Arc<Mutex<bool>>) {
         }
         let auth = hdr.get("authorization").cloned().unwrap_or_default();
         let signed_ok = auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIATEST/") && auth.contains("/us-east-1/s3/aws4_request");
-        let resp = if !signed_ok {
-            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        let mut content = vec![];
+        let fault = s2.lock().unwrap().get(&format!("!{method} {path}")).map(|x| x.1.clone());
+        let resp = if let Some(status) = fault.or((!signed_ok).then(|| "403".into())) {
+            format!("HTTP/1.1 {status} No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
         } else if method == "PUT" {
             let n: usize = hdr.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut body = vec![0u8; n];
@@ -81,12 +84,17 @@ fn fake_s3() -> (String, Store, std::thread::JoinHandle<()>, Arc<Mutex<bool>>) {
             }
         } else {
             match s2.lock().unwrap().get(&path) {
-                Some((b, m)) => format!("HTTP/1.1 200 OK\r\nx-amz-meta-sha256: {m}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", b.len(),
-                                        if method == "GET" { String::from_utf8_lossy(b).to_string() } else { String::new() }),
+                Some((b, m)) => {
+                    if method == "GET" {
+                        content = b.clone();
+                    }
+                    let hash = if m.is_empty() { String::new() } else { format!("x-amz-meta-sha256: {m}\r\n") };
+                    format!("HTTP/1.1 200 OK\r\n{hash}content-length: {}\r\nconnection: close\r\n\r\n", b.len())
+                }
                 None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
             }
         };
-        c.write_all(resp.as_bytes()).unwrap();
+        c.write_all(&[resp.as_bytes(), &content].concat()).unwrap();
     });
     (addr, store, h, stop)
 }
@@ -202,7 +210,7 @@ fn a_month_the_store_keeps_stays_in_both_lists_as_it_is_there() {
         (body.len() as u64, sha.clone())
     };
     // what the store says of itself: month, rows, and size and hash of the object
-    let says = || list::list(&opts(&d, &addr)).unwrap().into_iter().map(|r| (r.month, r.rows, r.stored)).collect::<Vec<_>>();
+    let says = || list::list(&opts(&d, &addr)).unwrap().into_iter().map(|r| (r.month, r.rows.unwrap(), r.stored)).collect::<Vec<_>>();
     assert_eq!(run(&opts(&d, &addr)).unwrap().refused, 0);
     let first = ["2026-06", "2026-07", "2026-08"].map(|m| (m.to_string(), 1, Some(object(m)))).to_vec();
     assert_eq!(says(), first);
@@ -228,4 +236,172 @@ fn a_month_the_store_keeps_stays_in_both_lists_as_it_is_there() {
     *stop.lock().unwrap() = true;
     h.join().unwrap();
     let _ = fs::remove_dir_all(&d);
+}
+
+/// An index of three closed months in `out`, sent once; then June's file goes away here, and July gets two late rows.
+struct Sent {
+    d: PathBuf,
+    addr: String,
+    store: Store,
+    server: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<Mutex<bool>>,
+}
+
+impl Sent {
+    fn new(name: &str) -> Self {
+        let d = crate::parse::tests::tmp(name);
+        // SAFETY: only these tests set these variables, and with the same values
+        unsafe {
+            std::env::set_var("AWS_ACCESS_KEY_ID", "AKIATEST");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+        }
+        let (addr, store, h, stop) = fake_s3();
+        let s = Sent { d, addr, store, server: Some(h), stop };
+        s.index(&["06-02", "07-02", "08-02"]);
+        assert_eq!(s.export().unwrap().uploaded, 5);
+        s
+    }
+    fn index(&self, days: &[&str]) {
+        let src = self.d.join("s.jsonl");
+        let lines: String = days.iter().map(|t| format!(r#"{{"type":"user","sessionId":"s","timestamp":"2026-{t}T02:00:00.000Z","message":{{"role":"user","content":"{t}"}}}}"#) + "\n").collect();
+        fs::write(&src, &lines).unwrap();
+        let job = crate::parse::Job { path: src.to_str().unwrap().into(), size: lines.len() as u64, verdict: String::new(), ctx: Default::default() };
+        crate::parse::run(vec![job], &self.d.join("out"), "t@x", 2, false, false, None);
+        crate::manifest::build_at(&self.d.join("out"), "2026-09");
+    }
+    fn june_goes_and_july_grows(&self) {
+        fs::remove_file(self.d.join("out/2026-06.parquet")).unwrap();
+        self.index(&["07-02", "07-03", "07-04", "08-02"]);
+    }
+    fn export(&self) -> Result<Summary, String> {
+        run_with(&opts(&self.d, &self.addr), &mut |_| {})
+    }
+    fn verify(&self) -> Summary {
+        run_with(&Opts { verify: true, ..opts(&self.d, &self.addr) }, &mut |_| {}).unwrap()
+    }
+    /// What the store says it holds: month, rows of its seal, size and hash.
+    fn says(&self) -> Vec<(String, Option<u64>, Option<(u64, String)>)> {
+        list::list(&opts(&self.d, &self.addr)).unwrap().into_iter().map(|r| (r.month, r.rows, r.stored)).collect()
+    }
+    fn object(&self, month: &str) -> (u64, String) {
+        let s = self.store.lock().unwrap();
+        let (body, sha) = &s[&at(&format!("{month}.parquet"))];
+        (body.len() as u64, sha.clone())
+    }
+    fn json(&self, key: &str) -> serde_json::Value {
+        serde_json::from_slice(&self.store.lock().unwrap()[&at(key)].0).unwrap()
+    }
+    fn put(&self, key: &str, v: Option<&[u8]>) {
+        let mut s = self.store.lock().unwrap();
+        match v {
+            Some(b) => s.insert(at(key), (b.to_vec(), sha256_hex(b))),
+            None => s.remove(&at(key)),
+        };
+    }
+    /// Answer such a request with this status from now on; None: as usual again.
+    fn answer(&self, method: &str, key: &str, status: Option<u16>) {
+        let (k, mut s) = (format!("!{method} {}", at(key)), self.store.lock().unwrap());
+        match status {
+            Some(c) => s.insert(k, (vec![], c.to_string())),
+            None => s.remove(&k),
+        };
+    }
+}
+
+fn at(key: &str) -> String {
+    format!("/relic-test/p/{key}")
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        *self.stop.lock().unwrap() = true;
+        self.server.take().unwrap().join().unwrap();
+        let _ = fs::remove_dir_all(&self.d);
+    }
+}
+
+#[test]
+fn a_store_that_is_busy_or_keeps_its_lists_to_itself_loses_no_month() {
+    let s = Sent::new("export-s3-busy");
+    let first = s.says();
+    s.june_goes_and_july_grows();
+    // June is not here any more, so only the store can say whether it has it: "busy" is no "no"
+    for status in [503, 500, 429, 403] {
+        s.answer("HEAD", "2026-06.parquet", Some(status));
+        let e = s.export().unwrap_err();
+        assert!(e.contains(&format!("HTTP {status}")) && e.contains("try again") == (status != 403), "{e}");
+        assert_eq!(s.says(), first);
+    }
+    s.answer("HEAD", "2026-06.parquet", None);
+    let r = s.export().unwrap();
+    assert_eq!((r.refused, r.closed, s.says()), (1, false, first.clone()));
+    // the store asked right after an export has nothing older in it, whatever it keeps
+    let v = s.verify();
+    assert_eq!((v.differs, v.outdated, v.missing), (1, 0, 0), "{v:?}");
+    // GET is refused: a new month still goes there, and the months here are listed
+    for key in ["export-manifest.json", "meta/months.json"] {
+        s.answer("GET", key, Some(403));
+    }
+    s.index(&["07-02", "07-03", "07-04", "08-02", "05-02"]);
+    let r = s.export().unwrap();
+    assert!(r.closed && r.refused == 1 && s.object("2026-05").0 > 0, "{r:?}");
+    assert!(s.json("export-manifest.json")["objects"]["p/2026-05.parquet"].is_object());
+    // of July the store has another file than the one here, and its own seal cannot be read: none is better than a wrong one
+    let months: Vec<String> = s.json("meta/months.json")["months"].as_array().unwrap().iter().map(|m| m["month"].as_str().unwrap().into()).collect();
+    assert_eq!(months, ["2026-05", "2026-08"]);
+}
+
+#[test]
+fn the_lists_follow_the_object_when_they_were_wrong_or_lost() {
+    let s = Sent::new("export-s3-wrong");
+    let (first, june, july) = (s.says(), s.object("2026-06"), s.object("2026-07"));
+    // as before #152: the lists speak of the files that were never sent
+    s.june_goes_and_july_grows();
+    let (mut seals, mut manifest) = (s.json("meta/months.json"), s.json("export-manifest.json"));
+    let here: serde_json::Value = serde_json::from_slice(&fs::read(s.d.join("out/meta/months.json")).unwrap()).unwrap();
+    seals["months"][1] = here["months"][0].clone();
+    assert_eq!((seals["months"][1]["month"].as_str(), seals["months"][1]["rows"].as_u64()), (Some("2026-07"), Some(3)));
+    for m in ["06", "07"] {
+        manifest["objects"][format!("p/2026-{m}.parquet")] = serde_json::json!({"size": 1, "sha256": "of a file that was never sent"});
+    }
+    s.put("meta/months.json", Some(seals.to_string().as_bytes()));
+    s.put("export-manifest.json", Some(manifest.to_string().as_bytes()));
+    for _ in 0..2 {
+        s.export().unwrap();
+        assert_eq!(s.says(), [first[0].clone(), ("2026-07".into(), None, Some(july.clone())), first[2].clone()], "sizes and hashes of the objects, no seal of another file");
+        assert!(list::table(&list::list(&opts(&s.d, &s.addr)).unwrap()).iter().any(|l| l.split_whitespace().take(2).eq(["2026-07", "—"]) && l.contains("no seal")));
+        assert_eq!(s.verify().outdated, 0);
+    }
+    // the manifest is lost or damaged: the seals still name June, and its object says the rest
+    for bad in [None, Some(&b""[..]), Some(&b"[1]"[..]), Some(&b"{\"objects\": \xff\xfe"[..])] {
+        s.put("export-manifest.json", bad);
+        s.export().unwrap();
+        assert_eq!(s.says()[0], first[0], "{bad:?}");
+    }
+    // the seals are lost: the lists keep both objects, and July gets no seal of the file here
+    s.put("meta/months.json", None);
+    s.export().unwrap();
+    assert_eq!(s.says(), [("2026-06".into(), None, Some(june)), ("2026-07".into(), None, Some(july)), first[2].clone()]);
+    // sent now, it has its seal
+    run_with(&Opts { overwrite: true, ..opts(&s.d, &s.addr) }, &mut |_| {}).unwrap();
+    assert_eq!(s.says()[1], ("2026-07".into(), Some(3), Some(s.object("2026-07"))));
+}
+
+/// A bucket copied without the objects' metadata has no hashes: every month is refused, and the manifest keeps what it knew.
+#[test]
+fn a_store_without_hashes_keeps_those_of_its_manifest() {
+    let s = Sent::new("export-s3-nohash");
+    let (first, before) = (s.says(), s.json("export-manifest.json"));
+    s.store.lock().unwrap().iter_mut().filter(|(k, _)| k.ends_with(".parquet")).for_each(|(_, o)| o.1.clear());
+    s.june_goes_and_july_grows();
+    for _ in 0..2 {
+        assert_eq!(s.export().unwrap().refused, 2);
+        assert_eq!(s.says(), first);
+        assert_eq!(s.json("export-manifest.json")["objects"]["p/2026-06.parquet"], before["objects"]["p/2026-06.parquet"]);
+    }
+    // an entry of another size is not of this object
+    s.put("2026-06.parquet", Some(b"another file"));
+    s.store.lock().unwrap().get_mut(&at("2026-06.parquet")).unwrap().1.clear();
+    s.export().unwrap();
+    assert_eq!(s.says()[0], ("2026-06".into(), None, Some((12, String::new()))));
 }
