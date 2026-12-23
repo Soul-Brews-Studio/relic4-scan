@@ -34,9 +34,12 @@ use parquet::arrow::arrow_reader::RowSelection;
 
 use crate::parse::merge::{LENT, month_reader, unreadable};
 use crate::state::FileState;
-use crate::{engine, ledger, manifest, map, meta, num, parse, range, scan, scanlog, state};
+use crate::{engine, ledger, manifest, map, meta, parse, range, scan, scanlog, state};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+mod say;
+pub use say::say;
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Carried {
     /// rows of OLD that nothing on disk gives any more: carried over
     pub gone: u64,
@@ -48,6 +51,8 @@ pub struct Carried {
     pub lent: u64,
     /// files that are gone or were rewritten, and said something of their sessions that only OLD knows: taken over
     pub files: u64,
+    /// the name in OLD's rows, and the one they get here, if it is another
+    pub renamed: Option<(String, String)>,
 }
 
 /// A row that OUT has not: which month, which row of it, its line's hash, its session, when it was, and its files.
@@ -433,11 +438,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     let mut left = kept;
     state::drop_copies(&mut left, &had, &st);
     r.files = left.values().map(Vec::len).sum::<usize>() as u64;
+    // an index that has no row yet takes the name of the one whose rows it gets
+    let was = crate::agents_of(old);
+    let agent = crate::agents_of(out).into_iter().chain(was.iter().cloned()).next().unwrap_or_else(crate::default_agent);
+    r.renamed = was.into_iter().next().filter(|w| *w != agent).map(|w| (w, agent.clone()));
     if dry_run {
         return Ok(r);
     }
-    // an index that has no row yet takes the name of the one whose rows it gets
-    let agent = [out, old].into_iter().find_map(|d| crate::agents_of(d).into_iter().next()).unwrap_or_else(crate::default_agent);
     let (parts, mut merged) = (out.join("_parts"), vec![]);
     let _ = fs::remove_dir_all(&parts);
     let scratch = parse::Scratch(parts.clone());
@@ -466,33 +473,6 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     manifest::build(out);
     map::build(out, &agent);
     Ok(r)
-}
-
-/// What `carry` did, for people.
-pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
-    let mut v = vec![match (r.gone, dry_run) {
-        (0, _) => format!("nothing to carry over from {old}"),
-        (n, true) => format!("{} rows would be carried over from {old}: nothing on disk gives them any more", num(n)),
-        (n, false) => format!("{} rows carried over from {old}: nothing on disk gives them any more", num(n)),
-    }];
-    if r.sessions > 0 {
-        v.push(format!("{} sessions had no row in this index", num(r.sessions)));
-    }
-    if r.files > 0 {
-        v.push(format!("{} deleted or rewritten files: the folder, title and branch that only they gave their sessions {}", num(r.files),
-                       if dry_run { "would be taken over as well" } else { "are taken over as well" }));
-    }
-    if r.lent > 0 {
-        v.push(format!("{} rows that this index has as well {} of a deleted file's session again, or have the tokens that only it knew", num(r.lent),
-                       if dry_run { "would be" } else { "are" }));
-    }
-    if r.read > 0 {
-        v.push(format!("{} rows left out: their line is still in its file, and today's rules give no such row", num(r.read)));
-    }
-    if r.unread > 0 {
-        v.push(format!("{} rows left out: this index has not read them (newer than its last run, or --kind, --exclude or a range)", num(r.unread)));
-    }
-    v
 }
 
 #[cfg(test)]

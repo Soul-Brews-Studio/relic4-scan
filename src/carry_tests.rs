@@ -4,6 +4,10 @@ use arrow::array::{BooleanArray, ListArray};
 use arrow::datatypes::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
+/// The older index was made while this machine had another name.
+fn renamed() -> Option<(String, String)> {
+    Some(("old@name".into(), "t@x".into()))
+}
 pub(crate) fn uuid(n: u32) -> String {
     format!("{n:08}-0000-4000-8000-000000000000")
 }
@@ -140,7 +144,7 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     without(&new, "read early");
     let fresh = h.rows(&new);
 
-    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0 };
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0, renamed: renamed() };
     let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
     let (old_was, new_was) = (bytes(&old), bytes(&new));
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
@@ -432,7 +436,7 @@ fn sessions_of_deleted_files_come_along_with_what_only_the_old_index_knows() {
     assert_eq!(sessions(&old), ["1 1 One -w", "2 0 Two -w", "3 1 Three -w"], "OLD has not run since the last one was deleted");
 
     let new = h.index("new", "t@x", &[], &[]);
-    let want = Carried { gone: 2, sessions: 2, files: 2, ..Default::default() };
+    let want = Carried { gone: 2, sessions: 2, files: 2, renamed: renamed(), ..Default::default() };
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
     assert!(!new.join("_gone.tsv").exists(), "a dry run writes nothing");
     assert_eq!(carry(&old, &new, 2, false).unwrap(), want);
@@ -442,9 +446,9 @@ fn sessions_of_deleted_files_come_along_with_what_only_the_old_index_knows() {
     // as the version before left it: every row is there, the sessions are not
     fs::remove_file(new.join("_gone.tsv")).unwrap();
     fs::remove_file(new.join("meta/sessions.parquet")).unwrap();
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { files: 2, ..Default::default() });
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { files: 2, renamed: renamed(), ..Default::default() });
     assert_eq!(sessions(&new), all);
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default(), "nothing is left to take over");
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { renamed: renamed(), ..Default::default() }, "nothing is left to take over");
     assert_eq!(sessions(&new), all);
 
     // a file that comes back is not read again: its lines are known, its title is the one it had
@@ -493,7 +497,7 @@ fn a_title_that_an_older_index_shows_comes_along() {
     }
     h.write(&f(2), &[line(2, 2, "written anew")]);
     let new = h.index("new", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, ..Default::default() });
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, renamed: renamed(), ..Default::default() });
     let all = ["1 0 T -w", "2 1 T -w", "3 0 T -w", "4 1 T -w"];
     assert_eq!(sessions(&new), all);
 
@@ -502,9 +506,9 @@ fn a_title_that_an_older_index_shows_comes_along() {
     gone.values_mut().flatten().for_each(|s| s.ctx.meta = Default::default());
     let less = h.index("less", "t@x", &[], &[]);
     state::keep_gone(&less, gone, &HashMap::new(), state::then);
-    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, ..Default::default() });
+    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, renamed: renamed(), ..Default::default() });
     assert_eq!(sessions(&less), all);
-    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried::default());
+    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried { renamed: renamed(), ..Default::default() });
 }
 
 /// The rows are found first and picked up later, by their place in the month files: no run may write those in between.
