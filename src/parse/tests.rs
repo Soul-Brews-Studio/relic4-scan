@@ -83,6 +83,20 @@ pub fn month_rows(p: &Path) -> Vec<String> {
     out
 }
 
+/// The machine names in a month file: in `machines`, and before the path in `sources`.
+pub fn names(p: &Path) -> Vec<String> {
+    let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p).unwrap()).unwrap().build().unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    for b in r.map(|b| b.unwrap()) {
+        for c in ["machines", "sources"] {
+            let all = b.column_by_name(c).unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap();
+            let all = all.values().as_any().downcast_ref::<StringArray>().unwrap();
+            out.extend(all.iter().flatten().map(|x| x.split(":/").next().unwrap().to_string()));
+        }
+    }
+    out.into_iter().collect()
+}
+
 #[test]
 fn incremental_equals_cold() {
     let d = tmp("incr");

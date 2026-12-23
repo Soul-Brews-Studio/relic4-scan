@@ -195,21 +195,17 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     let (kinds, days) = (kinds(out), range::Range::read(out));
     let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
     let mut r = Carried::default();
-    let (mut lost, mut known, mut agent): (Vec<Lost>, HashSet<String>, Option<String>) = Default::default();
+    let (mut lost, mut known): (Vec<Lost>, HashSet<String>) = Default::default();
     let mut files: HashMap<String, usize> = HashMap::new();
     let all: Vec<&String> = theirs.union(&ours).collect();
     for (m, name) in all.iter().enumerate() {
         let file = format!("{name}.parquet");
         let (mut has, mut times) = (HashSet::new(), vec![]);
         if ours.contains(*name) {
-            for b in columns(&out.join(&file), &["s", "h", "idx", "sid", "ts", "machines"]) {
+            for b in columns(&out.join(&file), &["s", "h", "idx", "sid", "ts"]) {
                 has.extend((0..b.num_rows()).map(|i| key(&b, i)));
                 times.extend((0..b.num_rows()).map(|i| when(&b, i)));
                 known.extend(col::<StringArray>(&b, "sid").iter().flatten().map(str::to_string));
-                agent = agent.or_else(|| {
-                    let first = col::<ListArray>(&b, "machines").value(0);
-                    Some(first.as_any().downcast_ref::<StringArray>()?.value(0).to_string())
-                });
             }
         }
         if !theirs.contains(*name) {
@@ -276,7 +272,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     if dry_run {
         return Ok(r);
     }
-    let agent = agent.unwrap_or_else(crate::default_agent);
+    let agent = crate::agent_for(out, None)?;
     let parts = out.join("_parts");
     let _ = fs::remove_dir_all(&parts);
     for (name, rows) in all.iter().zip(&gone).filter(|x| !x.1.is_empty()) {

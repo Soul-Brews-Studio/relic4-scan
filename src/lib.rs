@@ -147,11 +147,38 @@ pub fn tilde(p: &str) -> String {
     }
 }
 
+/// What this machine is called now: user@host.
 pub fn default_agent() -> String {
-    let user = std::env::var("USER").unwrap_or_default();
+    let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
     let host = std::process::Command::new("hostname").arg("-s").output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     format!("{user}@{host}")
+}
+
+/// The name in the rows of an index: the one this machine had when the index was made. None: it has no rows yet.
+pub fn agent_of(out: &std::path::Path) -> Option<String> {
+    use arrow::array::{Array, ListArray, StringArray};
+    let mut months: Vec<_> = std::fs::read_dir(out).ok()?.flatten().filter(|e| meta::month_of(&e.file_name().to_string_lossy()).is_some())
+        .map(|e| e.path()).collect();
+    months.sort();
+    months.iter().find_map(|p| {
+        let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(p).ok()?).ok()?;
+        let mask = parquet::arrow::ProjectionMask::columns(b.parquet_schema(), ["machines"]);
+        let row = b.with_projection(mask).with_batch_size(1).with_limit(1).build().ok()?.next()?.ok()?;
+        let names = row.column(0).as_any().downcast_ref::<ListArray>()?.value(0);
+        let names = names.as_any().downcast_ref::<StringArray>()?;
+        (!names.is_empty()).then(|| names.value(0).to_string())
+    })
+}
+
+/// The name for rows that go into OUT: the index's own, whatever this machine is called now. macOS changes a host name by
+/// itself when another machine on the network has the same one, and one machine under two names would be two (#148).
+pub fn agent_for(out: &std::path::Path, asked: Option<String>) -> Result<String, String> {
+    match (agent_of(out), asked) {
+        (Some(has), Some(a)) if a != has => Err(format!("the rows in {} are of {has}: an index of {a} needs its own --out", tilde(&out.to_string_lossy()))),
+        (Some(has), _) => Ok(has),
+        (None, asked) => Ok(asked.unwrap_or_else(default_agent)),
+    }
 }
 
 /// A leading ~ means $HOME (clap defaults are not expanded by a shell).

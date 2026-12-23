@@ -125,7 +125,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let roots = if roots.is_empty() { cfg.roots.clone() } else { roots };
     let exclude: Vec<String> = exclude.into_iter().chain(cfg.exclude.iter().cloned()).collect();
     let depth = if depth == 8 { cfg.depth } else { depth };
-    let agent = agent.unwrap_or_else(default_agent);
+    let given = agent.is_some();
+    let agent = agent_for(outp, agent).unwrap_or_else(|e| fail(e));
+    if !given && agent != default_agent() {
+        eprintln!("run: the rows of this index are of {agent}, as this machine was called when it was made; new rows are too");
+    }
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
     let known = sniff::Known::load(outp);
@@ -465,6 +469,53 @@ mod tests {
         assert_eq!(log[2]["diff"], serde_json::json!([["grown", f.display().to_string(), std::fs::metadata(&f).unwrap().len(),
                                                        std::fs::metadata(&f).unwrap().len() - more.len() as u64]]));
         assert!(log[0]["rows"].as_i64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// macOS changes a host name by itself when another machine on the network has it. An index keeps the name it was made
+    /// with: a run under another one stopped in the merge, and counted no row of the months it did not touch (#148).
+    #[test]
+    fn an_index_keeps_the_machine_name_it_was_made_with() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-name", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (root, out, other) = (d.join("root"), d.join("out"), d.join("other"));
+        let proj = root.join(".claude/projects/-tmp-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let f = proj.join("0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl");
+        let say = |day: &str, w: &str| {
+            let line = format!(r#"{{"type":"user","sessionId":"s1","timestamp":"{day}T02:00:00.000Z","message":{{"role":"user","content":"{w}"}}}}"#) + "\n";
+            std::fs::OpenOptions::new().create(true).append(true).open(&f).unwrap().write_all(line.as_bytes()).unwrap();
+        };
+        // the rows of the session table after a run, and the names in the months
+        let run = |out: &std::path::Path, agent: Option<&str>| {
+            run_inner(RunArgs { agent: agent.map(str::to_string), ..args(&root, out, false) }, None, false);
+            let rows = scanlog::read(out).last().unwrap()["rows"].as_i64().unwrap();
+            let names: Vec<Vec<String>> = ["2026-07", "2026-08"].iter().filter(|m| out.join(format!("{m}.parquet")).exists())
+                .map(|m| parse::tests::names(&out.join(format!("{m}.parquet")))).collect();
+            (rows, names)
+        };
+        let t = || vec!["t@x".to_string()];
+        say("2026-07-01", "one");
+        assert_eq!(run(&out, Some("t@x")), (1, vec![t()]));
+        say("2026-07-02", "two");
+        say("2026-08-01", "three");
+        assert_ne!(default_agent(), "t@x");
+        assert_eq!(run(&out, None), (3, vec![t(), t()]), "one old row, one new row in its month, one in a new month");
+
+        // a month that a run before #148 wrote under the name of that day: its rows count, and get the name with the next new one
+        run(&other, Some("t@y"));
+        let august = "2026-08.parquet";
+        std::fs::remove_file(out.join(august)).unwrap();
+        std::fs::copy(other.join(august), out.join(august)).unwrap();
+        say("2026-07-03", "four");
+        assert_eq!(run(&out, None), (4, vec![t(), vec!["t@y".to_string()]]));
+        say("2026-08-02", "five");
+        assert_eq!(run(&out, None), (5, vec![t(), t()]));
+
+        assert_eq!(agent_for(&out, Some("t@x".into())).as_deref(), Ok("t@x"));
+        assert!(agent_for(&out, Some("t@y".into())).is_err(), "two machines in one index");
+        assert_eq!(agent_for(&d, Some("t@y".into())).as_deref(), Ok("t@y"), "a new one takes the name it is given");
+        assert_eq!(agent_for(&d, None), Ok(default_agent()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
