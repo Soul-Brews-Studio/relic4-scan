@@ -81,7 +81,7 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 - **`--out`:** defaults to `~/.relic-scan`. With `--kind` and no `--out` it is `~/.relic-scan/<kind>`, so a kind-only run never shares its state with a run over every agent. `serve`, `tui`, `meta` and `map` take the same `--kind` to find it.
 - **One writer:** a run takes a lock on `OUT/.lock`. A second `run`, `meta` or `map` on the same directory stops with a message instead of racing the first.
 - **Crash safety:** month files, meta tables and `_state.tsv` are written to a temporary file, fsynced, then renamed. The state goes last, so a crash costs a re-read, never a lost or doubled row.
-- **Peak memory:** files are read in 32 MiB chunks (`RELIC_SCAN_CHUNK` bytes to change it). The biggest files are parsed side by side, so reading them whole used to hold gigabytes at once.
+- **Peak memory:** files are read in 32 MiB chunks (`RELIC_SCAN_CHUNK` bytes to change it). The biggest files are parsed side by side, so reading them whole used to hold gigabytes at once. The merge holds the rows of a month at once: the biggest month goes first, and others are merged beside it as long as together they need no more than a quarter of the machine's memory, at most 8 GB (`RELIC_SCAN_MEM`, for example `16G`, to change it). A month that needs more than that is merged alone.
 - **Local only:** the server binds 127.0.0.1, and the page makes no network calls.
 
 **Desktop app, ARRA Relic Scan (Tauri v2):** `desktop/` wraps the same page in a native window.
