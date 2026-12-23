@@ -317,3 +317,44 @@ fn two_cuts_around_a_repeated_total_equals_a_cold_run() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_fork_does_not_count_the_token_lines_copied_from_its_parent() {
+    let think = |at| line("response_item", at, r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"own"}]}"#);
+    let turn = |at| line("turn_context", at, r#"{"model":"gpt-a"}"#);
+    // `same`: the copies all carry one time (as Codex 0.125 writes them), or each its own
+    let file = |parent: bool, same: bool| {
+        let at = |n| if same { 1 } else { n };
+        let mut l = vec![line("session_meta", 0, r#"{"id":"x2","forked_from_id":"x1","cwd":"/w"}"#)];
+        if parent {
+            l.push(line("session_meta", 0, r#"{"id":"x1","cwd":"/w"}"#));
+        }
+        l.extend([line("event_msg", 1, r#"{"type":"task_started"}"#), count(at(1), 1, 1), count(at(2), 3, 2), count(at(3), 7, 4)]);
+        // the parent's last total once more is no response; then the fork's own two, the second one without rows
+        l.extend([turn(5), count(6, 7, 4), think(7), count(8, 15, 8), count(9, 31, 16)]);
+        l
+    };
+    let dir = tmp("codex-fork");
+    let f = dir.join(".codex/sessions/2026/07/06/rollout-2026-07-06T02-00-00-x2.jsonl");
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    let sums = |lines: &[String], cut: usize| {
+        let out = dir.join("out");
+        let _ = fs::remove_dir_all(&out);
+        fs::write(&f, lines[..cut].concat()).unwrap();
+        let c = index(&[(&f, &Ctx::default())], &out, 1 << 20);
+        fs::write(&f, lines.concat()).unwrap();
+        index(&[(&f, &c[0])], &out, 1 << 20);
+        let mut t: Vec<i64> = rows(&out).iter().filter_map(|r| r.split('|').nth(20)?.parse().ok()).collect();
+        t.sort();
+        t
+    };
+    for same in [true, false] {
+        let fork = file(true, same);
+        for cut in 0..=fork.len() {
+            assert_eq!(sums(&fork, cut), [8, 16], "same time {same}, a run ended after line {cut}");
+        }
+    }
+    // without the parent's session_meta they are this session's own (Codex 0.39 wrote the token line first)
+    let own = file(false, false);
+    assert_eq!(sums(&own, own.len()), [1, 2, 4, 8, 16]);
+}
