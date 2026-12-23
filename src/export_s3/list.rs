@@ -19,7 +19,7 @@ pub struct Row {
 
 impl Client {
     /// (status, body) of GET key.
-    fn get(&self, key: &str) -> Result<(u16, String), String> {
+    pub(super) fn get(&self, key: &str) -> Result<(u16, String), String> {
         let uri = self.uri(key);
         let hs = self.headers("GET", &uri, &sha256_hex(b""), None);
         let mut req = self.agent.get(format!("{}{}", self.base, uri));

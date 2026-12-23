@@ -1,8 +1,10 @@
 //! `relic-scan export --to s3://bucket/prefix`: copy the sealed months to an S3-compatible store (AWS S3, Garage, MinIO).
 //!
 //! What goes: every month whose seal is in meta/months.json (`YYYY-MM.parquet`), then `meta/months.json` (the seals
-//! themselves), then `export-manifest.json` (what was sent: key, size, sha256, month). Months go first, so the store never
+//! themselves), then `export-manifest.json` (what the store holds: key, size, sha256). Months go first, so the store never
 //! holds a seal whose month is missing. The open month, the state and the logs are not sent: they change every run.
+//! Both lists say what the store holds, not what is here: a month it keeps as it was (refused, or its file is gone here)
+//! keeps its seal and its size and hash there (#152).
 //!
 //! Safe to re-run: every object carries its sha256 in `x-amz-meta-sha256`. A HEAD says "same" and nothing is sent. A sealed
 //! month that differs in the store (it was sealed again after a late row) is refused unless --overwrite is given, so a
@@ -15,7 +17,7 @@
 //! A custom endpoint is addressed path-style (bucket in the path), which Garage and MinIO need. Plain http is refused
 //! unless the host is this machine or on the tailnet (*.ts.net, 100.64/10), or --insecure-http says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -274,6 +276,28 @@ pub fn creds_status() -> (&'static str, String) {
     }
 }
 
+/// meta/months.json as the store has it, or export-manifest.json. Null when it is not there or cannot be read as JSON.
+fn stored_list(client: &Client, key: &str) -> Result<serde_json::Value, String> {
+    match client.get(key)? {
+        (200, b) => Ok(serde_json::from_str(&b).unwrap_or_default()),
+        (404, _) => Ok(serde_json::Value::Null),
+        (c, _) => Err(format!("GET {key}: HTTP {c} (wrong keys, bucket or endpoint?)")),
+    }
+}
+
+/// The seals here, with the store's own for the months it keeps as they were.
+fn seals_of_store(here: &[u8], store: &serde_json::Value, kept: &BTreeSet<String>) -> Vec<u8> {
+    let (Ok(mut all), Some(theirs)) = (serde_json::from_slice::<serde_json::Value>(here), store["months"].as_array()) else { return here.to_vec() };
+    let theirs: Vec<_> = theirs.iter().filter(|m| m["month"].as_str().is_some_and(|m| kept.contains(m))).cloned().collect();
+    if let Some(months) = all["months"].as_array_mut().filter(|_| !theirs.is_empty()) {
+        months.retain(|m| theirs.iter().all(|t| t["month"] != m["month"]));
+        months.extend(theirs);
+        months.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
+        return serde_json::to_vec_pretty(&all).unwrap();
+    }
+    here.to_vec()
+}
+
 pub fn run(o: &Opts) -> Result<Summary, String> {
     run_with(o, &mut |i| println!("{:<9} {:>12}  {}", i.action, i.size, i.key))
 }
@@ -288,16 +312,33 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let client = Client::new(o, bucket)?;
     let mut targets = plan(o, &prefix)?;
     let mut s = Summary::default();
-    let mut sent: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut holds: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut kept: BTreeSet<String> = BTreeSet::new(); // the months the store keeps as they were
+    let seals = format!("{prefix}meta/months.json");
+    if !o.verify {
+        // sent once, and not here any more
+        let old = stored_list(&client, &format!("{prefix}export-manifest.json"))?;
+        for (key, v) in old["objects"].as_object().into_iter().flatten() {
+            let Some(month) = key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")) else { continue };
+            if !targets.iter().any(|t| t.key == *key) && client.head(key)?.0 == 200 {
+                kept.insert(month.to_string());
+                holds.insert(key.clone(), v.clone());
+            }
+        }
+    }
     let mut i = 0;
     while i < targets.len() {
+        if targets[i].key == seals && !kept.is_empty() {
+            let here = targets[i].path.take().map(|p| fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))).transpose()?.unwrap_or_default();
+            targets[i].body = Some(seals_of_store(&here, &stored_list(&client, &seals)?, &kept));
+        }
         let t = &targets[i];
         let (sha, size) = match (&t.path, &t.body) {
             (Some(p), _) => sha256_file(p).map_err(|e| format!("{}: {e}", p.display()))?,
             (None, Some(b)) => (sha256_hex(b), b.len() as u64),
             _ => unreachable!(),
         };
-        let (status, remote, _) = client.head(&t.key)?;
+        let (status, remote, there) = client.head(&t.key)?;
         let action = match (status, remote.as_deref()) {
             (200, Some(r)) if r == sha => "same",
             (200, _) if t.month && !o.overwrite && !o.verify => "refused",
@@ -320,12 +361,17 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             }
         }
         on(&Item { key: t.key.clone(), size, action: if o.dry_run && action == "upload" { "would send" } else { action } });
-        sent.insert(t.key.clone(), serde_json::json!({"size": size, "sha256": sha}));
+        if action == "refused" {
+            kept.extend(t.key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")).map(str::to_string));
+            holds.insert(t.key.clone(), serde_json::json!({"size": there, "sha256": remote}));
+        } else {
+            holds.insert(t.key.clone(), serde_json::json!({"size": size, "sha256": sha}));
+        }
         i += 1;
         // the manifest of what the store now holds goes last, built from the objects just handled
-        if i == targets.len() && !o.verify && !sent.contains_key(&format!("{prefix}export-manifest.json")) {
+        if i == targets.len() && !o.verify && !holds.contains_key(&format!("{prefix}export-manifest.json")) {
             let body = serde_json::to_vec_pretty(&serde_json::json!({
-                "version": 1, "objects": sent,
+                "version": 1, "objects": holds,
             })).unwrap();
             targets.push(Target { key: format!("{prefix}export-manifest.json"), path: None, body: Some(body), month: false });
         }

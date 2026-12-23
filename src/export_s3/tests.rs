@@ -176,3 +176,56 @@ fn plain_http_to_a_public_host_is_refused_before_anything_is_sent() {
     assert!(e.contains("s3://"), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The two lists in the store say what the store holds. A month it keeps as it was, because it was refused or its file is gone
+/// here, keeps its seal, size and hash there (#152).
+#[test]
+fn a_month_the_store_keeps_stays_in_both_lists_as_it_is_there() {
+    let d = crate::parse::tests::tmp("export-s3-kept");
+    unsafe {
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIATEST");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+    }
+    let (src, out) = (d.join("s.jsonl"), d.join("out"));
+    let index = |days: &[&str]| {
+        let lines: String = days.iter().map(|t| format!(r#"{{"type":"user","sessionId":"s","timestamp":"2026-{t}T02:00:00.000Z","message":{{"role":"user","content":"{t}"}}}}"#) + "\n").collect();
+        fs::write(&src, &lines).unwrap();
+        let job = crate::parse::Job { path: src.to_str().unwrap().into(), size: lines.len() as u64, verdict: String::new(), ctx: Default::default() };
+        crate::parse::run(vec![job], &out, "t@x", 2, false, false, None);
+        crate::manifest::build_at(&out, "2026-09");
+    };
+    index(&["06-02", "07-02", "08-02"]);
+    let (addr, store, h, stop) = fake_s3();
+    let object = |month: &str| {
+        let s = store.lock().unwrap();
+        let (body, sha) = &s[&format!("/relic-test/p/{month}.parquet")];
+        (body.len() as u64, sha.clone())
+    };
+    // what the store says of itself: month, rows, and size and hash of the object
+    let says = || list::list(&opts(&d, &addr)).unwrap().into_iter().map(|r| (r.month, r.rows, r.stored)).collect::<Vec<_>>();
+    assert_eq!(run(&opts(&d, &addr)).unwrap().refused, 0);
+    let first = ["2026-06", "2026-07", "2026-08"].map(|m| (m.to_string(), 1, Some(object(m)))).to_vec();
+    assert_eq!(says(), first);
+
+    // here June's file is gone and July got two late rows; the store keeps both months as they were
+    fs::remove_file(out.join("2026-06.parquet")).unwrap();
+    index(&["07-02", "07-03", "07-04", "08-02"]);
+    let dry = run(&Opts { dry_run: true, ..opts(&d, &addr) }).unwrap();
+    assert_eq!((dry.refused, dry.uploaded, says()), (1, 0, first.clone()));
+    for _ in 0..2 {
+        let r = run(&opts(&d, &addr)).unwrap();
+        assert_eq!((r.refused, says()), (1, first.clone()), "{r:?}");
+    }
+
+    // sent now: July is what it is here, June is still what it was
+    assert_eq!(run(&Opts { overwrite: true, ..opts(&d, &addr) }).unwrap().refused, 0);
+    assert_eq!(says(), [first[0].clone(), ("2026-07".into(), 3, Some(object("2026-07"))), first[2].clone()]);
+    assert_eq!(object("2026-07").0, fs::metadata(out.join("2026-07.parquet")).unwrap().len());
+    // an object that is gone from the store leaves the lists as well
+    store.lock().unwrap().remove("/relic-test/p/2026-06.parquet");
+    run(&opts(&d, &addr)).unwrap();
+    assert_eq!(says().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["2026-07", "2026-08"]);
+    *stop.lock().unwrap() = true;
+    h.join().unwrap();
+    let _ = fs::remove_dir_all(&d);
+}
