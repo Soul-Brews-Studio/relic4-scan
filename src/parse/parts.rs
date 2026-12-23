@@ -30,56 +30,78 @@ pub(super) fn raw_batch(rows: &[Raw]) -> RecordBatch {
     RecordBatch::try_new(raw_schema(), cols).expect("raw batch")
 }
 
+/// A thread writes a month's rows out when it holds this many of them, or when all it holds is this big; the file has them
+/// in batches of at most BATCH_BYTES, so neither side holds them twice.
+const SPILL_ROWS: usize = 20_000;
+const SPILL_BYTES: usize = 32 << 20;
+const BATCH_BYTES: usize = 1 << 20;
+
+/// Bytes of all strings of a row.
+fn size(r: &Raw) -> usize {
+    let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len());
+    r.s.len() + r.engine.len() + len(&r.role) + len(&r.typ) + r.sid.len() + r.ts.len() + r.ts_th.len() + len(&r.text)
+        + r.kind.map_or(0, |k| k.len()) + len(&r.call_id) + len(&r.name) + len(&r.body) + len(&r.red) + r.file.len()
+        + len(&r.model) + len(&r.msg_id)
+}
+
 pub(super) struct Spiller {
-    pub(super) dir: PathBuf,
-    pub(super) tid: usize,
-    pub(super) n: usize,
-    pub(super) buf: HashMap<String, Vec<Raw>>,
+    dir: PathBuf,
+    tid: usize,
+    n: usize,
+    /// the rows held, by month, with their bytes
+    buf: HashMap<String, (Vec<Raw>, usize)>,
+    held: usize,
+    pub(super) most: usize,
+    /// what it wrote of each month: rows, and bytes of `text` and `body`
+    pub(super) wrote: HashMap<String, (u64, u64)>,
 }
 
 impl Spiller {
+    pub(super) fn new(dir: &Path, tid: usize) -> Self {
+        Spiller { dir: dir.into(), tid, n: 0, buf: HashMap::new(), held: 0, most: SPILL_BYTES, wrote: HashMap::new() }
+    }
     pub(super) fn push(&mut self, r: Raw) {
-        let full = match self.buf.get_mut(&r.month) {
-            Some(v) => {
-                v.push(r);
-                (v.len() >= SPILL_ROWS).then(|| std::mem::take(v))
-            }
-            None => {
-                self.buf.insert(r.month.clone(), vec![r]);
-                None
-            }
+        let bytes = size(&r) + std::mem::size_of::<Raw>();
+        let (rows, held) = match self.buf.get_mut(&r.month) {
+            Some(m) => m,
+            None => self.buf.entry(r.month.clone()).or_default(),
         };
-        if let Some(rows) = full {
-            let m = rows[0].month.clone();
-            self.write(&m, &rows);
+        rows.push(r);
+        *held += bytes;
+        self.held += bytes;
+        if rows.len() >= SPILL_ROWS {
+            let month = rows[0].month.clone();
+            self.spill(&month);
+        } else if self.held >= self.most {
+            let (month, _) = self.buf.iter().max_by_key(|m| m.1.1).unwrap();
+            self.spill(&month.clone());
         }
     }
-    pub(super) fn write(&mut self, month: &str, rows: &[Raw]) {
+    /// Writes out the rows held of a month.
+    fn spill(&mut self, month: &str) {
+        let (rows, held) = self.buf.get_mut(month).map(std::mem::take).unwrap_or_default();
+        self.held -= held;
+        if !rows.is_empty() {
+            self.write(month, &rows);
+        }
+    }
+    fn write(&mut self, month: &str, rows: &[Raw]) {
         let d = self.dir.join(month);
         fs::create_dir_all(&d).unwrap();
         let p = d.join(format!("t{:02}-{:05}.arrow", self.tid, self.n));
         self.n += 1;
         let f = fs::File::create(&p).unwrap();
         let mut w = FileWriter::try_new(f, &raw_schema()).unwrap();
-        // byte-capped batches: SPILL_ROWS rows of big tool output can pass Arrow's 2 GiB per string array
-        let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len());
-        let size = |i: usize| {
-            let r = &rows[i];
-            r.s.len() + r.engine.len() + len(&r.role) + len(&r.typ) + r.sid.len() + r.ts.len() + r.ts_th.len() + len(&r.text)
-                + r.kind.map_or(0, |k| k.len()) + len(&r.call_id) + len(&r.name) + len(&r.body) + len(&r.red) + r.file.len()
-                + len(&r.model) + len(&r.msg_id)
-        };
-        for c in super::merge::byte_chunks(rows.len(), size, usize::MAX, super::merge::batch_bytes()) {
+        for c in super::merge::byte_chunks(rows.len(), |i| size(&rows[i]), usize::MAX, BATCH_BYTES) {
             w.write(&raw_batch(&rows[c])).unwrap();
         }
         w.finish().unwrap();
+        let wrote = self.wrote.entry(month.into()).or_default();
+        let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len() as u64);
+        *wrote = (wrote.0 + rows.len() as u64, wrote.1 + rows.iter().map(|r| len(&r.text) + len(&r.body)).sum::<u64>());
     }
     pub(super) fn flush(&mut self) {
-        let all: Vec<(String, Vec<Raw>)> = self.buf.drain().collect();
-        for (m, rows) in all {
-            if !rows.is_empty() {
-                self.write(&m, &rows);
-            }
-        }
+        let months: Vec<String> = self.buf.keys().cloned().collect();
+        months.iter().for_each(|m| self.spill(m));
     }
 }

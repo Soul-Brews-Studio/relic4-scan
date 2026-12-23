@@ -1,5 +1,8 @@
 //! The merge: one month's existing file + this run's raw parts -> one truth file, copies folded.
 
+use std::collections::hash_map::Entry;
+use std::rc::Rc;
+
 use super::*;
 
 /// Rows per Arrow batch when a month is written (see merge_month); RELIC_SCAN_BATCH_ROWS changes it (tests, memory).
@@ -7,12 +10,12 @@ fn batch_rows() -> usize {
     std::env::var("RELIC_SCAN_BATCH_ROWS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(50_000)
 }
 
-/// Text bytes per Arrow batch (all string columns of a row added up). One Arrow string array holds at most 2 GiB
-/// (i32 offsets); 50,000 rows of big tool output passed that on m5 on 2026-11-23 ("byte array offset overflow"),
-/// so a batch is cut at whichever comes first: batch_rows() rows or batch_bytes() bytes.
+/// Text bytes per Arrow batch (all string columns of a row added up): a batch is cut at whichever comes first, batch_rows()
+/// rows or batch_bytes() bytes. It is a second copy of its rows, so it is small (#150). One Arrow string array holds at most
+/// 2 GiB (i32 offsets); 50,000 rows of big tool output passed that on m5 on 2026-11-23 ("byte array offset overflow").
 /// RELIC_SCAN_BATCH_BYTES changes it (tests).
 pub(super) fn batch_bytes() -> usize {
-    std::env::var("RELIC_SCAN_BATCH_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(512 << 20)
+    std::env::var("RELIC_SCAN_BATCH_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8 << 20)
 }
 
 /// Text bytes per row group of a month file, before compression. A reader may ask for a whole column chunk in one read,
@@ -37,6 +40,31 @@ fn partial_merge() -> bool {
     std::env::var("RELIC_SCAN_PARTIAL_MERGE").is_ok_and(|v| v == "1")
 }
 
+/// Rows of a month file decoded at a time: a row can hold several MB, and one Arrow string array at most 2 GiB.
+const READ_ROWS: usize = 256;
+
+/// About what the merge of a month holds at once: the text of its rows (`text` bytes in the `rows` new ones, and what the
+/// month file has), 700 bytes beside it for each row, the row group being written, packed, and the files the rows of the
+/// month file stand in: a line in many dated copies of a home names each of them.
+pub(super) fn need(month: &str, out: &Path, mut rows: u64, mut text: u64) -> u64 {
+    let mut sources = 0;
+    let file = fs::File::open(out.join(format!("{month}.parquet"))).ok();
+    if let Some(old) = file.and_then(|f| parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(&f).ok()) {
+        for g in old.row_groups() {
+            rows += g.num_rows() as u64;
+            for c in g.columns() {
+                let bytes = c.unencoded_byte_array_data_bytes().unwrap_or(c.uncompressed_size()) as u64;
+                match c.column_path().parts()[0].as_str() {
+                    "text" | "body" => text += bytes,
+                    "sources" => sources += bytes,
+                    _ => {}
+                }
+            }
+        }
+    }
+    text + sources + rows * 700 + text.min(group_bytes() as u64) / 4 + (32 << 20)
+}
+
 /// Split 0..n into ranges of at most `max_rows` rows and at most `max_bytes` bytes (by `size(i)`); a single row larger
 /// than `max_bytes` gets a range of its own.
 pub(super) fn byte_chunks(n: usize, size: impl Fn(usize) -> usize, max_rows: usize, max_bytes: usize) -> Vec<std::ops::Range<usize>> {
@@ -58,13 +86,66 @@ pub(super) fn byte_chunks(n: usize, size: impl Fn(usize) -> usize, max_rows: usi
 }
 
 
-/// One candidate copy of a truth row, from the existing month file or from a new raw part.
-pub(super) struct Cand {
-    pub(super) s: String, h: i64, idx: i64, engine: Option<String>, role: Option<String>, typ: Option<String>, sid: Option<String>,
-    pub(super) ts: Option<String>, ts_th: Option<String>, text: Option<String>, kind: Option<String>, call_id: Option<String>,
-    pub(super) name: Option<String>, body: Option<String>, err: Option<bool>, red: Option<String>,
-    model: Option<String>, msg_id: Option<String>, tok: [Option<i64>; 4], // out, in, cache read, cache write
-    pub(super) first: (String, i64), // the copy's (file, line): the lowest wins, so incremental == cold
+/// One candidate copy of a truth row, from the existing month file or from a new raw part. A merge holds one for every row
+/// of the month, so what many rows say (`Word`: an agent, a session id, a path) is kept once.
+struct Cand {
+    s: Word, h: i64, idx: i64, engine: Option<Word>, role: Option<Word>, typ: Option<Word>, sid: Option<Word>,
+    ts: Option<String>, ts_th: Option<String>, text: Option<String>, kind: Option<Word>, call_id: Option<String>,
+    name: Option<Word>, body: Option<String>, err: Option<bool>, red: Option<Word>,
+    model: Option<Word>, msg_id: Option<String>,
+    first: (Word, i64), // the copy's (file, line): the lowest wins, so incremental == cold
+}
+
+/// Tokens of an API response: out, in, cache read, cache write.
+type Tokens = [Option<i64>; 4];
+
+type Word = Rc<str>;
+
+#[derive(Default)]
+struct Words(std::collections::HashSet<Word>);
+
+impl Words {
+    fn of(&mut self, s: &str) -> Word {
+        if let Some(w) = self.0.get(s) {
+            return w.clone();
+        }
+        let w: Word = s.into();
+        self.0.insert(w.clone());
+        w
+    }
+    fn opt(&mut self, a: &StringArray, i: usize) -> Option<Word> {
+        (!a.is_null(i)).then(|| self.of(a.value(i)))
+    }
+}
+
+/// The files each line of the month stands in, by the line's hash.
+#[derive(Default)]
+struct Sources {
+    of: HashMap<i64, Vec<(Word, i64)>>,
+    words: Words,
+}
+
+impl Sources {
+    fn add(&mut self, h: i64, file: &str, line: i64) -> Word {
+        let file = self.words.of(file);
+        let v = self.of.entry(h).or_insert_with(|| Vec::with_capacity(1));
+        match v.last_mut() {
+            Some(x) if Rc::ptr_eq(&x.0, &file) => x.1 = x.1.min(line), // the rows of one line come one after the other
+            _ => v.push((file.clone(), line)),
+        }
+        file
+    }
+    /// After the last `add`: each file once, by its name, with the lowest of its lines.
+    fn settle(&mut self) {
+        for v in self.of.values_mut().filter(|v| v.len() > 1) {
+            v.sort_unstable();
+            v.dedup_by(|b, a| Rc::ptr_eq(&a.0, &b.0));
+        }
+    }
+    /// The files of a line; none when its row names none.
+    fn at(&self, h: i64) -> &[(Word, i64)] {
+        self.of.get(&h).map_or(&[], |v| v)
+    }
 }
 
 pub(super) fn col_str<'a>(b: &'a RecordBatch, name: &str) -> &'a StringArray {
@@ -81,7 +162,7 @@ pub(crate) fn file_of<'a>(source: &'a str, mine: &str) -> Option<(&'a str, &'a s
     source.strip_prefix(mine).or_else(|| source.find(":/").map(|i| &source[i + 1..]))?.rsplit_once(':')
 }
 
-pub(super) fn cands_from(b: &RecordBatch, srcs: &mut HashMap<i64, BTreeMap<String, i64>>, agent: &str, out: &mut Vec<Cand>) {
+fn cands_from(b: &RecordBatch, srcs: &mut Sources, agent: &str, out: &mut dyn FnMut(Cand, Tokens)) {
     let (h, idx) = (b.column_by_name("h").unwrap().as_any().downcast_ref::<Int64Array>().unwrap(),
                     b.column_by_name("idx").unwrap().as_any().downcast_ref::<Int64Array>().unwrap());
     let err = b.column_by_name("err").unwrap().as_any().downcast_ref::<BooleanArray>().unwrap();
@@ -99,56 +180,49 @@ pub(super) fn cands_from(b: &RecordBatch, srcs: &mut HashMap<i64, BTreeMap<Strin
     for i in 0..b.num_rows() {
         let hv = h.value(i);
         let first = if raw {
-            let (f, l) = (c("file").value(i).to_string(), b.column_by_name("line").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(i));
-            let e = srcs.entry(hv).or_default().entry(f.clone()).or_insert(l);
-            if l < *e {
-                *e = l;
-            }
-            (f, l)
+            let l = b.column_by_name("line").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(i);
+            (srcs.add(hv, c("file").value(i), l), l)
         } else {
             // an existing month row: its sources list holds every copy; its own copy is the lowest (file, line)
             let list = b.column_by_name("sources").unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap().value(i);
             let list = list.as_any().downcast_ref::<StringArray>().unwrap();
-            let mut best: Option<(String, i64)> = None;
-            let of_line = srcs.entry(hv).or_default();
+            let mut best: Option<(Word, i64)> = None;
             for j in 0..list.len() {
                 let Some((f, l)) = file_of(list.value(j), &prefix) else { continue };
                 let l: i64 = l.parse().unwrap_or(i64::MAX);
-                let e = of_line.entry(f.to_string()).or_insert(l);
-                if l < *e {
-                    *e = l;
-                }
-                if best.as_ref().is_none_or(|b| (f, l) < (b.0.as_str(), b.1)) {
-                    best = Some((f.to_string(), l));
+                let f = srcs.add(hv, f, l);
+                if best.as_ref().is_none_or(|b| (&f, l) < (&b.0, b.1)) {
+                    best = Some((f, l));
                 }
             }
-            best.unwrap_or((String::new(), i64::MAX))
+            best.unwrap_or_else(|| (srcs.words.of(""), i64::MAX))
         };
-        out.push(Cand {
-            s: s.value(i).to_string(), h: hv, idx: idx.value(i), engine: s_opt(eng, i), role: s_opt(role, i), typ: s_opt(typ, i),
-            sid: s_opt(sid, i), ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: s_opt(kind, i),
-            call_id: s_opt(cid, i), name: s_opt(name, i), body: s_opt(body, i), err: if err.is_null(i) { None } else { Some(err.value(i)) },
-            red: s_opt(red, i), model: model.and_then(|a| s_opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)),
-            tok: std::array::from_fn(|k| toks[k].and_then(|a| (!a.is_null(i)).then(|| a.value(i)))), first,
-        });
+        let w = &mut srcs.words;
+        let tok = std::array::from_fn(|k| toks[k].and_then(|a| (!a.is_null(i)).then(|| a.value(i))));
+        out(Cand {
+            s: w.of(s.value(i)), h: hv, idx: idx.value(i), engine: w.opt(eng, i), role: w.opt(role, i), typ: w.opt(typ, i),
+            sid: w.opt(sid, i), ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: w.opt(kind, i),
+            call_id: s_opt(cid, i), name: w.opt(name, i), body: s_opt(body, i), err: if err.is_null(i) { None } else { Some(err.value(i)) },
+            red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first,
+        }, tok);
     }
 }
 
 /// `win` stays and `lose` folds into it: it takes the response id (its tokens follow the id) and the model only the other
 /// copy knows. An earlier run wrote a Codex row before its token line came: the row read again brings them. Of two ids
 /// the smaller one stays, so the order the copies were read in does not matter.
-fn lend(cands: &mut [Cand], win: usize, lose: usize) {
-    if let Some(id) = &cands[lose].msg_id && cands[win].msg_id.as_ref().is_none_or(|w| id < w) {
-        cands[win].msg_id = Some(id.clone());
+fn lend(win: &mut Cand, lose: &Cand) {
+    if let Some(id) = &lose.msg_id && win.msg_id.as_ref().is_none_or(|w| id < w) {
+        win.msg_id = Some(id.clone());
     }
-    if cands[win].model.is_none() && cands[lose].model.is_some() {
-        cands[win].model = cands[lose].model.clone();
+    if win.model.is_none() {
+        win.model = lose.model.clone();
     }
 }
 
 /// What a row says, as one key: text and thinking by (sid, s, role, ts, text); a tool row by (sid, s, ts, idx, kind,
 /// call_id, name, body, err). Two rows with the same key are the same message, whichever line held them.
-pub(super) fn content_key(c: &Cand) -> [u8; 16] {
+fn content_key(c: &Cand) -> [u8; 16] {
     let mut st = blake2b_simd::Params::new().hash_length(16).to_state();
     let mut put = |v: Option<&str>| {
         match v {
@@ -156,10 +230,10 @@ pub(super) fn content_key(c: &Cand) -> [u8; 16] {
             None => st.update(&u64::MAX.to_le_bytes()),
         };
     };
-    put(Some(c.s.as_str()));
+    put(Some(&c.s));
     put(c.sid.as_deref());
     put(c.ts.as_deref());
-    if c.s == "tools" {
+    if &*c.s == "tools" {
         put(Some(&c.idx.to_string()));
         put(c.kind.as_deref());
         put(c.call_id.as_deref());
@@ -177,9 +251,9 @@ pub(super) fn content_key(c: &Cand) -> [u8; 16] {
 
 /// content_key of each row of a batch of month rows.
 pub(crate) fn says(b: &RecordBatch) -> Vec<[u8; 16]> {
-    let mut rows = vec![];
-    cands_from(b, &mut HashMap::new(), "", &mut rows);
-    rows.iter().map(content_key).collect()
+    let mut keys = Vec::with_capacity(b.num_rows());
+    cands_from(b, &mut Sources::default(), "", &mut |c, _| keys.push(content_key(&c)));
+    keys
 }
 
 /// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts -> out/<month>.parquet.
@@ -198,15 +272,28 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
     }
 }
 
-/// This run's raw rows of a month, after `cands`.
-fn read_parts(parts_dir: &Path, month: &str, srcs: &mut HashMap<i64, BTreeMap<String, i64>>, agent: &str, cands: &mut Vec<Cand>) {
+/// This run's raw rows of a month.
+fn read_parts(parts_dir: &Path, month: &str, mut each: impl FnMut(&RecordBatch)) {
     if let Ok(rd) = fs::read_dir(parts_dir.join(month)) {
         for e in rd.flatten() {
             for b in FileReader::try_new(fs::File::open(e.path()).unwrap(), None).unwrap() {
-                cands_from(&b.unwrap(), srcs, agent, cands);
+                each(&b.unwrap());
             }
         }
     }
+}
+
+/// The rows read so far, one for each (s, h, idx): every copy of a line gives the same rows, and the first copy wins, the
+/// lowest (file, line). They are folded as they are read, so a month is held once and not once per copy.
+#[derive(Default)]
+struct Rows {
+    cands: Vec<Cand>,
+    at: HashMap<(Word, i64, i64), usize>,
+    srcs: Sources,
+    /// each response's tokens, the largest any copy recorded
+    tokens: HashMap<String, Tokens>,
+    /// how many were read, all copies counted
+    read: usize,
 }
 
 /// The rows that stay, in the file's order, with what the folded copies leave on them.
@@ -216,63 +303,71 @@ struct Folded {
     /// the hashes of the copies folded into a row by what it says: their sources go on the row
     also: HashMap<usize, Vec<i64>>,
     /// the tokens of a response, on the first of its rows
-    first_of: HashMap<usize, [Option<i64>; 4]>,
+    first_of: HashMap<usize, Tokens>,
 }
 
-fn fold(cands: &mut [Cand]) -> Folded {
-    // each response's tokens, the largest any copy recorded: taken before the copies are folded
-    let mut tokens: HashMap<String, [Option<i64>; 4]> = HashMap::new();
-    for c in cands.iter() {
-        if let (Some(id), true) = (&c.msg_id, c.tok[0].is_some()) {
-            match tokens.get_mut(id) {
-                Some(t) => (0..4).for_each(|k| t[k] = t[k].max(c.tok[k])),
-                None => {
-                    tokens.insert(id.clone(), c.tok);
+impl Rows {
+    fn add(&mut self, b: &RecordBatch, agent: &str) {
+        let Rows { cands, at, srcs, tokens, read } = self;
+        cands_from(b, srcs, agent, &mut |mut c, tok| {
+            *read += 1;
+            if let (Some(id), true) = (&c.msg_id, tok[0].is_some()) {
+                match tokens.get_mut(id) {
+                    Some(t) => (0..4).for_each(|k| t[k] = t[k].max(tok[k])),
+                    None => {
+                        tokens.insert(id.clone(), tok);
+                    }
+                }
+            }
+            match at.entry((c.s.clone(), c.h, c.idx)) {
+                Entry::Occupied(o) => {
+                    let stays = &mut cands[*o.get()];
+                    if c.first < stays.first {
+                        std::mem::swap(stays, &mut c);
+                    }
+                    lend(stays, &c);
+                }
+                Entry::Vacant(v) => {
+                    v.insert(cands.len());
+                    cands.push(c);
+                }
+            }
+        });
+    }
+
+    /// After the last `add`: one row per message. Two lines can hold the same message and differ elsewhere (a mirror or an
+    /// archive copy that recorded another cwd), so their hashes differ; they are folded by what the row says, lowest copy
+    /// first, and every copy's source is kept on the row that stays.
+    fn fold(&mut self) -> Folded {
+        self.at = HashMap::new();
+        self.srcs.settle();
+        let cands = &mut self.cands;
+        let mut same: HashMap<[u8; 16], usize> = HashMap::with_capacity(cands.len());
+        let mut also: HashMap<usize, Vec<i64>> = HashMap::new();
+        let mut kept: Vec<usize> = (0..cands.len()).collect();
+        kept.sort_by(|&a, &b| cands[a].first.cmp(&cands[b].first).then(cands[a].h.cmp(&cands[b].h)).then(cands[a].idx.cmp(&cands[b].idx)));
+        for i in kept {
+            match same.entry(content_key(&cands[i])) {
+                Entry::Occupied(o) => {
+                    let [stays, copy] = cands.get_disjoint_mut([*o.get(), i]).unwrap();
+                    also.entry(*o.get()).or_default().push(copy.h);
+                    lend(stays, copy);
+                }
+                Entry::Vacant(v) => {
+                    v.insert(i);
                 }
             }
         }
+        let mut order: Vec<usize> = same.into_values().collect();
+        order.sort_by(|&a, &b| {
+            let (x, y) = (&cands[a], &cands[b]);
+            (x.ts.as_deref(), &*x.s, x.h, x.idx).cmp(&(y.ts.as_deref(), &*y.s, y.h, y.idx))
+        });
+        // one API response is several rows (one per content block, and every copy of its lines): its tokens stay on the first
+        // of them only, so sum(out_tokens) counts each response once
+        let first_of = order.iter().filter_map(|&i| self.tokens.remove(cands[i].msg_id.as_deref()?).map(|t| (i, t))).collect();
+        Folded { order, also, first_of }
     }
-    // first copy wins: lowest (file, line) per (s, h, idx)
-    let mut keep: HashMap<(String, i64, i64), usize> = HashMap::with_capacity(cands.len());
-    for i in 0..cands.len() {
-        match keep.entry((cands[i].s.clone(), cands[i].h, cands[i].idx)) {
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let (win, lose) = if cands[*o.get()].first <= cands[i].first { (*o.get(), i) } else { (i, *o.get()) };
-                lend(cands, win, lose);
-                o.insert(win);
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(i);
-            }
-        }
-    }
-    // then one row per message: two lines can hold the same message and differ elsewhere (a mirror or an archive
-    // copy that recorded another cwd), so their hashes differ; fold them by what the row says, lowest copy first,
-    // and keep every copy's source on the row that stays
-    let mut same: HashMap<[u8; 16], usize> = HashMap::with_capacity(keep.len());
-    let mut also: HashMap<usize, Vec<i64>> = HashMap::new();
-    let mut kept: Vec<usize> = keep.into_values().collect();
-    kept.sort_by(|&a, &b| cands[a].first.cmp(&cands[b].first).then(cands[a].h.cmp(&cands[b].h)).then(cands[a].idx.cmp(&cands[b].idx)));
-    for i in kept {
-        match same.entry(content_key(&cands[i])) {
-            std::collections::hash_map::Entry::Occupied(o) => {
-                also.entry(*o.get()).or_default().push(cands[i].h);
-                lend(cands, *o.get(), i);
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(i);
-            }
-        }
-    }
-    let mut order: Vec<usize> = same.into_values().collect();
-    order.sort_by(|&a, &b| {
-        let (x, y) = (&cands[a], &cands[b]);
-        (x.ts.as_deref(), x.s.as_str(), x.h, x.idx).cmp(&(y.ts.as_deref(), y.s.as_str(), y.h, y.idx))
-    });
-    // one API response is several rows (one per content block, and every copy of its lines): its tokens stay on the first
-    // of them only, so sum(out_tokens) counts each response once
-    let first_of = order.iter().filter_map(|&i| tokens.remove(cands[i].msg_id.as_deref()?).map(|t| (i, t))).collect();
-    Folded { order, also, first_of }
 }
 
 fn month_schema() -> Arc<Schema> {
@@ -300,23 +395,22 @@ fn day_of(c: &Cand) -> Option<&str> {
 /// The folded rows, ready to be written: (rows of a batch as a range of `order`, is it the last batch of its row group).
 struct Plan<'a> {
     cands: &'a [Cand],
-    srcs: &'a HashMap<i64, BTreeMap<String, i64>>,
+    srcs: &'a Sources,
     f: &'a Folded,
     agent: &'a str,
     sizes: Vec<usize>,
 }
 
 impl<'a> Plan<'a> {
-    fn new(cands: &'a [Cand], srcs: &'a HashMap<i64, BTreeMap<String, i64>>, f: &'a Folded, agent: &'a str) -> Self {
-        // The month goes out in batches of at most batch_rows() rows AND batch_bytes() bytes: one Arrow string array holds
-        // at most 2 GiB of text, and a month of tool output (Codex archives made one) is larger than that; so are 50,000
-        // rows of big tool output (m5, 2026-11-23).
+    fn new(Rows { cands, srcs, .. }: &'a Rows, f: &'a Folded, agent: &'a str) -> Self {
+        // the month goes out in batches of at most batch_rows() rows AND batch_bytes() bytes
         let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len());
-        let src_bytes = |h: &i64| srcs[h].keys().map(|f| agent.len() + f.len() + 22).sum::<usize>(); // "agent:file:line", line <= 20 digits
+        let word = |o: &Option<Word>| o.as_ref().map_or(0, |x| x.len());
+        let src_bytes = |h: &i64| srcs.at(*h).iter().map(|(f, _)| agent.len() + f.len() + 22).sum::<usize>(); // "agent:file:line", line <= 20 digits
         let row_bytes = |i: usize| {
             let c = &cands[i];
-            c.s.len() + len(&c.engine) + len(&c.role) + len(&c.typ) + len(&c.sid) + len(&c.ts) + len(&c.ts_th) + len(&c.text)
-                + len(&c.kind) + len(&c.call_id) + len(&c.name) + len(&c.body) + len(&c.red) + len(&c.model) + len(&c.msg_id)
+            c.s.len() + word(&c.engine) + word(&c.role) + word(&c.typ) + word(&c.sid) + len(&c.ts) + len(&c.ts_th) + len(&c.text)
+                + word(&c.kind) + len(&c.call_id) + word(&c.name) + len(&c.body) + word(&c.red) + word(&c.model) + len(&c.msg_id)
                 + src_bytes(&c.h) + f.also.get(&i).into_iter().flatten().map(src_bytes).sum::<usize>()
         };
         let sizes = f.order.iter().map(|&i| row_bytes(i)).collect();
@@ -345,7 +439,13 @@ impl<'a> Plan<'a> {
     fn batch(&self, r: std::ops::Range<usize>, schema: &Arc<Schema>) -> RecordBatch {
         let (cands, srcs, agent, first_of) = (self.cands, self.srcs, self.agent, &self.f.first_of);
         let rows = &self.f.order[r];
-        let strs = |f: &dyn Fn(&Cand) -> Option<&str>| -> ArrayRef { Arc::new(rows.iter().map(|&i| f(&cands[i])).collect::<StringArray>()) };
+        let strs = |f: &dyn Fn(&Cand) -> Option<&str>| -> ArrayRef {
+            // the size is known: a buffer that grows is copied, and for a while there are two
+            let bytes = rows.iter().map(|&i| f(&cands[i]).map_or(0, str::len)).sum();
+            let mut b = StringBuilder::with_capacity(rows.len(), bytes);
+            rows.iter().for_each(|&i| b.append_option(f(&cands[i])));
+            Arc::new(b.finish())
+        };
         let mut hb = Int64Builder::new();
         let mut ib = Int64Builder::new();
         let mut eb = BooleanBuilder::new();
@@ -358,10 +458,10 @@ impl<'a> Plan<'a> {
             eb.append_option(c.err);
             machines.values().append_value(agent);
             machines.append(true);
-            let mut all: BTreeMap<&str, i64> = srcs[&c.h].iter().map(|(f, l)| (f.as_str(), *l)).collect();
+            let mut all: BTreeMap<&str, i64> = srcs.at(c.h).iter().map(|(f, l)| (&**f, *l)).collect();
             for h in self.f.also.get(&i).into_iter().flatten() {
-                for (f, l) in &srcs[h] {
-                    let e = all.entry(f.as_str()).or_insert(*l);
+                for (f, l) in srcs.at(*h) {
+                    let e = all.entry(f).or_insert(*l);
                     *e = (*e).min(*l);
                 }
             }
@@ -371,7 +471,7 @@ impl<'a> Plan<'a> {
             sources.append(true);
         }
         let cols: Vec<ArrayRef> = vec![
-            strs(&|c| Some(c.s.as_str())), Arc::new(hb.finish()), Arc::new(ib.finish()), strs(&|c| c.engine.as_deref()),
+            strs(&|c| Some(&c.s)), Arc::new(hb.finish()), Arc::new(ib.finish()), strs(&|c| c.engine.as_deref()),
             strs(&|c| c.role.as_deref()), strs(&|c| c.typ.as_deref()), strs(&|c| c.sid.as_deref()), strs(&|c| c.ts.as_deref()),
             strs(&|c| c.ts_th.as_deref()), strs(&|c| c.text.as_deref()), strs(&|c| c.kind.as_deref()), strs(&|c| c.call_id.as_deref()),
             strs(&|c| c.name.as_deref()), strs(&|c| c.body.as_deref()), Arc::new(eb.finish()), strs(&|c| c.red.as_deref()),
@@ -388,25 +488,23 @@ impl<'a> Plan<'a> {
 /// merge_month with row groups of at most `group` text bytes, cut at each new day too if `by_day` (parameters, so tests
 /// need no environment variable).
 pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
-    let mut cands: Vec<Cand> = vec![];
-    let mut srcs: HashMap<i64, BTreeMap<String, i64>> = HashMap::new();
+    let mut rows = Rows::default();
     let existing = out.join(format!("{month}.parquet"));
     if existing.exists() {
-        let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&existing).unwrap())
-            .unwrap().build().unwrap();
-        for b in r {
-            cands_from(&b.unwrap(), &mut srcs, agent, &mut cands);
+        let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&existing).unwrap()).unwrap();
+        for b in r.with_batch_size(READ_ROWS).build().unwrap() {
+            rows.add(&b.unwrap(), agent);
         }
     }
-    let had = cands.len();
-    read_parts(parts_dir, month, &mut srcs, agent, &mut cands);
-    let copies = cands.len() - had;
-    let f = fold(&mut cands);
+    let had = rows.read;
+    read_parts(parts_dir, month, |b| rows.add(b, agent));
+    let copies = rows.read - had;
+    let f = rows.fold();
     let schema = month_schema();
     fs::create_dir_all(out).unwrap();
     let tmp = out.join(format!("{month}.parquet.part"));
     let mut w = month_writer(&tmp);
-    let plan = Plan::new(&cands, &srcs, &f, agent);
+    let plan = Plan::new(&rows, &f, agent);
     for batches in plan.groups(0..f.order.len(), group, by_day) {
         for r in batches {
             w.write(&plan.batch(r, &schema)).unwrap();
@@ -470,8 +568,9 @@ fn scan_groups(file: &fs::File, hs: &std::collections::HashSet<i64>, ids: &std::
 ///   (a) a new row is of that day: rows that say the same (content_key, which holds `ts`) are of one day;
 ///   (b) it holds the hash of a new row: the same line read again, whatever time it has now;
 ///   (c) it holds the response id of a new row: the response's tokens stand on the first of its rows;
-///   (d) it holds a response id that a row of a decoded day lost in the fold (the row took another copy's id, or went
-///       into another row): the tokens of that response may have to move to a row there.
+///   (d) it holds a response id that a row of a decoded day lost in the fold (the row took another copy's id, went into
+///       another row, or stands on another day, the one a new copy of its line says): the tokens of that response may have
+///       to move from a row there, or to it.
 /// None: the month cannot be merged this way (no file yet, an older schema, not written in day groups); the caller
 /// merges it whole, and nothing was written.
 pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<Partial> {
@@ -487,45 +586,47 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         return None;
     }
     // what the new rows can touch
-    let (mut fresh, mut srcs) = (vec![], HashMap::new());
-    read_parts(parts_dir, month, &mut srcs, agent, &mut fresh);
-    let copies = fresh.len();
-    let hs: HashSet<i64> = fresh.iter().map(|c| c.h).collect();
-    let mut asked: HashSet<String> = fresh.iter().filter_map(|c| c.msg_id.clone()).collect();
-    let mut days: BTreeSet<Option<String>> = fresh.iter().map(|c| day_of(c).map(str::to_string)).collect();
-    drop(fresh);
+    let (mut copies, mut hs, mut asked, mut days) = (0, HashSet::new(), HashSet::new(), BTreeSet::new());
+    read_parts(parts_dir, month, |b| cands_from(b, &mut Sources::default(), agent, &mut |c, _| {
+        copies += 1;
+        hs.insert(c.h);
+        days.insert(day_of(&c).map(str::to_string));
+        asked.extend(c.msg_id);
+    }));
     let of_group = scan_groups(&file, &hs, &asked)?;
     days.extend(of_group.iter().filter(|g| g.1).map(|g| g.0.clone()));
     let mut passes = 0;
-    let (cands, srcs, f) = loop {
+    let (rows, f) = loop {
         passes += 1;
         let decode: Vec<usize> = (0..of_group.len()).filter(|&g| days.contains(&of_group[g].0)).collect();
-        let (mut cands, mut srcs): (Vec<Cand>, _) = (vec![], HashMap::new());
+        let mut rows = Rows::default();
         if !decode.is_empty() {
-            let r = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).ok()?.with_row_groups(decode).build().ok()?;
+            let r = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).ok()?.with_batch_size(READ_ROWS).with_row_groups(decode).build().ok()?;
             for b in r {
-                cands_from(&b.ok()?, &mut srcs, agent, &mut cands);
+                rows.add(&b.ok()?, agent);
             }
         }
-        let had: Vec<Option<String>> = cands.iter().map(|c| c.msg_id.clone()).collect();
-        read_parts(parts_dir, month, &mut srcs, agent, &mut cands);
-        let f = fold(&mut cands);
+        let had: Vec<(Option<String>, Option<Word>)> = rows.cands.iter().map(|c| (c.msg_id.clone(), day_of(c).map(|d| rows.srcs.words.of(d)))).collect();
+        read_parts(parts_dir, month, |b| rows.add(b, agent));
+        let f = rows.fold();
         // (d): the ids the old rows no longer carry
         let mut stays = vec![false; had.len()];
         f.order.iter().filter(|&&i| i < had.len()).for_each(|&i| stays[i] = true);
         let lost: HashSet<String> = had.into_iter().enumerate()
-            .filter(|(i, id)| !stays[*i] || cands[*i].msg_id != *id).filter_map(|x| x.1).filter(|id| !asked.contains(id)).collect();
+            .filter(|(i, (id, day))| !stays[*i] || rows.cands[*i].msg_id != *id || day_of(&rows.cands[*i]) != day.as_deref())
+            .filter_map(|x| x.1.0).filter(|id| !asked.contains(id)).collect();
         if lost.is_empty() {
-            break (cands, srcs, f);
+            break (rows, f);
         }
         let more = scan_groups(&file, &HashSet::new(), &lost)?;
         asked.extend(lost);
         let n = days.len();
         days.extend(more.into_iter().filter(|g| g.1).map(|g| g.0));
         if days.len() == n {
-            break (cands, srcs, f);
+            break (rows, f);
         }
     };
+    let cands = &rows.cands;
     // the decoded days, each as a range of the folded rows; their order must be the order of the days
     let mut fresh_days: Vec<(Option<&str>, std::ops::Range<usize>)> = vec![];
     for rows in f.order.chunk_by(|&a, &b| day_of(&cands[a]) == day_of(&cands[b])) {
@@ -543,8 +644,8 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         let _ = fs::remove_file(&tmp);
         return None;
     }
-    let plan = Plan::new(&cands, &srcs, &f, agent);
-    let (mut copied, mut rows) = (0, f.order.len());
+    let plan = Plan::new(&rows, &f, agent);
+    let (mut copied, mut n_rows) = (0, f.order.len());
     let mut fresh_days = fresh_days.into_iter().peekable();
     let mut g = 0;
     while g < of_group.len() || fresh_days.peek().is_some() {
@@ -583,10 +684,10 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
                 }).unwrap();
             }
             rg.close().unwrap();
-            (copied, rows, g) = (copied + 1, rows + meta.num_rows() as usize, g + 1);
+            (copied, n_rows, g) = (copied + 1, n_rows + meta.num_rows() as usize, g + 1);
         }
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
     fs::rename(&tmp, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
-    Some(Partial { rows, copies, copied, groups: of_group.len(), passes })
+    Some(Partial { rows: n_rows, copies, copied, groups: of_group.len(), passes })
 }

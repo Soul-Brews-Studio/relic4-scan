@@ -44,7 +44,7 @@ fn index(files: &[(&Path, &Ctx)], out: &Path, chunk: usize) -> Vec<Ctx> {
     let parts = out.join("_parts");
     let _ = fs::remove_dir_all(&parts);
     fs::create_dir_all(&parts).unwrap();
-    let mut sp = Spiller { dir: parts.clone(), tid: 0, n: 0, buf: HashMap::new() };
+    let mut sp = Spiller::new(&parts, 0);
     let ctxs = files.iter().map(|(p, c)| parse_file_chunked(p.to_str().unwrap(), c, false, &Stats::default(), &mut |r| sp.push(r), chunk).unwrap()).collect();
     sp.flush();
     if parts.join("2026-07").exists() {

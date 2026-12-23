@@ -8,6 +8,7 @@
 //!   per thread, per month: raw rows buffered, spilled to parts/<month>/t<thread>-<n>.arrow (copies kept)
 //!   merge, per month: fold (s, h, idx) -> first copy by (file, line); sources = one per (h, agent, file),
 //!             first line; machines = distinct agents; sorted by (ts, s, h, idx) -> out/<month>.parquet
+//!             the months side by side, as many as fit the memory a run may use (room.rs)
 //!
 //! Output schema = relic4 truth (src/relic4/truth.py) minus msgkey, which `relic4 truth import` adds.
 
@@ -36,7 +37,6 @@ const JT_CHUNK: usize = 8 << 20;
 /// Bytes read so far and bytes to read in the current parse, for /api/status.
 pub static DONE: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL: AtomicU64 = AtomicU64::new(0);
-const SPILL_ROWS: usize = 20_000;
 
 /// One row per (line, stream[, tool]) per copy: the live store's events/tools/sources, flattened.
 #[derive(Clone)]
@@ -389,11 +389,13 @@ mod queued_tests;
 mod partial_tests;
 pub(crate) mod merge;
 mod parts;
+mod room;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use merge::merge_month;
 use parts::*;
+use room::Room;
 
 // ---------- driver ----------
 
@@ -448,14 +450,14 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     let next = AtomicUsize::new(0);
     let st = Stats::default();
     let total: u64 = jobs.iter().map(|j| j.size.saturating_sub(j.ctx.offset)).sum();
-    let months: Mutex<std::collections::BTreeSet<String>> = Mutex::default();
+    let months: Mutex<HashMap<String, (u64, u64)>> = Mutex::default(); // rows of this run, and bytes of their text
     TOTAL.store(total, Ordering::Relaxed);
     DONE.store(0, Ordering::Relaxed);
     std::thread::scope(|sc| {
         for tid in 0..n {
             let (jobs, next, st, parts, months, new_ctx) = (&jobs, &next, &st, &parts, &months, &new_ctx);
             sc.spawn(move || {
-                let mut sp = Spiller { dir: parts.clone(), tid, n: 0, buf: HashMap::new() };
+                let mut sp = Spiller::new(parts, tid);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(j) = jobs.get(i) else { break };
@@ -473,9 +475,12 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
                         new_ctx.lock().unwrap().insert(j.path.clone(), c);
                     }
                 }
-                let m: Vec<String> = sp.buf.keys().cloned().collect();
                 sp.flush();
-                months.lock().unwrap().extend(m);
+                let mut months = months.lock().unwrap();
+                for (m, (rows, text)) in sp.wrote {
+                    let e = months.entry(m).or_default();
+                    *e = (e.0 + rows, e.1 + text);
+                }
             });
         }
         // progress on stderr while the workers run
@@ -510,20 +515,18 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     }
     DONE.store(total, Ordering::Relaxed);
     crate::PHASE.store(3, Ordering::Relaxed); // from here on a Stop waits: the month files are being replaced
-    // merge: months in parallel (each holds only its own rows)
+    // merge: months in parallel, each holding only its own rows, as many as there is room for
     let t1 = Instant::now();
-    let ms: Vec<String> = fs::read_dir(&parts).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     // only months this run wrote rows into are rewritten; every other month file is left as it is
+    let ms: Vec<(u64, String)> = months.into_inner().unwrap().into_iter().map(|(m, (rows, text))| (merge::need(&m, out, rows, text), m)).collect();
     let done = Mutex::new(vec![]);
-    let next = AtomicUsize::new(0);
+    let (side_by_side, room) = (n.min(ms.len()).max(1), Room::new(ms, room::budget()));
     std::thread::scope(|sc| {
-        for _ in 0..n.min(ms.len()).max(1) {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(m) = ms.get(i) else { break };
+        for _ in 0..side_by_side {
+            sc.spawn(|| room.work(|m| {
                 let (rows, copies) = merge_month(&parts, m, out, agent);
-                done.lock().unwrap().push((m.clone(), rows, copies));
-            });
+                done.lock().unwrap().push((m.to_string(), rows, copies));
+            }));
         }
     });
     let mut done = done.into_inner().unwrap();
@@ -535,7 +538,6 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     if !keep_parts {
         let _ = fs::remove_dir_all(&parts);
     }
-    let _ = months;
     Parsed { ctx: new_ctx.into_inner().unwrap(), bad_lines: st.bad_json.load(Ordering::Relaxed),
              unknown_types: st.drift.into_inner().unwrap().report() }
 }

@@ -541,3 +541,71 @@ fn a_codex_output_list_is_its_text_only_when_it_is_blocks() {
     assert_eq!(body(r#"[1,{"id":2}]"#), r#"[1,{"id":2}]"#, "a list that is not blocks stays whole");
     assert_eq!(body("[]"), "[]");
 }
+
+/// A tool result of `body` bytes, the row of line `i` of a file.
+fn row(i: usize, month: &str, body: usize) -> Raw {
+    Raw {
+        month: month.into(), s: "tools", h: i as i64, idx: 0, engine: "claude", role: None, typ: None, sid: "s".into(), ts: format!("{month}-01T00:00:{i:04}Z"),
+        ts_th: format!("{month}-01T07:00:{i:04}"), text: None, kind: Some("result"), call_id: None, name: None, body: Some("b".repeat(body)), err: None, red: None,
+        model: None, msg_id: None, out_tokens: None, in_tokens: None, cache_read: None, cache_write: None, file: "/f".into(), line: i as i64,
+    }
+}
+
+#[test]
+fn a_line_that_stands_twice_in_a_file_is_one_source_there() {
+    let d = tmp("twice");
+    let out = d.join("out");
+    // the same line in two files, twice in the first; read in any order, over two runs
+    for run in [vec![("/a", 5), ("/b", 3), ("/a", 2)], vec![("/b", 9), ("/a", 4), ("/b", 1), ("/c", 7)]] {
+        let mut sp = Spiller::new(&d.join("parts"), 0);
+        run.iter().for_each(|&(f, line)| sp.push(Raw { file: f.into(), line, ..row(1, "2026-07", 10) }));
+        sp.flush();
+        merge_month(&d.join("parts"), "2026-07", &out, "t@x");
+        fs::remove_dir_all(d.join("parts")).unwrap();
+    }
+    assert_eq!(table(&out.join("2026-07.parquet"), &["sources"]), ["[t@x:/a:2, t@x:/b:1, t@x:/c:7]"]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A thread holds rows until there are many or they are big, and the merge gets each of them once either way.
+#[test]
+fn big_rows_are_written_out_before_there_are_many() {
+    let d = tmp("spill");
+    let (big, small) = (d.join("big"), d.join("small"));
+    let files = |dir: &Path, m: &str| fs::read_dir(dir.join(m)).map_or(0, |r| r.count());
+    let mut sp = Spiller::new(&big, 0);
+    sp.most = 1 << 20;
+    for i in 0..60 {
+        sp.push(row(i, if i % 6 == 0 { "2026-08" } else { "2026-07" }, 50_000));
+    }
+    assert!(files(&big, "2026-07") >= 2, "50 rows of 50 kB are more than 1 MB");
+    assert_eq!(files(&big, "2026-08"), 0, "the month that holds the most goes first");
+    sp.flush();
+    assert_eq!((sp.wrote["2026-07"], sp.wrote["2026-08"]), ((50, 2_500_000), (10, 500_000)));
+    let mut one = Spiller::new(&small, 0);
+    (0..60).for_each(|i| one.push(row(i, if i % 6 == 0 { "2026-08" } else { "2026-07" }, 50_000)));
+    assert_eq!(files(&small, "2026-07"), 0);
+    one.flush();
+    assert_eq!(files(&small, "2026-07"), 1);
+    for m in ["2026-07", "2026-08"] {
+        let [a, b] = [&big, &small].map(|p| {
+            let out = d.join(format!("out-{}", p.file_name().unwrap().to_string_lossy()));
+            assert_eq!(merge_month(p, m, &out, "t@x").0, if m == "2026-07" { 50 } else { 10 });
+            fs::read(out.join(format!("{m}.parquet"))).unwrap()
+        });
+        assert!(a == b, "{m}");
+    }
+    // what a merge is expected to need: the text, 700 bytes a row, a quarter of a row group and 32 MB; and of the rows that
+    // are there, the files they stand in
+    let out = d.join("out-big");
+    let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(out.join("2026-07.parquet")).unwrap()).unwrap();
+    let sources: usize = b.build().unwrap().map(|b| {
+        let b = b.unwrap();
+        let l = b.column_by_name("sources").unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap().values().clone();
+        l.as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::len).sum::<usize>()
+    }).sum();
+    assert!(sources > 50, "{sources}");
+    assert_eq!(merge::need("2026-09", &out, 10, 4_000_000), 4_000_000 + 7_000 + 1_000_000 + (32 << 20));
+    assert_eq!(merge::need("2026-07", &out, 10, 4_000_000), 6_500_000 + sources as u64 + 60 * 700 + 6_500_000 / 4 + (32 << 20), "with the rows that are there");
+    let _ = fs::remove_dir_all(&d);
+}
