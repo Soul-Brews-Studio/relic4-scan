@@ -39,7 +39,7 @@ pub fn status(out: &Path) -> serde_json::Value {
         "creds": {"source": src, "ok": src != "missing", "detail": detail},
         "running": s.is_some_and(|s| s.running), "job": s.map(|s| s.job), "done": s.map(|s| s.done), "total": s.map(|s| s.total), "at": s.map(|s| s.at.clone()),
         "items": s.map(|s| s.items.iter().map(|i| serde_json::json!({"key": i.key, "size": i.size, "action": i.action})).collect::<Vec<_>>()),
-        "summary": s.and_then(|s| s.summary.as_ref()).map(|m| serde_json::json!({"uploaded": m.uploaded, "same": m.same, "refused": m.refused, "differs": m.differs, "outdated": m.outdated, "missing": m.missing, "bytes": m.bytes})),
+        "summary": s.and_then(|s| s.summary.as_ref()).map(|m| serde_json::json!({"uploaded": m.uploaded, "same": m.same, "refused": m.refused, "differs": m.differs, "changed": m.changed, "outdated": m.outdated, "missing": m.missing, "bytes": m.bytes})),
         "error": s.and_then(|s| s.error.clone()),
     })
 }
@@ -50,9 +50,9 @@ pub fn start(out: &Path, verify: bool) -> Result<(), String> {
     if export_s3::creds_status().0 == "missing" {
         return Err(export_s3::creds_status().1);
     }
-    // sealed months plus months.json (and the manifest, when sending): for the progress bar
+    // sealed months plus months.json and the manifest: for the progress bar
     let total = std::fs::read(out.join("meta").join("months.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .map(|j| j["months"].as_array().map_or(0, |m| m.iter().filter(|e| e["sealed_at"].as_str().is_some_and(|s| !s.is_empty())).count()) + if verify { 1 } else { 2 }).unwrap_or(2);
+        .map(|j| j["months"].as_array().map_or(0, |m| m.iter().filter(|e| e["sealed_at"].as_str().is_some_and(|s| !s.is_empty())).count()) + 2).unwrap_or(2);
     {
         let mut g = STATE.lock().unwrap();
         if g.as_ref().is_some_and(|s| s.running) {

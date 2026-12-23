@@ -51,26 +51,27 @@ pub fn list(o: &Opts) -> Result<Vec<Row>, String> {
     };
     let months = fetch(format!("{prefix}meta/months.json"))?;
     let manifest = fetch(format!("{prefix}export-manifest.json"))?;
-    Ok(rows(&months, &manifest, &prefix))
+    Ok(rows(&months, &manifest))
 }
 
 /// The seals joined with the manifest. Months that are open or have no rows are left out unless they were sent. A month the
 /// store holds without a seal is listed too.
-pub fn rows(months: &serde_json::Value, manifest: &serde_json::Value, prefix: &str) -> Vec<Row> {
+pub fn rows(months: &serde_json::Value, manifest: &serde_json::Value) -> Vec<Row> {
     let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    let named = months_of(manifest);
+    let object = |o: &serde_json::Value| o["size"].as_u64().map(|n| (n, s(o, "sha256")));
     let mut all: Vec<Row> = months["months"].as_array().into_iter().flatten().filter_map(|m| {
         let month = s(m, "month");
-        let o = &manifest["objects"][format!("{prefix}{month}.parquet")];
-        let stored = o["size"].as_u64().map(|n| (n, s(o, "sha256")));
+        let stored = named.get(&month).and_then(|o| object(o));
         (stored.is_some() || !s(m, "sealed_at").is_empty()).then(|| Row {
             rows: m["sealed_rows"].as_u64().filter(|&n| n > 0).or(m["rows"].as_u64()).or(Some(0)),
             first_ts: s(m, "first_ts"), max_ts: s(m, "max_ts"), sealed_at: s(m, "sealed_at"), resealed: m["resealed"].as_u64().unwrap_or(0), month, stored,
         })
     }).collect();
-    for (key, o) in manifest["objects"].as_object().into_iter().flatten() {
-        let Some(month) = key.strip_prefix(prefix).and_then(|k| k.strip_suffix(".parquet")).filter(|m| all.iter().all(|r| r.month != *m)) else { continue };
-        all.push(Row { month: month.into(), rows: None, first_ts: String::new(), max_ts: String::new(), sealed_at: String::new(), resealed: 0,
-                       stored: o["size"].as_u64().map(|n| (n, s(o, "sha256"))) });
+    for (month, o) in named {
+        if all.iter().all(|r| r.month != month) {
+            all.push(Row { month, rows: None, first_ts: String::new(), max_ts: String::new(), sealed_at: String::new(), resealed: 0, stored: object(o) });
+        }
     }
     all.sort_by(|a, b| a.month.cmp(&b.month));
     all

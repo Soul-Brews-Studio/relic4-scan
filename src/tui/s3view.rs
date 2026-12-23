@@ -13,6 +13,7 @@ pub(super) fn act(a: &str) -> (&'static str, Color) {
         "missing" => ("not in S3", AMBER),
         "outdated" => ("older in S3: send updates it", AMBER),
         "refused" => ("sealed again: not replaced", RED),
+        "changed" => ("not the file that was sealed: not sent", RED),
         _ => ("?", DIM),
     }
 }
@@ -40,7 +41,7 @@ impl App {
             top.push(kv("error", e.to_string(), RED));
         } else if let Some(m) = j["summary"].as_object() {
             let n = |k: &str| m[k].as_u64().unwrap_or(0);
-            let bad = n("differs") + n("refused");
+            let bad = n("differs") + n("refused") + n("changed");
             top.push(kv(&st("job"), format!("{} same · {} sent · {} missing · {} outdated · {} differ", n("same"), n("uploaded"), n("missing"), n("outdated"), bad),
                         if bad > 0 { RED } else { CYAN }));
         } else {
@@ -76,7 +77,7 @@ mod tests {
 
     #[test]
     fn every_action_has_words() {
-        for a in ["same", "upload", "would send", "differs", "missing", "outdated", "refused"] {
+        for a in ["same", "upload", "would send", "differs", "missing", "outdated", "refused", "changed"] {
             assert_ne!(act(a).0, "?", "{a}");
         }
         assert_eq!(act("nope").0, "?");

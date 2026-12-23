@@ -129,7 +129,8 @@ touch ~/.relic-scan/*.parquet                     # or relic-extract skips the m
 If the old index was used after `carry`, do `run` and `carry` once more right before the two `mv`: what it read since then may be
 deleted by now. Indexes made with `--kind` or for some days lie inside the old folder (`ls -d ~/.relic-scan.old/*/_state.tsv`):
 move them back. The touch matters because relic-extract cuts a month again only when its file is newer than the part it has.
-Seals stay as they are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`.
+Seals stay as they are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after
+`carry`, as the copies there can hold rows of transcripts that are deleted by now.
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next
@@ -176,9 +177,13 @@ mode 600; a file others can read is refused), which is what an app started from 
 
 Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-manifest.json`. Each object stores its sha256 in
 `x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store is refused unless `--overwrite`; both lists then keep what the store has for that month.
+A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`: its
+line says `changed`, the exit code is 1, and `relic-scan seals --verify` says what is wrong. The copy there is then the one to put back.
 It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another
 copy of a transcript, or a newer version packs the rows otherwise. Plain http is allowed only to this machine or the tailnet
-(`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store.
+(`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store. Give each machine a prefix of its own: two exports to one
+prefix at the same moment can replace each other's month. On AWS the key needs `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`:
+without the last one AWS answers 403, not 404, for a month that is not there yet, and the export stops.
 
 ## The ledger: what has been read, from anywhere
 

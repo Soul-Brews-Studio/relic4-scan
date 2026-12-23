@@ -46,7 +46,7 @@ fn fake_s3() -> (String, Store, std::thread::JoinHandle<()>, Arc<Mutex<bool>>) {
             break;
         }
         let Ok((mut c, _)) = l.accept() else {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
             continue;
         };
         c.set_nonblocking(false).unwrap();
@@ -404,4 +404,118 @@ fn a_store_without_hashes_keeps_those_of_its_manifest() {
     s.store.lock().unwrap().get_mut(&at("2026-06.parquet")).unwrap().1.clear();
     s.export().unwrap();
     assert_eq!(s.says()[0], ("2026-06".into(), None, Some((12, String::new()))));
+}
+
+/// A file that is not the one that was sealed does not go to the store, not even with --overwrite: the copy there may be the
+/// last good one.
+#[test]
+fn a_month_that_is_not_as_it_was_sealed_is_not_sent() {
+    let s = Sent::new("export-s3-changed");
+    let (first, july, file) = (s.says(), s.object("2026-07"), s.d.join("out/2026-07.parquet"));
+    let good = fs::read(&file).unwrap();
+    let put = |b: &[u8]| {
+        let _ = fs::remove_file(&file);
+        fs::write(&file, b).unwrap();
+    };
+    let mut bad = good.clone();
+    bad[4..good.len() / 2].fill(0xff);
+    put(&bad);
+    for overwrite in [false, true] {
+        let r = run_with(&Opts { overwrite, ..opts(&s.d, &s.addr) }, &mut |_| {}).unwrap();
+        assert_eq!((r.changed, r.refused, r.uploaded, s.says()), (1, 0, 0, first.clone()), "{r:?}");
+    }
+    let v = s.verify();
+    assert_eq!((v.changed, v.differs, v.missing, v.outdated), (1, 0, 0, 0), "{v:?}");
+    // the store does not have it: no list names it either
+    s.put("2026-07.parquet", None);
+    assert_eq!(s.export().unwrap().changed, 1);
+    let months = || s.says().into_iter().map(|r| r.0).collect::<Vec<_>>();
+    assert_eq!((months(), s.verify().changed), (vec!["2026-06".into(), "2026-08".into()], 1));
+    // an index of an older version has no hash of it: then the file must be one that can be read
+    let list = s.d.join("out/meta/months.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+    assert_eq!(j["months"][1]["file_hash"].take().as_str().map(str::len), Some(32));
+    j["months"][1]["file_hash"] = "".into();
+    fs::write(&list, j.to_string()).unwrap();
+    assert_eq!((s.export().unwrap().changed, months().len()), (1, 2));
+    put(&good);
+    assert_eq!(s.export().unwrap().changed, 0);
+    assert_eq!((s.object("2026-07"), s.says()), (july, first));
+}
+
+/// --verify compares the manifest with what the store holds, and an export puts it right.
+#[test]
+fn verify_sees_a_manifest_that_is_wrong_or_lost() {
+    let s = Sent::new("export-s3-manifest");
+    let good = s.json("export-manifest.json");
+    assert_eq!(s.verify().same, 5);
+    let (mut wrong, mut less) = (good.clone(), good.clone());
+    wrong["objects"]["p/2026-06.parquet"]["sha256"] = "of another file".into();
+    less["objects"].as_object_mut().unwrap().remove("p/2026-06.parquet");
+    for (bad, missing) in [(Some(wrong.to_string()), 0), (Some(less.to_string()), 0), (Some("{".to_string()), 0), (None, 1)] {
+        s.put("export-manifest.json", bad.as_deref().map(str::as_bytes));
+        let v = s.verify();
+        assert_eq!((v.same, v.outdated, v.missing), (4, 1 - missing, missing), "{bad:?} {v:?}");
+        assert_eq!(s.export().unwrap().uploaded, 1);
+        assert_eq!((s.json("export-manifest.json"), s.verify().same), (good.clone(), 5));
+    }
+}
+
+/// A copy that was moved to another prefix is the same copy, also when its objects lost their hashes on the way.
+#[test]
+fn a_copy_that_was_moved_is_known_in_its_new_place() {
+    let s = Sent::new("export-s3-moved");
+    let first = s.says();
+    let moved: Vec<_> = std::mem::take(&mut *s.store.lock().unwrap()).into_iter().map(|(k, (b, _))| (k.replace("/p/", "/q/"), (b, String::new()))).collect();
+    s.store.lock().unwrap().extend(moved);
+    let q = || Opts { to: "s3://relic-test/q".into(), ..opts(&s.d, &s.addr) };
+    let says = || list::list(&q()).unwrap().into_iter().map(|r| (r.month, r.rows, r.stored)).collect::<Vec<_>>();
+    assert_eq!(says(), first);
+    fs::remove_file(s.d.join("out/2026-06.parquet")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(run_with(&q(), &mut |_| {}).unwrap().refused, 2, "without a hash there is no telling that it is the same file");
+        assert_eq!(says(), first);
+    }
+}
+
+/// An export that was cut off before the lists leaves a month there that no list names, and its file can go away here.
+#[test]
+fn a_month_that_no_list_names_is_found() {
+    let s = Sent::new("export-s3-unnamed");
+    let years = three_years(&crate::manifest::bangkok_month());
+    let (name, month) = (format!("{}.parquet", years[34]), years[34].clone());
+    s.put(&name, Some(b"last month"));
+    // not named, so nothing is lost when the store has no answer now
+    s.answer("HEAD", &name, Some(503));
+    s.export().unwrap();
+    assert_eq!(s.says().len(), 3);
+    s.answer("HEAD", &name, None);
+    assert_eq!(s.verify().outdated, 1);
+    s.export().unwrap();
+    assert!(s.says().contains(&(month, None, Some((10, sha256_hex(b"last month"))))), "{:?}", s.says());
+    assert_eq!(s.verify().outdated, 0);
+    let v = three_years("2026-02");
+    assert_eq!((v.len(), v[0].as_str(), v[9].as_str(), v[10].as_str(), v[35].as_str()), (36, "2023-03", "2023-12", "2024-01", "2026-02"));
+}
+
+/// A run that ends while an export goes can seal a month again: the list says what the file that was sent holds.
+#[test]
+fn a_run_that_ends_during_an_export_leaves_the_seals_right() {
+    let s = Sent::new("export-s3-during");
+    let during = |month: &str, days: &[&str]| {
+        let mut n = 0;
+        run_with(&Opts { overwrite: true, ..opts(&s.d, &s.addr) }, &mut |i| if i.key.contains(month) {
+            n += 1;
+            s.index(days);
+        }).unwrap();
+        assert_eq!(n, 1);
+        (s.says()[1].clone(), s.object("2026-07"))
+    };
+    // before July goes, and right after it
+    let (july, object) = during("2026-06", &["06-02", "07-02", "07-03", "07-04", "08-02"]);
+    assert_eq!(july, ("2026-07".into(), Some(3), Some(object.clone())));
+    assert_eq!(during("2026-07", &["06-02", "07-02", "07-03", "07-04", "07-05", "08-02"]), (july, object));
+    // the next one sends what the run made
+    let r = run_with(&Opts { overwrite: true, ..opts(&s.d, &s.addr) }, &mut |_| {}).unwrap();
+    assert_eq!((r.uploaded, s.says()[1].clone()), (3, ("2026-07".into(), Some(4), Some(s.object("2026-07")))));
 }
