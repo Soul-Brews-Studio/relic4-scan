@@ -75,7 +75,8 @@ run: scan 0.2s · new 993 · grown 0 · rewritten 0 · unchanged 0 · gone 0 · 
 ```
 
 The walk covers `~` and `/opt/Code`, eight folders deep. To change that:
-- pass `--root DIR` (repeatable), `--exclude TEXT` or `--depth N` on the command line;
+- pass `--root DIR` (repeatable), `--exclude TEXT` (paths to skip while looking for agent homes; a home that is found
+  is read whole) or `--depth N` on the command line;
 - or set them once in the page's Settings (the gear icon), which saves `~/.relic-scan/_config.json`.
 
 ### 3. Index

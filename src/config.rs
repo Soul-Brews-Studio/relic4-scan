@@ -2,7 +2,8 @@
 //! flag says otherwise. A flag on the command line always wins: `--root`, `--exclude` and `--depth` replace these.
 //!
 //!   roots           folders to walk                          default ~ and /opt/Code
-//!   exclude         a path holding any of these is skipped    default none
+//!   exclude         a path holding any of these is not walked while looking for agent homes; a home that is found is read
+//!                   whole, so no single project is left out   default none
 //!   depth           how deep the walk looks for agent homes   default 8
 //!   auto_check_min  the server runs Check changes this often  0 (off), 15, 30 or 60 minutes; it never indexes
 

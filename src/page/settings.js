@@ -33,7 +33,7 @@ async function loadSettings() {
   $("sset").innerHTML = `<form class="card set" id="sform" novalidate>
       <h3>What to scan</h3>
       <div class="field"><b>Folders to walk</b><span>default ${esc(d.roots.join(", "))}</span><div id="s-roots"></div></div>
-      <div class="field"><b>Skip paths holding</b><span>a path with any of these in it is not walked</span><div id="s-ex"></div></div>
+      <div class="field"><b>Skip paths holding</b><span>not walked while looking for agent homes; a home that is found is read whole, so this leaves out no single project</span><div id="s-ex"></div></div>
       <label class="row2"><b>Depth</b><span>how deep the walk looks for agent homes · default ${d.depth}</span>
         <input id="s-depth" type="number" min="1" max="32" value="${c.depth}"></label>
       <h3>S3 copy</h3>

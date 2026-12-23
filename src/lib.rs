@@ -65,6 +65,8 @@ pub struct RunArgs {
     pub depth: usize,
     #[arg(long, default_value_t = 0)]
     pub threads: usize,
+    /// skip paths holding this text while looking for agent homes; repeatable (e.g. --exclude fixture-home). A home that is
+    /// found is read whole, so this leaves out no single project
     #[arg(long)]
     pub exclude: Vec<String>,
     /// content-sniff NEW files (unchanged ones keep their verdict from the light scan)
