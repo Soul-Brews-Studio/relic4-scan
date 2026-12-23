@@ -111,15 +111,16 @@ cargo build --release && cargo test --release
 ```
 
 ## run (incremental)
-`months/_state.tsv` records, per file: dev, inode, size, the offset after the last complete line, the line count, the session, the last ts, and a hash of the first 4 KB. Each run classifies every file:
+`months/_state.tsv` records, per file: dev, inode, size, the offset after the last complete line, the line count, the session, the last ts, and hashes of the first and the last 4 KB before that offset. Each run classifies every file:
 
 | state | rule | work |
 |---|---|---|
 | unchanged | same inode, size = offset | nothing is read |
-| grown | same inode, size > offset, same prefix | parse from the offset with the saved line count, session and last ts |
-| rewritten | other inode, size < offset, or the prefix changed | parse from 0 again; old rows stay, truth is append-only, and the old state goes to `_gone.tsv` |
+| grown | same inode, size > offset, both hashes as before | parse from the offset with the saved line count, session and last ts |
+| rewritten | other inode, size < offset, or one of the hashes changed; an archive (`.jsonl.zst`) that changed at all | parse from 0 again; old rows stay, truth is append-only, and the old state goes to `_gone.tsv`, unless the file still begins with all it held |
 | new | not in the state | parse from 0 |
 | gone | in the state, not on disk | moved from the state to `_gone.tsv`; its rows and its session stay |
+| not met | on disk, but not where this run looked: another `--root` or `--kind`, `--exclude`, a folder it may not read | it stays as it was read |
 
 Only months that received rows are rewritten; every other month file is left untouched. The state file is written last, so after a crash the next run re-reads and the line hash folds the duplicates.
 
@@ -205,14 +206,19 @@ The last step of `run`, or `relic-scan meta --out DIR` on its own. It reads the 
 | file | one row per | columns |
 |---|---|---|
 | `DIR/meta/files.parquet` | file in the state | agent, path, home, size, lines, last_ms, file_sid, base, tier, engine, proj, parent_sid, cat, n_rows, text_rows, first_ts, last_ts, plus rows by type |
-| `DIR/meta/sessions.parquet` | file name (base, tier), copies folded | base, tier, sid, parent_sid, engine, proj, cat, probe, first_ts, last_ts, last_ms, copies, machines, agents, size, n_rows, text_rows, text_msgs, months, plus rows by type |
+| `DIR/meta/sessions.parquet` | session: file name and tier, copies folded | base, tier, sid, parent_sid, engine, proj, cat, probe, first_ts, last_ts, last_ms, copies, machines, agents, size, n_rows, text_rows, text_msgs, months, plus rows by type |
 
 Rows by type are six columns: user_text, assistant_text, thinking, tool_calls, tool_results and tool_errors. Errors are results that failed, so they are also counted in tool_results.
 
 - **Location:** the tables sit in `meta/`, not next to the months, because `relic4 truth import --from-scan` reads every `DIR/*.parquet` as a month.
 - **Incremental:** each month's per-file and per-session counts are cached in `meta/cache/YYYY-MM.tsv`. A month is aggregated again only when its Parquet file changed (size or mtime).
 - **text_msgs:** a distinct count of (role, ts, text) over the text rows. relic4 counts `msgkey` there; the two counts are the same.
-- **One known difference:** a session also counts rows whose only source file has since been deleted, and it stays in the table when its last file is deleted (`copies` and `size` are 0 then). Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.
+- **One session, one row:** a rollout and an omp session are told by the id at the end of their file's name, whatever comes before it, and an omp subagent by its session's folder as well as its own name, because two sessions can have a task of one name.
+- **Known differences from meta.py:** every id a row carries has a row here.
+  - A session also counts rows whose only source file has since been deleted, and it stays in the table when its last file is deleted (`copies` and `size` are 0 then). Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.
+  - A session that only its subagents' rows name has `copies`, `size` and `n_rows` 0: its own file was never seen.
+  - A file with a name or in a place that no agent gives it is a session's when no other file is.
+  - `last_ms` is never behind `last_ts`: the last line of a file is not always its newest one, and the newest may be gone from it.
 
 **Every `.jsonl` on the machine:** `run` also writes `meta/jsonl.parquet`, with one row per `.jsonl` file the walk saw. Columns: path, place, home, home_kind, origin, vault, agent, verdict, tier, size, mtime_ms and parsed. `place` is one of three values:
 - **home:** the file is in an agent home and is parsed into the months.
@@ -311,7 +317,7 @@ It sets no background colour, so it reads the same on dark and light terminals. 
 A transcript only ever grows, so the index keeps a ledger of what it has read: `OUT/_ledger.tsv`, appended and never
 rewritten, one line per version of a file (the first line's hash, the line count, a hash chain over every line, the path).
 A new or changed path is answered before it is parsed: **same** (a copy of a version read elsewhere: not read),
-**update** (a known version is its start: only the new lines are read), **past changed** (flagged, read again, old rows
+**update** (a known version is its start: only the new lines are read; an archive is read whole), **past changed** (flagged, read again, old rows
 kept) or **never**. A moved folder or another machine's mirror costs a hash instead of a parse. The first run after an
 upgrade builds the ledger from `_state.tsv` by hashing each file up to where it was read.
 

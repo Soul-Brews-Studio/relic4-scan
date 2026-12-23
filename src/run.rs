@@ -2,7 +2,8 @@
 //! meta, map and the scan log. A dry run (`--dry-run`, the page's Check changes) stops after the diff.
 
 use crate::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 
 /// What a run found (and, unless it was a dry run, read): the diff between the disk and OUT/_state.tsv.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -152,6 +153,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let mut st = state::load(outp);
     if !dry_run {
         reread_versions(&mut st);
+        reread_mute(&mut st, threads);
     }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
@@ -162,6 +164,8 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // read, so they are counted here, not as "new" on every run
     let mut unopenable: Vec<String> = vec![];
     let mut changes: Vec<scanlog::Change> = vec![];
+    // files that begin with a version read before, and are read on from there
+    let mut known: Vec<(String, ledger::Version)> = vec![];
     // the last state of files that are gone, or whose content is: their rows and their session stay (#146)
     let mut left: HashMap<String, state::FileState> = HashMap::new();
     for f in &r.files {
@@ -201,8 +205,8 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
                 unchanged += 1;
                 None
             }
-            Some(s) if s.ino != f.ino || f.size < s.ctx.offset
-                || state::prefix_hash(&f.path, s.prefix_len) != Some(s.prefix_hash) => {
+            // an archive is read whole
+            Some(s) if s.ino != f.ino || f.size < s.ctx.offset || f.path.ends_with(".zst") || !s.is_start_of(&f.path) => {
                 rewritten += 1;
                 status = "rewritten";
                 left.insert(f.path.clone(), s.clone());
@@ -211,6 +215,10 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
             Some(s) => {
                 grown += 1;
                 status = "grown";
+                // a copy that an older release recognised: its state has nothing of what its lines said
+                if let Some(of) = s.copy_of.as_ref().filter(|_| !s.ctx.says()) {
+                    known.push((f.path.clone(), ledger::Version::of(of, &s.ctx)));
+                }
                 Some(s.ctx.clone())
             }
         };
@@ -219,14 +227,26 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
             jobs.push(parse::Job { path: f.path.clone(), size: f.size, verdict: f.verdict.clone(), ctx });
         }
     }
-    let filtered = !only.is_empty() || !kind.is_empty();
-    let gone_paths: Vec<&String> = if !kind.is_empty() { vec![] } else {
-        st.keys().filter(|k| !seen.contains(*k) && (only.is_empty() || only.iter().any(|o| k.contains(o.as_str())))).collect()
-    };
+    // gone: known, and not on disk. Any other file this run did not meet is as it was: it looked at other roots or kinds, or
+    // the file is excluded, before the range, or in a folder that is closed to it
+    let other: HashSet<&str> = r.files.iter().filter(|f| f.verdict == "not-transcript").map(|f| f.path.as_str()).collect();
+    let missed: Vec<String> = st.keys().filter(|k| !seen.contains(*k) && (only.is_empty() || only.iter().any(|o| k.contains(o.as_str())))).cloned().collect();
+    let (mut gone_paths, mut there): (Vec<String>, Vec<String>) = missed.into_iter().partition(|p| other.contains(p.as_str()) || state::is_gone(p));
+    if !there.is_empty() {
+        // a file met under another name has that one now (a folder whose name only changed its case still answers to the old one)
+        let met: HashSet<(u64, u64)> = r.files.iter().filter(|f| seen.contains(&f.path)).map(|f| (f.dev, f.ino)).collect();
+        gone_paths.extend(there.extract_if(.., |p| std::fs::metadata(p).is_ok_and(|m| met.contains(&(m.dev(), m.ino())))));
+    }
+    gone_paths.sort();
     let gone = gone_paths.len();
-    changes.extend(gone_paths.iter().map(|p| ("gone", p.to_string(), 0, st[*p].size)));
-    if !filtered {
-        left.extend(st.extract_if(|k, _| !seen.contains(k)));
+    for p in gone_paths {
+        let s = st.remove(&p).expect("a file of the state");
+        changes.push(("gone", p.clone(), 0, s.size));
+        left.insert(p, s);
+    }
+    if !there.is_empty() && only.is_empty() && kind.is_empty() && range.is_none() {
+        eprintln!("run: {} files of this index are on disk where this run did not look (another --root, --exclude, or a folder it may not read); \
+                   they stay as they were read", num(there.len() as u64));
     }
     if early > 0 {
         eprintln!("run: skipped {} files last written before the range", num(early));
@@ -262,15 +282,18 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
                     copies.push((j.path.clone(), v.clone()));
                     false
                 }
-                ledger::Answer::Update(v) => {
+                // an archive that holds more than was ever read of it is read whole: it cannot be opened in its middle
+                ledger::Answer::Update(v) if !j.path.ends_with(".zst") => {
                     resumed += 1;
                     if let Some(i) = ci {
                         changes[i].0 = "resumed";
                         changes[i].3 = v.bytes;
                     }
-                    j.ctx = v.ctx();
+                    j.ctx.offset = v.bytes;
+                    known.push((j.path.clone(), v.clone()));
                     true
                 }
+                ledger::Answer::Update(_) => true,
                 ledger::Answer::PastChanged => {
                     past_changed += 1;
                     if let Some(i) = ci {
@@ -337,6 +360,23 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         ]));
         return finish(report, changes, None);
     }
+    // where a known version goes on, or stands for the file: with all its lines said of the session
+    let resumes = known.len();
+    known.extend(copies.iter().cloned());
+    let mut ctxs = if known.is_empty() { vec![] } else { ledger::resume(&known, &[&left, &st, &state::load_gone(outp)], threads) };
+    let copied = ctxs.split_off(resumes);
+    let mut ctxs: HashMap<&String, parse::Ctx> = known.iter().map(|x| &x.0).zip(ctxs).collect();
+    for j in jobs.iter_mut() {
+        if let Some(c) = ctxs.remove(&j.path) {
+            j.ctx = c;
+        }
+    }
+    // a file that still begins with all it held has lost nothing: a sync that puts a new file in place of the old one
+    for (p, v) in &known {
+        if left.get(p).is_some_and(|s| v.is_of(s)) {
+            left.remove(p);
+        }
+    }
     let sizes: std::collections::HashMap<String, (u64, u64, u64)> =
         r.files.iter().map(|f| (f.path.clone(), (f.dev, f.ino, f.size))).collect();
     PHASE.store(2, Relaxed);
@@ -350,25 +390,23 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let report = Report { bad_lines, unknown_types, ..report };
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
-        let (dev, ino, size) = sizes.get(&p).copied().unwrap_or_default();
-        let plen = c.offset.min(state::PREFIX);
-        let ph = state::prefix_hash(&p, plen).unwrap_or(0);
         read.push((ledger::Version::of(&p, &c), "read"));
-        st.insert(p, state::FileState { dev, ino, size, ctx: c, prefix_len: plen, prefix_hash: ph, copy_of: None });
+        let s = state::FileState::of(&p, sizes.get(&p).copied().unwrap_or_default(), c, None);
+        st.insert(p, s);
     }
     // a copy the ledger recognised: its state is the version it matched; its rows are that file's
-    for (p, v) in &copies {
-        let (dev, ino, size) = sizes.get(p).copied().unwrap_or_default();
-        let c = v.ctx();
-        let plen = c.offset.min(state::PREFIX);
-        let ph = state::prefix_hash(p, plen).unwrap_or(0);
+    for ((p, v), mut c) in copies.iter().zip(copied) {
+        let file = sizes.get(p).copied().unwrap_or_default();
+        if p.ends_with(".zst") {
+            c.offset = file.2; // as after reading it: what is compared with the file is its size on disk
+        }
         read.push((ledger::Version { path: p.clone(), ..v.clone() }, "copy"));
-        st.insert(p.clone(), state::FileState { dev, ino, size, ctx: c, prefix_len: plen, prefix_hash: ph,
-                                                copy_of: (v.path != *p).then(|| v.path.clone()) });
+        st.insert(p.clone(), state::FileState::of(p, file, c, (v.path != *p).then(|| v.path.clone())));
     }
-    ledger::append(outp, &read);
-    state::keep_gone(outp, left); // before the state forgets them
+    state::keep_gone(outp, left, &st, state::then); // before the state forgets them
     state::save(outp, &st);
+    // after the state: a version that is known while its file is new would keep the file from being read
+    ledger::append(outp, &read);
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();
     PHASE.store(4, Relaxed);
@@ -428,6 +466,20 @@ fn reread_versions(st: &mut HashMap<String, state::FileState>) {
         if read.is_some() {
             s.ctx.meta.version = m.version;
         }
+    }
+}
+
+/// Until v26.12.23 a file that was put back as it was, or moved, had nothing in its state of what it says of its session (title,
+/// folder, branch, version). Such a file is asked for it here, once: no real transcript says nothing. A copy of a file that
+/// is still there needs none of its own.
+fn reread_mute(st: &mut HashMap<String, state::FileState>, threads: usize) {
+    let mute: Vec<String> = st.iter().filter(|(_, s)| {
+        s.ctx.lines > 0 && !s.ctx.says() && s.copy_of.as_ref().is_none_or(|o| !st.contains_key(o))
+    }).map(|(p, _)| p.clone()).collect();
+    let said = ledger::each_path(&mute, threads, |_, p| parse::told(p, st[p].ctx.lines));
+    for (p, (model, meta)) in mute.iter().zip(said) {
+        let c = &mut st.get_mut(p).expect("a file of the state").ctx;
+        (c.model, c.meta) = (model, meta);
     }
 }
 

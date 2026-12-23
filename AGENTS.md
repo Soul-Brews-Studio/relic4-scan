@@ -75,6 +75,7 @@ even when the copies differ in metadata such as the recorded cwd; `sources` list
 5.35 M on one Mac). A Claude session's id is its file name; omp subagents (a task's transcript inside its parent session's
 folder) are sessions of tier `subagent` with `parent_sid` set. A session whose file was deleted keeps its row, with `copies`
 and `size` 0: its messages are still in the months, and `_gone.tsv` keeps what only the file said (cwd, title, branch, version).
+Only a file that is not on disk is gone: one that a run did not look for (another `--root` or `--kind`, `--exclude`) stays.
 The rows of a Claude subagent carry the `sid` of the session it works for. When that session's own file was never seen, its row
 comes from theirs: `copies`, `size` and `n_rows` 0, their project, cwd, branch and version, and no title (#156).
 
@@ -105,10 +106,13 @@ and omp subagents were missing from `meta/sessions.parquet`. Indexes written by 
 token columns of `meta/sessions.parquet` count only the months that have them. Codex rows indexed before #107 have no `msg_id` or
 tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121.
 Before #146 a session left `meta/sessions.parquet` when its file was deleted. The first run after that brings it back, without
-cwd, title, branch and version if the file was deleted earlier. A run
+cwd, title, branch and version if the file was deleted earlier. Until v26.12.23-alpha.954 a file that another one took the place of
+(a restore, `rsync`) lost those four as well, and new rows of a Codex turn that was under way then have no `model`; and a rollout
+that grew right before Codex archived it lacks its last messages. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
-files that are gone, and leaves out what is still on disk (`--dry-run` only counts). Codex tool results from before #105, stored as
+files that are gone, with what a rewritten file no longer says of its session, and leaves out what is still on disk (`--dry-run`
+only counts). No run can write the old index while it is read. Codex tool results from before #105, stored as
 JSON with their images in it, come along as their text:
 
 ```
@@ -182,7 +186,7 @@ again after a late row) is refused unless `--overwrite`; both lists then keep wh
 | answer | meaning | what the index does |
 |---|---|---|
 | same | its lines are a version already read, at any path or on any machine | nothing to read; its state says `copy_of` |
-| update | a version already read is the start of it | reads only the lines after that version |
+| update | a version already read is the start of it | reads only the lines after that version (a `.zst` archive: all of it) |
 | past changed | its first line is known, but no known version is a prefix | reads it all and keeps the old rows |
 | never | its first line was never seen | reads it all |
 

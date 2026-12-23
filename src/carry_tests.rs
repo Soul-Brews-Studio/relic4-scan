@@ -4,7 +4,7 @@ use arrow::array::BooleanArray;
 use arrow::datatypes::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
-fn uuid(n: u32) -> String {
+pub(crate) fn uuid(n: u32) -> String {
     format!("{n:08}-0000-4000-8000-000000000000")
 }
 fn line(n: u32, min: u32, text: &str) -> String {
@@ -12,25 +12,25 @@ fn line(n: u32, min: u32, text: &str) -> String {
     format!(r#"{{"type":"user","sessionId":"{sid}","timestamp":"2026-12-01T{n:02}:{min:02}:00.000Z","message":{{"role":"user","content":"{text}"}}}}"#) + "\n"
 }
 
-struct Home(std::path::PathBuf);
+pub(crate) struct Home(pub(crate) std::path::PathBuf);
 
 impl Home {
-    fn new(name: &str) -> Home {
+    pub(crate) fn new(name: &str) -> Home {
         let d = std::env::temp_dir().join(format!("relic-scan-test-{}-carry-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         Home(d)
     }
-    fn path(&self, file: &str) -> std::path::PathBuf {
+    pub(crate) fn path(&self, file: &str) -> std::path::PathBuf {
         self.0.join("root").join(file)
     }
     /// A new file each time, as an agent rewrites one: another inode.
-    fn write(&self, file: &str, lines: &[String]) {
+    pub(crate) fn write(&self, file: &str, lines: &[String]) {
         let p = self.path(file);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         let _ = fs::remove_file(&p);
         fs::write(p, lines.concat()).unwrap();
     }
-    fn index(&self, out: &str, agent: &str, kind: &[&str], exclude: &[&str]) -> std::path::PathBuf {
+    pub(crate) fn index(&self, out: &str, agent: &str, kind: &[&str], exclude: &[&str]) -> std::path::PathBuf {
         let all = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let out = self.0.join(out);
         run_inner(RunArgs {
@@ -291,7 +291,7 @@ fn sessions(out: &Path) -> Vec<String> {
     v.sort();
     v
 }
-fn title(n: u32, t: &str) -> String {
+pub(crate) fn title(n: u32, t: &str) -> String {
     format!(r#"{{"type":"ai-title","aiTitle":"{t}","sessionId":"{}"}}"#, uuid(n)) + "\n"
 }
 
@@ -347,6 +347,61 @@ fn a_session_that_moved_or_was_rewritten_keeps_its_title() {
     h.write(&f("-w", 2), &[line(2, 2, "written anew")]);
     h.index("out", "t@x", &[], &[]);
     assert_eq!(sessions(&out), ["1 1 One -new", "2 1 Two -w"]);
+}
+
+/// The title an older index shows comes along, wherever it has it from: a state it wrote after the file came back, which says
+/// less than the one before; a file that was rewritten without it; an index older than one that was already carried over; and
+/// when another file still has every message.
+#[test]
+fn a_title_that_an_older_index_shows_comes_along() {
+    let h = Home::new("titles");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    let body = |n: u32| [line(n, 1, "hello"), title(n, "T")];
+    (1..=4).for_each(|n| h.write(&f(n), &body(n)));
+    h.write(&format!("mirror/{}", f(4)), &[line(4, 1, "hello")]);
+    let oldest = h.index("oldest", "old@name", &[], &[]);
+    let old = h.index("old", "old@name", &[], &[]);
+    // 1 was gone once, and is gone for good now; what an older release wrote of it when it was back
+    fs::copy(old.join("_state.tsv"), old.join("_gone.tsv")).unwrap();
+    let mut st = state::load(&old);
+    st.values_mut().for_each(|s| s.ctx.meta = Default::default());
+    st.retain(|p, _| p.contains(&uuid(1)));
+    state::save(&old, &st);
+    for n in [1, 3, 4] {
+        fs::remove_file(h.path(&f(n))).unwrap();
+    }
+    h.write(&f(2), &[line(2, 2, "written anew")]);
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, ..Default::default() });
+    let all = ["1 0 T -w", "2 1 T -w", "3 0 T -w", "4 1 T -w"];
+    assert_eq!(sessions(&new), all);
+
+    // the index carried over first knows no title
+    let mut gone = state::load_gone(&new);
+    gone.values_mut().for_each(|s| s.ctx.meta = Default::default());
+    let less = h.index("less", "t@x", &[], &[]);
+    state::keep_gone(&less, gone, &HashMap::new(), state::then);
+    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, ..Default::default() });
+    assert_eq!(sessions(&less), all);
+    assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried::default());
+}
+
+/// The rows are found first and picked up later, by their place in the month files: no run may write those in between.
+#[test]
+fn an_index_that_is_being_written_is_not_carried_over() {
+    let h = Home::new("busy");
+    h.write(&format!("{P}/{}.jsonl", uuid(1)), &[line(1, 1, "gone")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(&format!("{P}/{}.jsonl", uuid(1)))).unwrap();
+    h.write(&format!("{P}/{}.jsonl", uuid(2)), &[line(2, 1, "stays")]);
+    let new = h.index("new", "t@x", &[], &[]);
+    let run = crate::try_lock_out(&old).unwrap();
+    for dry in [true, false] {
+        assert!(carry(&old, &new, 2, dry).unwrap_err().contains("is writing"));
+    }
+    drop(run);
+    assert_eq!(carry(&old, &new, 2, false).unwrap().gone, 1);
+    assert!(crate::try_lock_out(&old).is_ok(), "let go when it is done");
 }
 
 #[test]

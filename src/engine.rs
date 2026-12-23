@@ -269,6 +269,24 @@ pub fn channel_of(text: &str) -> SessMeta {
 }
 
 impl SessMeta {
+    /// The number of omp's file format, taken for a version before #106: a file that is gone cannot be asked again (run.rs).
+    pub fn drop_format_number(&mut self) {
+        if self.version.parse::<u64>().is_ok() {
+            self.version.clear();
+        }
+    }
+    /// Only what `known` says nothing about.
+    pub fn beyond(mut self, known: &SessMeta) -> SessMeta {
+        for (a, b) in [(&mut self.cwd, &known.cwd), (&mut self.title, &known.title), (&mut self.branch, &known.branch), (&mut self.version, &known.version)] {
+            if !b.is_empty() {
+                a.clear();
+            }
+        }
+        if !known.via.is_empty() {
+            (self.via, self.chat, self.from_user) = Default::default();
+        }
+        self
+    }
     /// Fold a later line in: the first cwd stays (where the session began); the others follow the newest line.
     pub fn take(&mut self, x: SessMeta) {
         if self.cwd.is_empty() {

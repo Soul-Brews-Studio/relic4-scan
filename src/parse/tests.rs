@@ -303,7 +303,7 @@ fn a_version_is_the_agents_own_never_the_file_formats() {
 }
 
 #[test]
-fn a_zst_rollout_gives_the_rows_of_the_plain_one_and_is_read_once() {
+fn a_zst_rollout_gives_the_rows_of_the_plain_one_and_is_read_whole_or_not() {
     let d = tmp("zst");
     let body = [
         r#"{"type":"session_meta","timestamp":"2026-07-06T02:00:00.000Z","payload":{"id":"01a0f546-a949-74f3-bf81-5a2f61763cc7","cwd":"/home/nat/proj"}}"#,
@@ -328,8 +328,8 @@ fn a_zst_rollout_gives_the_rows_of_the_plain_one_and_is_read_once() {
     assert_eq!((ca.lines, &ca.session, &ca.meta.cwd), (cb.lines, &cb.session, &cb.meta.cwd));
     assert_eq!(cb.offset, fs::metadata(&packed).unwrap().len(), "a read archive's offset is its size on disk, so it counts as unchanged");
     assert_eq!(ca.chain, cb.chain, "the ledger sees the same lines");
-    let (again, _) = rows(&packed, &cb);
-    assert!(again.is_empty(), "a closed archive is not read twice");
+    // it cannot be read on from where it ended: "nothing more" was the answer, also when it had become longer
+    assert!(parse_file(packed.to_str().unwrap(), &cb, false, &Stats::default(), &mut |_| panic!("a row")).is_none());
     assert_eq!(crate::sniff::sniff(packed.to_str().unwrap()).verdict, "transcript");
     let _ = fs::remove_dir_all(&d);
 }

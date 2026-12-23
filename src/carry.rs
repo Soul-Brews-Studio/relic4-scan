@@ -11,8 +11,8 @@
 //! OLD is only read. Its rows are first given the shape of today where a row says enough for that (`today`): the agent, which
 //! asks only the path, and the text of a Codex tool result that was stored as JSON, images included (#155). All else is as OLD
 //! read it.
-//! What OLD knows of the files that are gone goes into OUT's _gone.tsv, and the tables are made again, also when no row is
-//! missing: so every session with rows has its row in meta/sessions.parquet (#146).
+//! What OLD knows of the files that are gone, and of what a rewritten one said before, goes into OUT's _gone.tsv, and the
+//! tables are made again, also when no row is missing: so every session with rows has its row in meta/sessions.parquet (#146).
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -38,7 +38,7 @@ pub struct Carried {
     pub sessions: u64,
     pub read: u64,
     pub unread: u64,
-    /// files that are gone, whose last state only OLD had: taken over
+    /// files that are gone or were rewritten, and said something of their sessions that only OLD knows: taken over
     pub files: u64,
 }
 
@@ -181,6 +181,8 @@ fn write_part(old: &Path, rows: &[usize], agent: &str, to: &Path) {
 }
 
 pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Carried, String> {
+    // its rows are picked by their place in the month files, which are opened again for it: no run may write them between
+    let _old = crate::try_lock_to_read(old)?;
     let (theirs, ours) = (months(old), months(out));
     if theirs.is_empty() {
         return Err(format!("no month files in {}", old.display()));
@@ -263,11 +265,29 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         }
     }
     r.sessions = sessions.len() as u64;
+    // what the files that are gone said of their sessions; and of one that OUT has read, what its lines do not say any more
     let had = state::load_gone(out);
-    let left: HashMap<String, state::FileState> = state::load_gone(old).into_iter().chain(state::load(old)).filter(|(p, s)| {
-        s.copy_of.is_none() && !st.contains_key(p) && !had.contains_key(p) && (kinds.is_empty() || kinds.iter().any(|k| k == kind(p)))
-            && fs::File::open(p).is_err()
-    }).collect();
+    let mut left = state::load_gone(old);
+    for (p, s) in state::load(old) {
+        let s = match left.remove(&p) {
+            Some(before) => state::then(before, s),
+            None => s,
+        };
+        left.insert(p, s);
+    }
+    left.retain(|p, s| {
+        s.ctx.meta.drop_format_number();
+        let here = [had.get(p), st.get(p)].into_iter().flatten().cloned().reduce(state::then);
+        if !kinds.is_empty() && !kinds.iter().any(|k| k == kind(p)) {
+            false
+        } else if let Some(h) = here.as_ref().filter(|_| st.contains_key(p)) {
+            s.ctx.meta = std::mem::take(&mut s.ctx.meta).beyond(&h.ctx.meta);
+            s.ctx.meta != Default::default()
+        } else {
+            fs::File::open(p).is_err() && here.is_none_or(|h| state::both(s.clone(), h.clone()).ctx.meta != h.ctx.meta)
+        }
+    });
+    state::drop_copies(&mut left, &[&had, &st]);
     r.files = left.len() as u64;
     if dry_run {
         return Ok(r);
@@ -282,7 +302,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         parse::merge_month(&parts, name, out, &agent);
     }
     let _ = fs::remove_dir_all(&parts);
-    state::keep_gone(out, left);
+    state::keep_gone(out, left, &st, state::both);
     meta::build(out, &agent, &st, threads);
     manifest::build(out);
     map::build(out, &agent);
@@ -300,7 +320,7 @@ pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
         v.push(format!("{} sessions had no row in this index", num(r.sessions)));
     }
     if r.files > 0 {
-        v.push(format!("{} deleted files: the folder, title and branch of their sessions {}", num(r.files),
+        v.push(format!("{} deleted or rewritten files: the folder, title and branch that only they gave their sessions {}", num(r.files),
                        if dry_run { "would be taken over as well" } else { "are taken over as well" }));
     }
     if r.read > 0 {
@@ -314,4 +334,4 @@ pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
 
 #[cfg(test)]
 #[path = "carry_tests.rs"]
-mod tests;
+pub(crate) mod tests;

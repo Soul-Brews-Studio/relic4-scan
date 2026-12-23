@@ -134,16 +134,51 @@ pub struct Ctx {
     pub meta: engine::SessMeta,
 }
 
+impl Ctx {
+    /// Is anything known of the session but its id? Every real transcript says something.
+    pub fn says(&self) -> bool {
+        !self.model.is_empty() || self.meta != Default::default()
+    }
+}
+
+/// What a line says of its session, for meta/sessions.parquet.
+fn tell(meta: &mut engine::SessMeta, r: &serde_json::Map<String, serde_json::Value>, x: &engine::Extract) {
+    meta.take(engine::sess_meta_of(r));
+    if x.role == "user" && x.text.contains("<channel source=\"") {
+        meta.take(engine::channel_of(&x.text));
+    }
+}
+
+/// What the first `lines` lines of a file say of its session, as a parse would have left it: the model of the last turn and
+/// the rest. Nothing when the file cannot be read.
+pub(crate) fn told(path: &str, lines: i64) -> (String, engine::SessMeta) {
+    let (mut n, mut turn, mut meta) = (0, String::new(), engine::SessMeta::default());
+    each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line| {
+        n += 1;
+        if n > lines {
+            return false;
+        }
+        if let Some(serde_json::Value::Object(r)) = engine::parse(line) {
+            tell(&mut meta, &r, &engine::extract(&r));
+            if let Some(m) = engine::turn_model(&r) {
+                turn = m;
+            }
+        }
+        true
+    });
+    (turn, meta)
+}
+
 /// Every complete line of a file from `from`, in chunks of `want` bytes, cut exactly as a whole-file read would
 /// (complete(), split_lines()). `f` gets each line with its terminator and says whether to go on. Returns the bytes
 /// of the lines it was given, or None when the file cannot be read.
 pub(crate) fn each_line(path: &str, from: u64, want: usize, bytes_read: &AtomicU64, f: &mut dyn FnMut(&[u8]) -> bool) -> Option<u64> {
     use std::io::{Seek, SeekFrom};
-    // a Codex rollout archived as .jsonl.zst is a closed file: it is decoded as it is read, and `from` > 0 means it was
-    // read to its end before (its offset is the compressed size, which is what the state compares with the file)
+    // a Codex rollout archived as .jsonl.zst is a closed file: it is decoded as it is read, and always from its start (the
+    // offset in its state is the compressed size, which is what is compared with the file)
     let mut file: Box<dyn Read> = if path.ends_with(".zst") {
         if from > 0 {
-            return Some(0);
+            return None;
         }
         Box::new(zstd::stream::read::Decoder::new(fs::File::open(path).ok()?).ok()?)
     } else {
@@ -264,11 +299,8 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
                 serde_json::Map::new()
             }
         };
-        smeta.take(engine::sess_meta_of(&r));
         let x = engine::extract(&r);
-        if x.role == "user" && x.text.contains("<channel source=\"") {
-            smeta.take(engine::channel_of(&x.text));
-        }
+        tell(&mut smeta, &r, &x);
         let alone = if codex { codex::mark_of(&r).and_then(|m| held.mark(m, line, emit)) } else { None };
         if let Some(m) = engine::turn_model(&r) {
             turn = m;

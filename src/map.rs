@@ -93,13 +93,14 @@ pub fn build(out: &Path, agent: &str) {
             }
         }
     }
-    // homes, and which homes hold each session (base, tier)
+    // homes, and which homes hold each session: by its id, as the session table names it (two omp tasks can have files of one name)
     let mut homes: Vec<(String, u64, u64, i64)> = vec![]; // path, files, bytes, rows
     let mut home_at: HashMap<String, usize> = HashMap::new();
-    let mut sess_homes: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut sess_homes: HashMap<String, Vec<usize>> = HashMap::new();
     let mut rows_of: HashMap<String, i64> = HashMap::new(); // rows per file path, for the paths view
     for b in read(&dir.join("files.parquet")) {
         let (path, home, base, tier, size, rows) = (s(&b, "path"), s(&b, "home"), s(&b, "base"), s(&b, "tier"), i(&b, "size"), i(&b, "n_rows"));
+        let file_sid = s(&b, "file_sid");
         for k in 0..b.num_rows() {
             let h = scan_home.get(path.value(k)).cloned().or_else(|| get(home, k).filter(|h| !h.is_empty()).map(str::to_string)).unwrap_or_else(|| {
                 let p = path.value(k);
@@ -113,7 +114,8 @@ pub fn build(out: &Path, agent: &str) {
             homes[hi].2 += size.value(k) as u64;
             homes[hi].3 += rows.value(k);
             rows_of.insert(path.value(k).to_string(), rows.value(k));
-            let v = sess_homes.entry((base.value(k).trim_end_matches(".zst").to_string(), tier.value(k).to_string())).or_default();
+            let id = crate::meta::sid_of(base.value(k), tier.value(k), get(file_sid, k));
+            let v = sess_homes.entry(id.unwrap_or_else(|| base.value(k).to_string())).or_default();
             if !v.contains(&hi) {
                 v.push(hi);
             }
@@ -130,14 +132,15 @@ pub fn build(out: &Path, agent: &str) {
         let (rows, text, msgs, copies, size) = (i(&b, "n_rows"), i(&b, "text_rows"), i(&b, "text_msgs"), i(&b, "copies"), i(&b, "size"));
         for k in 0..b.num_rows() {
             let t = tier.value(k);
-            // a subagent's parent_sid is the folder its file sits in, <main-uuid>/subagents/: the main FILE's name,
-            // not the sessionId inside it (a resumed session's first line carries the earlier session's id)
+            // a subagent's parent_sid is the id in the name of the folder its file sits in, <main-uuid>/subagents/ or
+            // <time>_<main-uuid>/, and a main session's sid is the id in its file's name
+            let id = get(sid, k).unwrap_or(base.value(k));
             if t == "main" {
-                sid_main.insert(base.value(k).trim_end_matches(".zst").trim_end_matches(".jsonl").to_string(), n);
+                sid_main.insert(id.to_string(), n);
             }
             parents.push(get(parent, k).map(str::to_string));
             let mut push = |c: &'static str, v: Value| cols.entry(c).or_default().push(v);
-            push("sid", json!(get(sid, k).unwrap_or(base.value(k))));
+            push("sid", json!(id));
             push("tier", json!(match t { "main" => 0, "subagent" => 1, _ => 2 }));
             push("cat", cats.id(get(cat, k)));
             push("proj", projs.id(get(proj, k)));
@@ -152,7 +155,7 @@ pub fn build(out: &Path, agent: &str) {
             for (j, ty) in crate::meta::TYPES.iter().enumerate() {
                 push(["user", "asst", "think", "calls", "results", "errors"][j], json!(i(&b, ty).value(k)));
             }
-            push("homes", json!(sess_homes.get(&(base.value(k).trim_end_matches(".zst").to_string(), t.to_string())).cloned().unwrap_or_default()));
+            push("homes", json!(sess_homes.get(id).cloned().unwrap_or_default()));
             n += 1;
         }
     }
