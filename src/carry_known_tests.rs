@@ -215,7 +215,7 @@ fn the_tokens_of_a_response_come_along_with_the_month_alone() {
     let next = h.index("next", "t@x", &[], &[]);
     assert_eq!((carry(&new, &next, 2, false).unwrap().lent, tokens(&next)), (1, all));
 
-    fs::set_permissions(old.join("_ledger.tsv"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(old.join("_ledger.tsv"), fs::Permissions::from_mode(0o0)).unwrap();
     let last = h.index("last", "t@x", &[], &[]);
     assert!(carry(&old, &last, 2, false).unwrap_err().contains("_ledger.tsv cannot be read: "));
 }
