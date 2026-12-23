@@ -143,7 +143,8 @@ pub fn extract(r: &Map<String, Value>) -> Extract {
     }
     // Claude Code: a message that came while the agent worked. The same message is a `user` line when the agent is idle, so
     // it is user text here too, whoever sent it: the type says who ("queued_command/human", /peer, /channel,
-    // /coordinator, /task-notification) (#117)
+    // /coordinator; /prompt from versions that did not say). parse/queued.rs leaves out what another row says already.
+    // A task's notification is no message: no text (#117)
     let q = r.get("attachment").filter(|a| typ == "attachment" && gstr(a.get("type")) == "queued_command");
     if let Some(q) = q {
         let text = trim_go(&content_text(q.get("prompt"))).to_string();
@@ -151,6 +152,7 @@ pub fn extract(r: &Map<String, Value>) -> Extract {
             k if !k.is_empty() => k,
             _ => gstr(q.get("commandMode")), // no origin: "prompt" or "task-notification"
         };
+        let text = if from == "task-notification" { String::new() } else { text };
         let typ = if from.is_empty() { "queued_command".into() } else { format!("queued_command/{from}") };
         return Extract { typ, role: "user".into(), sess, ts, text };
     }

@@ -228,6 +228,12 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             rows_of(line, &r, x, &p, &mut |raw, wait| if wait { held.push(raw, true) });
         }
     }
+    // Claude: a queued message waits for the row that may say it already (queued.rs)
+    let claude = eng == "claude";
+    let mut queued = queued::Queued::default();
+    if claude && ctx.offset > 0 {
+        queued.look_back(path, ctx.offset, ctx.lines);
+    }
     // a fork's file starts with its parent's session_meta and token lines (codex.rs): how many session_meta so far, asked
     // of the lines an earlier run read only while no turn has begun
     let mut metas = if codex && ctx.offset > 0 && turn.is_empty() { codex::metas(path, ctx.offset) } else { 0 };
@@ -279,9 +285,25 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         if let Some(usage) = alone.filter(|_| metas < 2 || !turn.is_empty()) {
             emit(codex::alone(&p, &x.typ, usage));
         }
-        rows_of(line, &r, x, &p, &mut |raw, wait| if codex && wait { held.push(raw, false) } else { emit(raw) });
+        if claude {
+            queued.line(nline, emit);
+        }
+        let is_queued = claude && queued::is_queued(&x.typ);
+        rows_of(line, &r, x, &p, &mut |raw, wait| {
+            if codex && wait {
+                held.push(raw, false)
+            } else if is_queued {
+                queued.push(nline, raw)
+            } else {
+                if claude && raw.s == "text" && raw.role.as_deref() == Some("user") {
+                    queued.user(nline, raw.text.as_deref().unwrap_or(""));
+                }
+                emit(raw)
+            }
+        });
         true
     })?;
+    queued.flush(emit);
     held.flush(None, emit); // the last response has no token line yet: the next run looks back for these rows
     st.lines.fetch_add((nline - ctx.lines) as u64, Ordering::Relaxed);
     st.files.fetch_add(1, Ordering::Relaxed);
@@ -358,6 +380,9 @@ fn rows_of(line: &[u8], r: &serde_json::Map<String, serde_json::Value>, x: engin
 mod codex;
 #[cfg(test)]
 mod codex_tests;
+mod queued;
+#[cfg(test)]
+mod queued_tests;
 #[cfg(test)]
 mod partial_tests;
 pub(crate) mod merge;
