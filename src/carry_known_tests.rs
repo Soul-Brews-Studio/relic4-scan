@@ -204,6 +204,26 @@ fn an_index_without_a_transcript_takes_the_older_one_over() {
     assert_eq!(crate::agent_for(&new, Some("old@name".into())), Ok("old@name".into()), "its next run is of the same name");
 }
 
+/// This machine is called something else since OLD was made: the rows get the new index's name, and that is said.
+#[test]
+fn a_new_name_of_this_machine_is_said() {
+    let h = Home::new("renamed");
+    let f = |n| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "gone")]);
+    h.write(&f(2), &[line(2, 1, "here")]);
+    let old = h.index("old", "old@name", &[], &[]);
+    fs::remove_file(h.path(&f(1))).unwrap();
+    for (to, says) in [("new@name", true), ("old@name", false)] {
+        let new = h.index(to, to, &[], &[]);
+        for dry_run in [true, false] {
+            let r = carry(&old, &new, 2, dry_run).unwrap();
+            assert_eq!(r.renamed, says.then(|| ("old@name".to_string(), to.to_string())));
+            assert_eq!(say(&r, "old", dry_run).iter().any(|l| l.contains("`relic-scan run --agent old@name`")), says);
+        }
+        assert_eq!(h.rows(&new), [format!("claude gone {to}:{}:1", f(1)), format!("claude here {to}:{}:1", f(2))]);
+    }
+}
+
 /// A home that moved, with a link to it in its old place: its files are those that OUT has read, and what was taken out of them
 /// since is gone.
 #[test]

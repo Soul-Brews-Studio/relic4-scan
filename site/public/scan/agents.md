@@ -119,22 +119,31 @@ an empty `sid`, or its parent's if it was a fork. An empty one gets the id in th
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
 files that are gone, with what a rewritten file no longer says of its session or of a response, and leaves out what is still on disk
 (`--dry-run` only counts). A row that both have stays as the new index read it. No run can write the old index while it is read. Codex
-tool results from before #105, stored as JSON with their images in it, come along as their text:
+tool results from before #105, stored as JSON with their images in it, come along as their text. As one command:
 
-```
-NEW=~/.relic-scan.new                             # not in /tmp: macOS deletes what lies there for 3 days
-mkdir $NEW && cp ~/.relic-scan/_config.json $NEW/ # the folders to scan and to skip, if you set any
-relic-scan run --out $NEW
-relic-scan carry ~/.relic-scan --out $NEW
-mv ~/.relic-scan ~/.relic-scan.old && mv $NEW ~/.relic-scan   # while no pass runs
-touch ~/.relic-scan/*.parquet                     # or relic-extract skips the months it cut after NEW was made
+```sh
+NEW=~/.relic-scan.new OLD=~/.relic-scan.old-$(date +%Y%m%d-%H%M%S)
+mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
+  relic-scan run --out $NEW && relic-scan carry ~/.relic-scan --out $NEW &&
+  mv ~/.relic-scan $OLD && mv $NEW ~/.relic-scan && touch ~/.relic-scan/*.parquet
 ```
 
-If the old index was used after `carry`, do `run` and `carry` once more right before the two `mv`: what it read since then may be
-deleted by now. Indexes made with `--kind` or for some days lie inside the old folder (`ls -d ~/.relic-scan.old/*/_state.tsv`):
-move them back. The touch matters because relic-extract cuts a month again only when its file is newer than the part it has.
-Seals stay as they are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after
-`carry`, as the copies there can hold rows of transcripts that are deleted by now.
+- Each step runs only if the one before it went well. `carry` stops while a run writes the old index, or when one of its months cannot
+  be read: the live index is still in its place then. Give the command again; `run` and `carry` add only what is new. A `$NEW` that an
+  older version made is no start: move it away first.
+- Give `run` the flags of your usual run (`--root`, `--exclude`, `--depth`), and `--agent` with the name in the old rows (`select
+  distinct machines from '*.parquet'`). Without it the new index is named after this machine as it is called today; `carry` says so, and
+  a job that gives the old name is refused from then on.
+- `_config.json` has the folders to scan and to skip, if you set any. The new folder is not in `/tmp`: macOS deletes what lies there for
+  3 days.
+- If you do not switch at once, do `run` and `carry` again right before the two `mv`: what the old index read since then may be deleted
+  by now.
+- Indexes made with `--kind` or for some days lie inside the old folder (`ls -d $OLD/*/_state.tsv`): move them back.
+- The `touch` is for relic-extract, which cuts a month again only when its file is newer than the part it has. It changes no seal.
+- The new index has seals and a scan log of its own: `sealed_at` is the day it was made, a month with carried rows counts them as late,
+  and `relic-scan log` begins anew. The old ones are in `$OLD`.
+- Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after `carry`, as the copies there can
+  hold rows of transcripts that are deleted by now.
 
 **A month file that is gone, cut or damaged.** A run reads a transcript again only when it changed, so what the file held does not
 come back by itself. Put the file back from a copy, if there is one (an S3 copy, a backup): the rows that came after the copy are
