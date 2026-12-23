@@ -72,12 +72,15 @@ duckdb -c "select engine, count(*) as n from '*.parquet' group by 1 order by n d
 even when the copies differ in metadata such as the recorded cwd; `sources` lists every copy (`agent:path:line`).
 
 **Sessions.** Every row's `sid` is in `meta/sessions.parquet` except rows written with no session id at all (49 of
-5.35 M on one Mac). A Claude session's id is its file name; omp subagents (a task's transcript inside its parent session's
-folder) are sessions of tier `subagent` with `parent_sid` set. A session whose file was deleted keeps its row, with `copies`
+5.35 M on one Mac), and each id has one row there. A file is of the session whose id is in its name (for Claude that is the whole
+name); where the name has none (an omp task, a thClaws or Gemini chat, a file renamed by hand), each of its rows says whose it is. omp
+subagents (a task's transcript inside its parent session's folder) are sessions of tier `subagent` with `parent_sid` set. A resumed
+or forked session begins with lines of the one it came from: those rows count for both. A session whose file was deleted keeps its row, with `copies`
 and `size` 0: its messages are still in the months, and `_gone.tsv` keeps what only the file said (cwd, title, branch, version).
 Only a file that is not on disk is gone: one that a run did not look for (another `--root` or `--kind`, `--exclude`) stays.
 The rows of a Claude subagent carry the `sid` of the session it works for. When that session's own file was never seen, its row
-comes from theirs: `copies`, `size` and `n_rows` 0, their project, cwd, branch and version, and no title (#156).
+comes from theirs: `copies`, `size` and `n_rows` 0, their times, project, cwd, branch and version, and no title (#156). The agents of
+an older Claude Code (`agent-<8 hex>.jsonl` beside the sessions) have no row of their own; their rows name the session they work for.
 
 A message that reached Claude Code while it worked is `role = 'user'` like any other. Some versions also write it as a user
 row (`api-request-blob`: "… while you were working: <message>", or a plain `user` line); then that row is the message. If no
@@ -107,15 +110,16 @@ token columns of `meta/sessions.parquet` count only the months that have them. C
 tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121.
 Before #146 a session left `meta/sessions.parquet` when its file was deleted. The first run after that brings it back, without
 cwd, title, branch and version if the file was deleted earlier. Until v26.12.23-alpha.954 a file that another one took the place of
-(a restore, `rsync`) lost those four as well, and new rows of a Codex turn that was under way then have no `model`; and a rollout
+(a restore, `rsync`) lost those four as well (the first run after that asks every file once more what it says of its session), and
+new rows of a Codex turn that was under way then have no `model`; and a rollout
 that grew right before Codex archived it lacks its last messages. Until then a Codex rollout without its first line had rows with
 an empty `sid`, or its parent's if it was a fork. An empty one gets the id in the file's name when its month is written again, and in
 `carry`; the parent's goes only when the file is read again from its start. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
-files that are gone, with what a rewritten file no longer says of its session, and leaves out what is still on disk (`--dry-run`
-only counts). No run can write the old index while it is read. Codex tool results from before #105, stored as
-JSON with their images in it, come along as their text:
+files that are gone, with what a rewritten file no longer says of its session or of a response, and leaves out what is still on disk
+(`--dry-run` only counts). A row that both have stays as the new index read it. No run can write the old index while it is read. Codex
+tool results from before #105, stored as JSON with their images in it, come along as their text:
 
 ```
 NEW=~/.relic-scan.new                             # not in /tmp: macOS deletes what lies there for 3 days

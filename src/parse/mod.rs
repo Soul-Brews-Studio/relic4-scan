@@ -279,9 +279,14 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     // a fork's file starts with its parent's session_meta and token lines (codex.rs): how many session_meta so far, asked
     // of the lines an earlier run read only while no turn has begun
     let mut metas = if codex && ctx.offset > 0 && turn.is_empty() { codex::metas(path, ctx.offset) } else { 0 };
+    // the last line can have been read before its end was written: that end is no line of its own
+    let mut open = ctx.offset > 0 && !path.ends_with(".zst") && byte_at(path, ctx.offset - 1).is_some_and(|b| b != b'\n');
     // read a chunk, parse up to its last "\n", carry the rest into the next chunk; at the end of the file the rest
     // is cut as a whole-file read would cut it (complete()), so the rows are the same for any chunk size
     let used = each_line(path, ctx.offset, want, &st.bytes, &mut |line: &[u8]| {
+        if std::mem::take(&mut open) && matches!(line, b"\n" | b"\r\n") {
+            return true;
+        }
         if jt_compat && line.len() > JT_CHUNK {
             st.stuck.fetch_add(1, Ordering::Relaxed); // jt never ships a line longer than its chunk: the file stops here
             return false;
@@ -352,6 +357,13 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     // an archived (.zst) rollout was read whole: its offset is its size on disk, so an unchanged file is "unchanged"
     let offset = if path.ends_with(".zst") { fs::metadata(path).map(|m| m.len()).unwrap_or(0) } else { ctx.offset + used };
     Some(Ctx { offset, lines: nline, session, last_ms: last, first, chain, model: turn, meta: smeta })
+}
+
+fn byte_at(path: &str, at: u64) -> Option<u8> {
+    use std::os::unix::fs::FileExt;
+    let mut b = [0u8];
+    fs::File::open(path).ok()?.read_exact_at(&mut b, at).ok()?;
+    Some(b[0])
 }
 
 /// Where a line stands: what its rows take from the file and from the lines before it.

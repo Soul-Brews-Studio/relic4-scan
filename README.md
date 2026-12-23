@@ -206,18 +206,19 @@ The last step of `run`, or `relic-scan meta --out DIR` on its own. It reads the 
 | file | one row per | columns |
 |---|---|---|
 | `DIR/meta/files.parquet` | file in the state | agent, path, home, size, lines, last_ms, file_sid, base, tier, engine, proj, parent_sid, cat, n_rows, text_rows, first_ts, last_ts, plus rows by type |
-| `DIR/meta/sessions.parquet` | session: file name and tier, copies folded | base, tier, sid, parent_sid, engine, proj, cat, probe, first_ts, last_ts, last_ms, copies, machines, agents, size, n_rows, text_rows, text_msgs, months, plus rows by type |
+| `DIR/meta/sessions.parquet` | session, copies folded | base, tier, sid, parent_sid, engine, proj, cat, probe, first_ts, last_ts, last_ms, copies, machines, agents, size, n_rows, text_rows, text_msgs, months, plus rows by type |
 
 Rows by type are six columns: user_text, assistant_text, thinking, tool_calls, tool_results and tool_errors. Errors are results that failed, so they are also counted in tool_results.
 
 - **Location:** the tables sit in `meta/`, not next to the months, because `relic4 truth import --from-scan` reads every `DIR/*.parquet` as a month.
 - **Incremental:** each month's per-file and per-session counts are cached in `meta/cache/YYYY-MM.tsv`. A month is aggregated again only when its Parquet file changed (size or mtime).
 - **text_msgs:** a distinct count of (role, ts, text) over the text rows. relic4 counts `msgkey` there; the two counts are the same.
-- **One session, one row:** a rollout and an omp session are told by the id at the end of their file's name, whatever comes before it, and an omp subagent by its session's folder as well as its own name, because two sessions can have a task of one name.
+- **One session, one row:** a file is of the session whose id is in its name, whatever else is in it. A name without one (an omp task's, a thClaws or Gemini chat's, one given by hand) can come to hold another session, so there each row says whose it is. A session keeps its one row when its files are renamed, moved or copied, and two that had one file name are two rows.
+- **Copies in files.parquet:** a file that the ledger knew as a copy has the counts of the file it copies. One that was moved and went on counts the rows it was read for; those before are of the path they were read from.
 - **Known differences from meta.py:** every id a row carries has a row here.
   - A session also counts rows whose only source file has since been deleted, and it stays in the table when its last file is deleted (`copies` and `size` are 0 then). Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.
-  - A session that only its subagents' rows name has `copies`, `size` and `n_rows` 0: its own file was never seen.
-  - A file with a name or in a place that no agent gives it is a session's when no other file is.
+  - A session that only its subagents' rows name has `copies`, `size` and `n_rows` 0: its own file was never seen. Its times are theirs, its folder that of the first of them, its branch and version those of the last.
+  - A file in a place where no agent keeps transcripts is a session's when it holds messages. An agent's file of an older Claude Code (`agent-<8 hex>.jsonl` beside the sessions) is of none: its rows carry the id of the session it works for, and are in no session's count.
   - `last_ms` is never behind `last_ts`: the last line of a file is not always its newest one, and the newest may be gone from it.
 
 **Every `.jsonl` on the machine:** `run` also writes `meta/jsonl.parquet`, with one row per `.jsonl` file the walk saw. Columns: path, place, home, home_kind, origin, vault, agent, verdict, tier, size, mtime_ms and parsed. `place` is one of three values:

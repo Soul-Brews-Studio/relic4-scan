@@ -140,7 +140,7 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     without(&new, "read early");
     let fresh = h.rows(&new);
 
-    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3 };
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0 };
     let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
     let (old_was, new_was) = (bytes(&old), bytes(&new));
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
@@ -179,10 +179,10 @@ fn a_fresh_index_of_one_kind_or_of_some_days_takes_no_other_rows() {
     fs::remove_file(h.path(&a)).unwrap();
 
     let claude = h.index("claude", "t@x", &["claude"], &[]);
-    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, read: 0, unread: 1, files: 1 });
+    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, unread: 1, files: 1, ..Default::default() });
     let day = h.index("day", "t@x", &[], &[]);
     fs::write(day.join("_range"), "2026-12-01\t2026-12-01\t2026-12-01\n").unwrap();
-    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, read: 0, unread: 1, files: 2 });
+    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, unread: 1, files: 2, ..Default::default() });
 }
 
 /// The old index may go on while the fresh one is made and compared: what it read since is no loss, the next run reads it.
@@ -499,7 +499,7 @@ fn a_title_that_an_older_index_shows_comes_along() {
 
     // the index carried over first knows no title
     let mut gone = state::load_gone(&new);
-    gone.values_mut().for_each(|s| s.ctx.meta = Default::default());
+    gone.values_mut().flatten().for_each(|s| s.ctx.meta = Default::default());
     let less = h.index("less", "t@x", &[], &[]);
     state::keep_gone(&less, gone, &HashMap::new(), state::then);
     assert_eq!(carry(&oldest, &less, 2, false).unwrap(), Carried { gone: 3, sessions: 2, files: 4, ..Default::default() });
@@ -535,3 +535,6 @@ fn a_wrong_folder_is_an_error() {
     assert!(err(&new, &h.0.join("nothing")).contains("_state.tsv"));
     assert_eq!(err(&new, &h.0.join("root/../new")), "the older index and --out are the same folder");
 }
+
+#[path = "carry_known_tests.rs"]
+mod known;

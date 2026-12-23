@@ -35,11 +35,26 @@ fn repos_and_projects() {
     assert_eq!(cat_of("codex", None), "codex (no cwd in path)");
     assert_eq!(parent_of(&format!("/h/p/{U}/subagents/agent-1.jsonl")).as_deref(), Some(U));
     assert_eq!(parent_of(&format!("/Users/x/.omp/agent/sessions/p/2026-10-13T02-07-20-692Z_{U}/GqlShapes.jsonl")).as_deref(), Some(U));
-    // a Claude session's id is its file name; a codex rollout and a task-named omp subagent take the id inside the file
-    assert_eq!(extract(&rx().uuid_file, &format!("{U}.jsonl"), 1), U);
-    assert_eq!(extract(&rx().uuid_file, &format!("rollout-2026-07-01T00-00-00-{U}.jsonl"), 1), "");
-    assert_eq!(extract(&rx().uuid_file, "GqlShapes.jsonl", 1), "");
     assert_eq!(home_of(&p), "/h/.claude");
+}
+
+/// The id in a file's name is its session's, wherever it lies; a name without one leaves it to the rows.
+#[test]
+fn whose_file_it_is() {
+    let of = |p: &str| sid_of(p, tier_of(p), Some("said")).unwrap_or_default();
+    let omp = format!("/h/.omp/agent/sessions/p/2026-10-13T02-07-20-692Z_{U}");
+    for p in [format!("/h/.claude/projects/-w/{U}.jsonl"), format!("/h/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-{U}.jsonl"),
+              format!("/h/.codex/archived_sessions/rollout-2026-07-01T00-00-00-{U}.jsonl.zst"), format!("{omp}.jsonl"), format!("/backup/2026_{U}.jsonl")] {
+        assert_eq!(of(&p), U, "{p}");
+    }
+    assert_eq!(of(&format!("/h/.claude/projects/-w/{U}/subagents/agent-a1.jsonl")), "a1", "not the one it works for, which its rows carry");
+    for p in [format!("{omp}/Task.jsonl"), "/h/.gemini/tmp/x/chats/session-1.jsonl".into(), "/h/.grokbot/sessions/a/chat.jsonl".into(), "/h/.claude/projects/-w/kept.jsonl".into()] {
+        assert_eq!(of(&p), "said", "{p}");
+    }
+    assert_eq!(of("/h/.claude/projects/-w/agent-5e6f7a8b.jsonl"), "", "an agent of an older Claude Code is no copy of the session it works for");
+    // without an id in the rows, the name stands for the session: of two tasks of one name, with the folder of theirs
+    let (a, b) = (format!("{omp}/Task.jsonl"), format!("{omp}/Task.jsonl").replace("0b867d73", "1b867d73"));
+    assert_ne!(key_of(whose(&a, "subagent"), ""), key_of(whose(&b, "subagent"), ""));
 }
 
 #[test]
@@ -87,15 +102,23 @@ fn usage_adds_ranks_and_survives_the_cache() {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     let mut m = MonthAgg::default();
-    m.usage.insert(("b".into(), "main".into()), a.clone());
+    let b = Key::Id("b".into());
+    m.usage.insert(b.clone(), a.clone());
     m.files.insert("/p".into(), Agg { n_rows: 1, sid: "a\tb\n\"".into(), ..Agg::default() });
     m.sids.insert("a\tb\n\"".into(), Named { first_ts: Some("2026".into()), last_ts: None, path: "/p".into() });
     let p = d.join("2026-07.tsv");
     save_cache(&p, "1\t2.3", "t@x", &m);
     let back = load_cache(&p, "1\t2.3", "t@x").expect("cache reads back");
-    assert_eq!(back.usage[&("b".to_string(), "main".to_string())], a);
+    assert_eq!(back.usage[&b], a);
     assert_eq!((back.files["/p"].n_rows, back.files["/p"].sid.as_str()), (1, "a\tb\n\""), "an id is text from a transcript");
     assert_eq!(back.sids, m.sids);
+    // a cache that lost its end, or a byte of a line, is none: the month is counted again
+    let whole = fs::read(&p).unwrap();
+    let cut = whole[..whole.len() - 1].iter().rposition(|&c| c == b'\n').unwrap() + 1;
+    fs::write(&p, &whole[..cut]).unwrap();
+    assert!(load_cache(&p, "1\t2.3", "t@x").is_none());
+    fs::write(&p, whole.iter().map(|&c| if c == b'2' { 0xff } else { c }).collect::<Vec<u8>>()).unwrap();
+    assert!(load_cache(&p, "1\t2.3", "t@x").is_none());
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -216,18 +239,22 @@ fn a_session_is_told_by_its_file_whatever_it_is_called() {
     let versions = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &["version"]);
     assert!(versions.iter().all(|v| v.is_empty()), "{versions:?}");
 
-    // a task's name used again: the rows of the first one are still a subagent's, not a session's of its own
-    let look: Vec<String> = omp(22, 1).iter().map(|l| l.replace("/w/22", "/w/21")).collect();
-    h.write(&format!("{top}/2026-12-01T01-00-00-000Z_{}/Review/Look.jsonl", id(1)), &look);
+    // a task's name used again: each of the two has its rows and its folder, also when the file is gone
+    let look = format!("{top}/2026-12-01T01-00-00-000Z_{}/Review/Look.jsonl", id(1));
+    h.write(&look, &omp(22, 1));
     h.index("out", "t@x", &[], &[]);
-    want.splice(8.., ["21|subagent|01|0|0|0|/w/21", "22|subagent|01|1|5|5|/w/21"]);
+    want.splice(8.., ["21|subagent|01|0|4|4|/w/21", "22|subagent|01|1|1|1|/w/22"]);
+    assert_eq!(told(&out), want);
+    fs::remove_file(h.path(&look)).unwrap();
+    h.index("out", "t@x", &[], &[]);
+    want[9] = "22|subagent|01|0|1|1|/w/22";
     assert_eq!(told(&out), want);
 }
 
 #[test]
 fn a_response_over_a_months_end_is_counted_once() {
     // what month_agg makes of one session: `rs` = (response id, tokens, model, is it on an edge day)
-    let k = ("b".to_string(), "main".to_string());
+    let k = Key::Id("b".into());
     let month = |rs: &[(&str, [i64; 4], Option<&str>, bool)]| {
         let mut m = MonthAgg::default();
         for (id, tok, model, edge) in rs {
@@ -249,12 +276,13 @@ fn a_response_over_a_months_end_is_counted_once() {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     let mut all = Usages::default();
-    for m in [&june, &july, &august] {
+    let back = [&june, &july, &august].map(|m| {
         save_cache(&d.join("m.tsv"), "1\t2.3", "t@x", m);
         let back = load_cache(&d.join("m.tsv"), "1\t2.3", "t@x").expect("cache reads back");
         assert_eq!(back.edges, m.edges, "an id with a tab, a quote and a line end survives the cache");
-        all.add(&back);
-    }
+        back
+    });
+    back.iter().for_each(|m| all.add(m, |k| k));
     let _ = fs::remove_dir_all(&d);
     assert_eq!(all.sum[&k], Usage { out: 10 + 9 + 1, inp: 1 + 3 + 1, cache_read: 100 + 1, cache_write: 5 + 1,
                                     models: BTreeMap::from([("opus".to_string(), 2), ("haiku".to_string(), 1)]) });
@@ -267,4 +295,94 @@ fn the_first_and_the_last_day_are_the_edge() {
                       ("2026-12-31T12:00:00.000+07:00", true), ("2026-12-30T12:00:00.000+07:00", false), ("", false), ("ไทย", false)] {
         assert_eq!(at_the_edge(t), want, "{t}");
     }
+}
+
+/// However a file is renamed, moved, mirrored or copied by hand, its session has one row, with the files that are on disk and all
+/// of its messages: what a new index says.
+#[test]
+fn a_session_has_one_row_wherever_its_files_go() {
+    let h = crate::carry::tests::Home::new("places");
+    let id = crate::carry::tests::uuid;
+    let claude = |n: u32, min: std::ops::Range<u32>| -> Vec<String> {
+        min.map(|i| format!(r#"{{"type":"user","sessionId":"{}","timestamp":"2026-12-02T02:{i:02}:00.000Z","cwd":"/w/{n}","message":{{"role":"user","content":"{n} {i}"}}}}"#, id(n)) + "\n").collect()
+    };
+    let omp = |n: u32| vec![format!(r#"{{"type":"session","version":3,"id":"{}","timestamp":"2026-12-01T01:00:00.000Z","cwd":"/w/{n}"}}"#, id(n)) + "\n",
+                            format!(r#"{{"type":"message","timestamp":"2026-12-01T02:00:00.000Z","message":{{"role":"user","content":"omp {n}"}}}}"#) + "\n"];
+    let told = |out: &Path| {
+        let cols = ["sid", "tier", "parent_sid", "copies", "size", "n_rows", "first_ts", "last_ts", "cwd"];
+        let mut v = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &cols);
+        v.iter_mut().for_each(|s| *s = s.replace("-0000-4000-8000-000000000000", "").replace("000000", "").replace("2026-12-02T02:", "").replace(":00.000Z", ""));
+        v.sort();
+        v
+    };
+    let step = |what: &str| {
+        let out = h.index("out", "t@x", &[], &[]);
+        let _ = fs::remove_dir_all(h.0.join("fresh"));
+        assert_eq!(told(&out), told(&h.index("fresh", "t@x", &[], &[])), "{what}");
+        told(&out).into_iter().map(|s| { let c: Vec<&str> = s.split('|').collect(); [&c[..4], &c[5..8]].concat().join("|") }).collect::<Vec<_>>()
+    };
+    let mv = |a: &str, b: &str| {
+        fs::create_dir_all(h.path(b).parent().unwrap()).unwrap();
+        fs::rename(h.path(a), h.path(b)).unwrap();
+    };
+    // two chats of one name; a chat; a session; a task of omp; two agents of an older Claude Code, whose session nobody saw
+    let (gemini, grok, session) = (".gemini/tmp/x/chats/session-a.jsonl", ".grokbot/sessions/a/chat.jsonl", format!(".claude/projects/-w/{}.jsonl", id(5)));
+    h.write("one/.thclaws/sessions/chat.jsonl", &claude(1, 0..2));
+    h.write("two/.thclaws/sessions/chat.jsonl", &claude(2, 0..3));
+    h.write(gemini, &claude(3, 0..2));
+    h.write(grok, &claude(4, 0..2));
+    h.write(&session, &claude(5, 0..2));
+    let task = |of: u32| format!(".omp/agent/sessions/-w/2026-12-01T01-00-00-000Z_{}/0-Task.jsonl", id(of));
+    h.write(&task(7), &omp(6));
+    h.write(".claude/projects/-w/agent-1e6f7a8b.jsonl", &claude(9, 3..5));
+    h.write(".claude/projects/-w/agent-5e6f7a8b.jsonl", &claude(9, 5..8));
+    let mut want = vec!["01|main||1|2|00|01", "02|main||1|3|00|02", "03|main||1|2|00|01", "04|main||1|2|00|01", "05|main||1|2|00|01",
+                        "06|subagent|07|1|1|2026-12-01T02:00|2026-12-01T02:00", "09|main||0|0|03|07"];
+    assert_eq!(step("as they were made"), want);
+    mv(gemini, ".gemini/tmp/x/chats/session-b.jsonl");
+    mv(grok, ".grokbot/sessions/b/chat.jsonl");
+    mv(&session, ".claude/projects/-w/kept-by-hand.jsonl");
+    assert_eq!(step("under another name"), want);
+    h.write("mirror/.grokbot/sessions/b/chat.jsonl", &claude(4, 0..2));
+    h.write(&task(8), &omp(6));
+    (want[3], want[5]) = ("04|main||2|2|00|01", "06|subagent|07|2|1|2026-12-01T02:00|2026-12-01T02:00");
+    assert_eq!(step("with a copy"), want);
+    fs::remove_file(h.path(".grokbot/sessions/b/chat.jsonl")).unwrap();
+    h.write("mirror/.grokbot/sessions/b/chat.jsonl", &claude(4, 0..4));
+    h.write(".claude/projects/-w/kept-by-hand.jsonl", &claude(5, 0..3));
+    // the name of a task again, while a mirror holds the first one
+    h.write(&format!("mirror/{}", task(7)), &omp(6));
+    h.write(&task(7), &omp(16));
+    want[3..].copy_from_slice(&["04|main||1|4|00|03", "05|main||1|3|00|02", "06|subagent|08|2|1|2026-12-01T02:00|2026-12-01T02:00", "09|main||0|0|03|07"]);
+    want.push("16|subagent|07|1|1|2026-12-01T02:00|2026-12-01T02:00");
+    assert_eq!(step("gone on"), want);
+}
+
+/// A session that only its subagents name: it began where the first of them did, and ran last with what the newest line of any of
+/// them says, whichever comes first by its path; its project is that of one that is still there.
+#[test]
+fn the_newest_of_its_subagents_says_how_a_session_ran_last() {
+    let h = crate::carry::tests::Home::new("newest");
+    let id = crate::carry::tests::uuid(1);
+    let agent = |home: &str, proj: &str, a: u32| format!("{home}/projects/{proj}/{id}/subagents/agent-a000000000000000{a}.jsonl");
+    let line = |min: u32, cwd: &str, version: &str| {
+        format!(r#"{{"type":"user","sessionId":"{id}","timestamp":"2026-12-01T02:{min:02}:00.000Z","cwd":"{cwd}","gitBranch":"b{min}","version":"{version}","message":{{"role":"user","content":"m{min}"}}}}"#) + "\n"
+    };
+    let (first, second) = ([line(2, "/w/b", "2.1.2"), line(9, "/w/b", "2.1.9")], [line(1, "/w/a", "2.1.1"), line(3, "/w/a", "2.1.3")]);
+    h.write(&agent(".claude", "-w", 1), &first);
+    h.write(&agent(".claude", "-w", 2), &second);
+    // a backup that comes before both by its path, and has less
+    h.write(&agent(".claude-backup", "-w", 1), &first[..1]);
+    let lone = |out: &Path| {
+        let cols = ["sid", "copies", "n_rows", "cwd", "branch", "version", "proj", "first_ts", "last_ts"];
+        let v = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &cols);
+        v.into_iter().find(|s| s.starts_with(&id)).unwrap()[id.len()..].replace("2026-12-01T02:", "").replace(":00.000Z", "")
+    };
+    let out = h.index("out", "t@x", &[], &[]);
+    assert_eq!(lone(&out), "|0|0|/w/a|b9|2.1.9|-w|01|09");
+    fs::rename(h.path(".claude/projects/-w"), h.path(".claude/projects/-new")).unwrap();
+    fs::remove_dir_all(h.path(".claude-backup")).unwrap();
+    h.index("out", "t@x", &[], &[]);
+    let fresh = h.index("fresh", "t@x", &[], &[]);
+    assert_eq!((lone(&out), lone(&fresh)), ("|0|0|/w/a|b9|2.1.9|-new|01|09".into(), "|0|0|/w/a|b9|2.1.9|-new|01|09".into()));
 }

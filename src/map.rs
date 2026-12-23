@@ -114,7 +114,7 @@ pub fn build(out: &Path, agent: &str) {
             homes[hi].2 += size.value(k) as u64;
             homes[hi].3 += rows.value(k);
             rows_of.insert(path.value(k).to_string(), rows.value(k));
-            let id = crate::meta::sid_of(base.value(k), tier.value(k), get(file_sid, k));
+            let id = crate::meta::sid_of(path.value(k), tier.value(k), get(file_sid, k));
             let v = sess_homes.entry(id.unwrap_or_else(|| base.value(k).to_string())).or_default();
             if !v.contains(&hi) {
                 v.push(hi);

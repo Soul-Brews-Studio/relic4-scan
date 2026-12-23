@@ -6,12 +6,12 @@
 //!                                            -> per session: distinct rows, text rows, text messages, first/last ts
 //!                        OUT/meta/cache/YYYY-MM.tsv, redone only when YYYY-MM.parquet changed (size or mtime)
 //!   whole (every run):   _state.tsv files + the month caches -> files.parquet (one row per file on disk)
-//!                        and the files that are gone         -> sessions.parquet (one row per file NAME, copies folded)
+//!                        and the files that are gone         -> sessions.parquet (one row per session, copies folded)
 //!
-//! A file that is gone has rows in the months still, so its session has its row still (#146): `copies` and `size` count the
-//! files on disk and are 0 when there is none; what the file said about the session is in _gone.tsv. A session that only the
-//! rows of other files name (those of its subagents) has a row as well (#156), and so has one whose file has a name or place
-//! that no agent gives it: every id a row carries is a session.
+//! Every id a row carries is a session, and has one row here. Its files are those with its id in their name, and those whose
+//! rows carry it when their name has none (`whose`). A file that is gone has rows in the months still, so its session has its
+//! row still (#146): `copies` and `size` count the files on disk and are 0 when there is none; what the file said about the
+//! session is in _gone.tsv. A session that only the rows of other files name (those of its subagents) has `n_rows` 0 (#156).
 //!
 //! It lives in OUT/meta/, not beside the months: `relic4 truth import --from-scan` reads every OUT/*.parquet as a month.
 //! One difference from meta.py: a session's counts include rows whose only source file has since been deleted
@@ -86,11 +86,15 @@ fn write_parquet(p: &Path, cols: Vec<(&str, ArrayRef)>) {
     fs::rename(tmp, p).unwrap();
 }
 
+/// A file on disk, or one that is gone, in a state it was left in.
 struct FileRow {
     path: String,
     home: String,
-    /// 1 on disk, 0 gone
-    copies: i64,
+    on_disk: bool,
+    /// the session it is of
+    key: Option<Key>,
+    /// how new it is, compared with its copies
+    age: (Option<i64>, i64),
     size: i64,
     lines: i64,
     last_ms: Option<i64>,
@@ -172,54 +176,56 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
         }
     }
     let gone = crate::state::load_gone(out);
-    // the state a file was left in when it was deleted or rewritten, and then the one it is in, as one: its lines of today
-    // say what the session is called, those that are gone only what no line says any more. A name that is not a session's (an
-    // omp task's) can come to hold another one, which has nothing from the first
-    let left_in = |p: &str| {
-        let of = |s: &FileState| Some(crate::engine::session_in_name(p)).filter(|id| !id.is_empty()).unwrap_or(&s.ctx.session).to_string();
-        match (gone.get(p), st.get(p)) {
-            (Some(a), Some(b)) if of(a) == of(b) => Some(crate::state::then(a.clone(), b.clone())),
-            (a, b) => b.or(a).cloned(),
-        }
-    };
-    let said = |p: &str| {
-        let mut m = left_in(p).map(|s| s.ctx.meta).unwrap_or_default();
-        m.drop_format_number();
-        m
-    };
-    // `s`: the state the file was left in, None when it was gone before _gone.tsv was kept: its rows say what they can
+    let left_at = |p: &str| gone.get(p).map(Vec::as_slice).unwrap_or_default();
+    // the state it was left in, when it was deleted or rewritten, that is of the session it is of now
+    let before = |p: &str, s: &FileState| left_at(p).iter().rposition(|g| g.is_one_with(s, p));
+    // `s`: the state the file is in, or was left in; None when it was gone before _gone.tsv was kept: its rows say what they can
     let row = |p: &str, s: Option<&FileState>, on_disk: bool| {
-        // a copy the ledger recognised was not read: its rows, and what it says about its session, are of the file it copies
+        let old = s.filter(|_| on_disk).and_then(|s| before(p, s)).map(|i| &left_at(p)[i]);
+        // the two as one: its lines of today say what the session is called, those that are gone only what no line says any more
+        let all = match (old, s) {
+            (Some(a), Some(b)) => Some(crate::state::then(a.clone(), b.clone())),
+            _ => s.cloned(),
+        };
+        // a copy the ledger recognised was not read: its rows are of the file it copies, and so is what it says of its session
+        // when an older version left nothing of that
         let copied = s.and_then(|s| s.copy_of.as_deref());
         let agg = per_file.get(p).or_else(|| per_file.get(copied?)).cloned().unwrap_or_default();
-        let engine = engine_of(p);
-        let proj = proj_of(p);
-        let sid = s.map(|s| &s.ctx.session).filter(|x| !x.is_empty()).unwrap_or(&agg.sid).clone();
+        let mut meta = all.as_ref().map(|s| s.ctx.meta.clone()).unwrap_or_default();
+        if let Some(of) = copied.filter(|_| meta == Default::default()) {
+            meta = st.get(of).or_else(|| left_at(of).last()).map(|s| s.ctx.meta.clone()).unwrap_or_default();
+        }
+        meta.drop_format_number();
+        // what the file says of its session; one that was emptied says it no more, its rows do
+        let sid = [s, old].into_iter().flatten().map(|s| s.ctx.session.as_str()).chain([agg.sid.as_str()]).find(|x| !x.is_empty()).unwrap_or("").to_string();
+        let (tier, engine, proj) = (tier_of(p), engine_of(p), proj_of(p));
+        // in a place that no agent gives a transcript, only one that holds messages is one
+        let key = key_of(whose(p, tier), &sid).filter(|_| tier != "other" || agg.n_rows > 0);
         FileRow {
-            path: p.to_string(), home: home_of(p), copies: on_disk as i64, size: s.filter(|_| on_disk).map_or(0, |s| s.size as i64),
-            lines: s.map_or(0, |s| s.ctx.lines),
-            // the newest line of any content it had: its rows are here
-            last_ms: left_in(p).and_then(|s| s.ctx.last_ms).max(per_file.get(p).and_then(|a| crate::engine::parse_iso(a.last_ts.as_deref()?))),
+            path: p.to_string(), home: home_of(p), on_disk, key, age: s.map(FileState::age).unwrap_or_default(),
+            size: s.map_or(0, |s| s.size as i64), lines: s.map_or(0, |s| s.ctx.lines), last_ms: all.and_then(|s| s.ctx.last_ms),
             file_sid: Some(sid).filter(|x| !x.is_empty()),
-            base: base_of(p).to_string(), tier: tier_of(p), engine, cat: cat_of(engine, proj.as_deref()), proj, parent_sid: parent_of(p),
-            meta: Some(said(p)).filter(|m| *m != Default::default()).or_else(|| Some(said(copied?))).unwrap_or_default(),
-            agg,
+            base: base_of(p).to_string(), tier, engine, cat: cat_of(engine, proj.as_deref()), proj, parent_sid: parent_of(p), agg, meta,
         }
     };
     let mut paths: Vec<&String> = st.keys().collect();
     paths.sort();
     let files: Vec<FileRow> = paths.iter().map(|p| row(p, st.get(*p), true)).collect();
-    // the files that are gone but have rows
-    let mut paths: Vec<&str> = per_file.keys().copied().filter(|p| !st.contains_key(*p)).collect();
-    paths.sort();
-    let left: Vec<FileRow> = paths.iter().map(|p| row(p, gone.get(*p), false)).collect();
+    // the files that are gone, once for each session that one held; and those that nothing is known of but their rows
+    let mut left: Vec<FileRow> = gone.iter().flat_map(|(p, of)| {
+        let now = st.get(p).and_then(|s| before(p, s));
+        of.iter().enumerate().filter(move |x| Some(x.0) != now).map(|(_, s)| row(p, Some(s), false)).collect::<Vec<_>>()
+    }).chain(per_file.keys().filter(|p| !st.contains_key(**p) && !gone.contains_key(**p)).map(|p| row(p, None, false))).collect();
+    left.sort_by(|a, b| a.path.cmp(&b.path));
+    // the newest line of any content a file had: its rows are here
+    let newest = |f: &FileRow| f.last_ms.max(per_file.get(f.path.as_str()).and_then(|a| crate::engine::parse_iso(a.last_ts.as_deref()?)));
     let mut fcols = vec![
         ("agent", utf8(files.iter().map(|_| Some(agent.to_string())))),
         ("path", utf8(files.iter().map(|f| Some(f.path.clone())))),
         ("home", utf8(files.iter().map(|f| Some(f.home.clone())))),
         ("size", i64s(files.iter().map(|f| Some(f.size)))),
         ("lines", i64s(files.iter().map(|f| Some(f.lines)))),
-        ("last_ms", i64s(files.iter().map(|f| f.last_ms))),
+        ("last_ms", i64s(files.iter().map(newest))),
         ("file_sid", utf8(files.iter().map(|f| f.file_sid.clone()))),
         ("base", utf8(files.iter().map(|f| Some(f.base.clone())))),
         ("tier", utf8(files.iter().map(|f| Some(f.tier.to_string())))),
@@ -237,9 +243,10 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     }
     write_parquet(&dir.join("files.parquet"), fcols);
 
-    // sessions: one row per file NAME (name_of) and tier, every copy folded; counts from the month aggregates
+    // sessions: one row for each, every copy folded; counts from the month aggregates
     struct Sess<'a> {
-        base: &'a str,
+        base: String,
+        tier: &'static str,
         engine: &'static str,
         last_ms: Option<i64>,
         copies: i64,
@@ -250,159 +257,171 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
         agg: Agg,
         months: BTreeSet<&'a str>,
         meta: crate::engine::SessMeta,
-        meta_ms: Option<i64>,
+        /// the first row of the copy that says where it began; "~", after every time, when none does
+        began: &'a str,
+        age: (Option<i64>, i64),
         usage: Usage,
     }
     impl<'a> Sess<'a> {
-        fn of(f: &'a FileRow) -> Sess<'a> {
+        fn of(base: &str, tier: &'static str, engine: &'static str) -> Sess<'a> {
             Sess {
-                base: &f.base, engine: f.engine, last_ms: None, copies: 0, size: 0, proj: None, file_sid: None, parent_sid: None,
-                agg: Agg::default(), months: BTreeSet::new(), meta: Default::default(), meta_ms: None, usage: Usage::default(),
+                base: base.into(), tier: if tier == "other" { "main" } else { tier }, engine, last_ms: None, copies: 0, size: 0, proj: None,
+                file_sid: None, parent_sid: None, agg: Agg::default(), months: BTreeSet::new(), meta: Default::default(), began: "~",
+                age: Default::default(), usage: Usage::default(),
             }
         }
-        /// One more copy of its file.
+        /// One more file of it. The copy that was written to last says what the session is called now, and the one that began
+        /// first where that was.
         fn add(&mut self, f: &'a FileRow) {
             self.last_ms = self.last_ms.max(f.last_ms);
-            self.copies += f.copies;
-            self.size = self.size.max(f.size);
+            if f.on_disk {
+                self.copies += 1;
+                self.size = self.size.max(f.size);
+            }
             self.proj = self.proj.or(f.proj.as_deref());
             self.file_sid = self.file_sid.or(f.file_sid.as_deref());
             self.parent_sid = self.parent_sid.or(f.parent_sid.as_deref());
-            self.hear(&f.meta, f.last_ms);
-        }
-        /// The copy that was written to last says what the session is called now; the first cwd of any copy is kept.
-        fn hear(&mut self, m: &crate::engine::SessMeta, ms: Option<i64>) {
             let mine = std::mem::take(&mut self.meta);
-            self.meta = crate::engine::SessMeta { title: String::new(), branch: String::new(), version: String::new(), ..mine.clone() };
-            let (older, newer) = if ms > self.meta_ms { (mine, m.clone()) } else { (m.clone(), mine) };
+            let at = f.agg.first_ts.as_deref().filter(|_| !f.meta.cwd.is_empty()).unwrap_or("~");
+            let first = if at < self.began { &f.meta } else { &mine };
+            self.meta = crate::engine::SessMeta { title: String::new(), branch: String::new(), version: String::new(), ..first.clone() };
+            self.began = self.began.min(at);
+            let (older, newer) = if f.age > self.age { (mine, f.meta.clone()) } else { (f.meta.clone(), mine) };
             self.meta.take(older);
             self.meta.take(newer);
-            self.meta_ms = self.meta_ms.max(ms);
+            self.age = self.age.max(f.age);
         }
     }
-    let mut ss: HashMap<(&str, &str), Sess> = HashMap::new();
-    for f in files.iter().chain(&left) {
-        ss.entry((name_of(&f.path, f.tier), f.tier)).or_insert_with(|| Sess::of(f)).add(f);
-    }
-    // a file that is gone and stands in no row, because another copy has the same messages, may have said more than that one
-    let mut unread: Vec<&String> = gone.keys().filter(|p| !st.contains_key(*p) && !per_file.contains_key(p.as_str())).collect();
-    unread.sort();
-    for p in unread {
-        let tier = tier_of(p);
-        if let Some(e) = ss.get_mut(&(name_of(p, tier), tier)) {
-            e.hear(&said(p), gone[p].ctx.last_ms);
+    // a file where the agent puts it tells of its session before one that someone copied or renamed, and one on disk before one
+    // that is gone
+    let mut of_sessions: Vec<&FileRow> = files.iter().chain(&left).filter(|f| f.key.is_some()).collect();
+    let rank = |f: &FileRow| ["main", "subagent", "workflow-agent", "other"].iter().position(|t| *t == f.tier);
+    of_sessions.sort_by_key(|f| (rank(f), !f.on_disk)); // stable: by path
+    let mut ss: HashMap<&Key, Sess> = HashMap::new();
+    // the rows without an id in a file whose others have one are of the same session
+    let mut named: HashMap<&str, &Key> = HashMap::new();
+    for f in of_sessions {
+        let k = f.key.as_ref().expect("a file of a session");
+        ss.entry(k).or_insert_with(|| Sess::of(&f.base, f.tier, f.engine)).add(f);
+        if let Of::Rows(name) = whose(&f.path, f.tier) {
+            named.entry(name).or_insert(k);
         }
     }
-    let mut usages = Usages::default();
+    let of = |k: &'_ Key| -> Option<&Key> { if let Key::File(name) = k { named.get(name.as_str()).copied() } else { None } };
+    // every id a row carries is a session here. The rows of a Claude subagent carry the id of the one it works for, and that one's
+    // own file may never have been seen: Claude Code deletes it after a time, but not the folder beside it (#156)
+    let mut said: BTreeMap<&str, (Named, BTreeSet<&str>)> = BTreeMap::new();
     for (m, a) in &aggs {
-        for ((base, tier), x) in &a.sessions {
-            if let Some(e) = ss.get_mut(&(base.as_str(), tier.as_str())) {
-                e.agg.add(x);
-                e.months.insert(m.as_str());
-            }
-        }
-        usages.add(a);
-    }
-    for (k, e) in ss.iter_mut() {
-        e.usage = usages.sum.remove(&(k.0.to_string(), k.1.to_string())).unwrap_or_default();
-    }
-    // every id a row carries is a session here
-    let mut others: Vec<(&str, Sess)> = ss.extract_if(|k, _| k.1 == "other").map(|(k, s)| (k.0, s)).collect();
-    let known: HashSet<String> = ss.iter().filter_map(|((_, tier), s)| sid_of(s.base, tier, s.file_sid)).collect();
-    // a file with a name or in a place that no agent gives it (a chat of Grok Bot, a copy someone named) is a session's when no
-    // other file is, and the copy with the most rows tells of it
-    others.sort_by(|a, b| b.1.agg.n_rows.cmp(&a.1.agg.n_rows).then(a.0.cmp(b.0)));
-    let mut odd: BTreeMap<String, Sess> = BTreeMap::new();
-    for (_, s) in others.into_iter().filter(|(_, s)| s.agg.n_rows > 0) {
-        let Some(id) = sid_of(s.base, "other", s.file_sid).filter(|id| !known.contains(id)) else { continue };
-        if let Some(e) = odd.get_mut(&id) {
-            e.copies += s.copies;
-            e.size = e.size.max(s.size);
-            e.last_ms = e.last_ms.max(s.last_ms);
-            e.hear(&s.meta, s.meta_ms);
-        } else {
-            odd.insert(id, s);
-        }
-    }
-    // the rows of a Claude subagent carry the id of the session it works for, and that one's own file may never have been seen:
-    // Claude Code deletes it after a time, but not the folder beside it (#156)
-    let mut lone: BTreeMap<&str, (Named, BTreeSet<&str>)> = BTreeMap::new();
-    for (m, a) in &aggs {
-        for (id, n) in a.sids.iter().filter(|x| !known.contains(x.0) && !odd.contains_key(x.0)) {
-            let e = lone.entry(id).or_default();
+        for (id, n) in &a.sids {
+            let e = said.entry(id).or_default();
             e.0.add(id, &n.path, n.first_ts.as_deref(), n.last_ts.as_deref());
             e.1.insert(m);
         }
     }
-    let bases: Vec<String> = lone.keys().map(|id| format!("{id}.jsonl")).collect();
-    let by_path: HashMap<&str, &FileRow> = if lone.is_empty() { HashMap::new() } else { left.iter().chain(&files).map(|f| (f.path.as_str(), f)).collect() };
-    let named = lone.iter().zip(&bases).filter_map(|((id, (n, months)), base)| {
-        // where it ran and with which version, a file of its rows says; what it was called, none does
-        let f = by_path.get(n.path.as_str())?;
-        // the rows of an omp subagent carry its own id: its file holds another one's transcript now
-        let task = f.tier == "subagent" && f.engine != "claude";
-        let meta = crate::engine::SessMeta { cwd: f.meta.cwd.clone(), branch: f.meta.branch.clone(), version: f.meta.version.clone(), ..Default::default() };
-        Some((base.as_str(), if task { "subagent" } else { "main" }, Sess {
-            base, engine: f.engine, last_ms: n.last_ts.as_deref().and_then(crate::engine::parse_iso), copies: 0, size: 0, proj: f.proj.as_deref(),
-            file_sid: Some(id), parent_sid: f.parent_sid.as_deref().filter(|_| task), agg: Agg { first_ts: n.first_ts.clone(), last_ts: n.last_ts.clone(), ..Default::default() },
-            months: months.clone(), meta, meta_ms: None, usage: Usage::default(),
-        }))
+    let ids: Vec<(Key, &(Named, BTreeSet<&str>))> = said.iter().map(|(id, n)| (Key::Id(id.to_string()), n)).collect();
+    let mut by_path: HashMap<&str, &FileRow> = HashMap::new();
+    // the files at work for a session: their rows carry its id, and they are not its own. Those on disk first
+    let mut at_work: HashMap<&str, Vec<&FileRow>> = HashMap::new();
+    for f in files.iter().chain(&left) {
+        by_path.entry(&f.path).or_insert(f);
+        if let Some(id) = f.file_sid.as_deref().filter(|id| !matches!(&f.key, Some(Key::Id(own)) if own == id)) {
+            at_work.entry(id).or_default().push(f);
+        }
+    }
+    let others = |k: &Key, n: &Named| match k {
+        Key::Id(id) if at_work.contains_key(id.as_str()) => at_work[id.as_str()].clone(),
+        _ => by_path.get(n.path.as_str()).copied().into_iter().collect(),
+    };
+    for (k, (n, _)) in &ids {
+        let (Key::Id(id), false, Some(f)) = (k, ss.contains_key(k), others(k, n).first().copied()) else { continue };
+        // of rows in a file that holds another session now, and nothing was kept of the first
+        let task = matches!(whose(&f.path, f.tier), Of::Rows(_)) && f.tier != "main" && f.tier != "other";
+        let mut s = Sess::of(&format!("{id}.jsonl"), if task { f.tier } else { "main" }, f.engine);
+        (s.proj, s.file_sid, s.parent_sid) = (f.proj.as_deref(), Some(id.as_str()), f.parent_sid.as_deref().filter(|_| task));
+        ss.insert(k, s);
+    }
+    let mut usages = Usages::default();
+    for (m, a) in &aggs {
+        for (k, x) in &a.sessions {
+            if let Some(e) = ss.get_mut(of(k).unwrap_or(k)) {
+                e.agg.add(x);
+                e.months.insert(m.as_str());
+            }
+        }
+        usages.add(a, |k| of(k).unwrap_or(k));
+    }
+    for (k, e) in ss.iter_mut() {
+        e.usage = usages.sum.remove(*k).unwrap_or_default();
+        e.last_ms = e.last_ms.max(e.agg.last_ts.as_deref().and_then(crate::engine::parse_iso));
+    }
+    // when a session without a message of its own was, the rows of others say; and what its file does not say, theirs does: where it
+    // began and with which version it ran last. What it was called, none does
+    for (k, (n, months)) in &ids {
+        let Some(s) = ss.get_mut(k).filter(|s| s.agg.n_rows == 0) else { continue };
+        (s.agg.first_ts, s.agg.last_ts, s.months) = (n.first_ts.clone(), n.last_ts.clone(), months.clone());
+        s.last_ms = s.last_ms.max(n.last_ts.as_deref().and_then(crate::engine::parse_iso));
+        let mut by = others(k, n);
+        by.retain(|f| !matches!(whose(&f.path, f.tier), Of::Rows(_)));
+        by.sort_by_key(|f| (f.agg.first_ts.is_none(), &f.agg.first_ts));
+        let mut all = Sess::of("", "", "");
+        by.into_iter().for_each(|f| all.add(f));
+        let m = all.meta.beyond(&s.meta, false);
+        s.meta.take(crate::engine::SessMeta { cwd: m.cwd, branch: m.branch, version: m.version, ..Default::default() });
+    }
+    // a file that is gone and gave no row, of a session that no row names, is nothing to look for
+    ss.retain(|k, s| s.copies > 0 || s.agg.n_rows > 0 || matches!(k, Key::Id(id) if said.contains_key(id.as_str())));
+    let mut rows: Vec<(&Key, Sess)> = ss.into_iter().collect();
+    rows.sort_by(|(k, a), (l, b)| {
+        let (x, y) = (&a.agg.first_ts, &b.agg.first_ts);
+        (x.is_none(), x, &a.base, k).cmp(&(y.is_none(), y, &b.base, l))
     });
-    let mut all: Vec<(&str, &str, Sess)> = named.chain(odd.into_values().map(|s| (s.base, "main", s))).chain(ss.into_iter().map(|(k, s)| (k.0, k.1, s))).collect();
-    all.sort_by(|a, b| {
-        let (x, y) = (&a.2.agg.first_ts, &b.2.agg.first_ts);
-        (x.is_none(), x, a.0).cmp(&(y.is_none(), y, b.0)).then(a.1.cmp(b.1))
-    });
-    let rows: Vec<(&str, &str, &Sess)> = all.iter().map(|(_, tier, s)| (s.base, *tier, s)).collect();
-    let ranked: Vec<(Vec<String>, Vec<i64>)> = rows.iter().map(|r| r.2.usage.ranked()).collect();
-    let cats: Vec<String> = rows.iter().map(|(_, _, s)| cat_of(s.engine, s.proj)).collect();
+    let ranked: Vec<(Vec<String>, Vec<i64>)> = rows.iter().map(|r| r.1.usage.ranked()).collect();
+    let cats: Vec<String> = rows.iter().map(|(_, s)| cat_of(s.engine, s.proj)).collect();
     let mut scols = vec![
-        ("base", utf8(rows.iter().map(|r| Some(r.0.to_string())))),
-        ("tier", utf8(rows.iter().map(|r| Some(r.1.to_string())))),
-        ("sid", utf8(rows.iter().map(|(base, tier, s)| sid_of(base, tier, s.file_sid)))),
-        ("parent_sid", utf8(rows.iter().map(|(_, tier, s)| {
-            s.parent_sid.or(if *tier != "main" { s.file_sid } else { None }).map(str::to_string)
-        }))),
-        ("engine", utf8(rows.iter().map(|r| Some(r.2.engine.to_string())))),
-        ("proj", utf8(rows.iter().map(|r| r.2.proj.map(str::to_string)))),
+        ("base", utf8(rows.iter().map(|r| Some(r.1.base.clone())))),
+        ("tier", utf8(rows.iter().map(|r| Some(r.1.tier.to_string())))),
+        ("sid", utf8(rows.iter().map(|r| if let Key::Id(id) = r.0 { Some(id.clone()) } else { None }))),
+        ("parent_sid", utf8(rows.iter().map(|(_, s)| s.parent_sid.or(if s.tier != "main" { s.file_sid } else { None }).map(str::to_string)))),
+        ("engine", utf8(rows.iter().map(|r| Some(r.1.engine.to_string())))),
+        ("proj", utf8(rows.iter().map(|r| r.1.proj.map(str::to_string)))),
         ("cat", utf8(cats.iter().map(|c| Some(c.clone())))),
         ("probe", Arc::new(cats.iter().map(|c| Some(c == "probe (automated)")).collect::<BooleanArray>())),
-        ("first_ts", utf8(rows.iter().map(|r| r.2.agg.first_ts.clone()))),
-        ("last_ts", utf8(rows.iter().map(|r| r.2.agg.last_ts.clone()))),
-        ("last_ms", i64s(rows.iter().map(|r| r.2.last_ms))),
-        ("copies", i64s(rows.iter().map(|r| Some(r.2.copies)))),
+        ("first_ts", utf8(rows.iter().map(|r| r.1.agg.first_ts.clone()))),
+        ("last_ts", utf8(rows.iter().map(|r| r.1.agg.last_ts.clone()))),
+        ("last_ms", i64s(rows.iter().map(|r| r.1.last_ms))),
+        ("copies", i64s(rows.iter().map(|r| Some(r.1.copies)))),
         ("machines", i64s(rows.iter().map(|_| Some(1)))),
         ("agents", lists(rows.iter().map(|_| vec![agent.to_string()]))),
-        ("size", i64s(rows.iter().map(|r| Some(r.2.size)))),
-        ("n_rows", i64s(rows.iter().map(|r| Some(r.2.agg.n_rows)))),
-        ("text_rows", i64s(rows.iter().map(|r| Some(r.2.agg.text_rows)))),
-        ("text_msgs", i64s(rows.iter().map(|r| Some(r.2.agg.text_msgs)))),
-        ("months", lists(rows.iter().map(|r| r.2.months.iter().map(|m| m.to_string()).collect()))),
-        ("cwd", utf8(rows.iter().map(|r| Some(r.2.meta.cwd.clone()).filter(|x| !x.is_empty())))),
-        ("title", utf8(rows.iter().map(|r| Some(r.2.meta.title.clone()).filter(|x| !x.is_empty())))),
-        ("branch", utf8(rows.iter().map(|r| Some(r.2.meta.branch.clone()).filter(|x| !x.is_empty())))),
-        ("version", utf8(rows.iter().map(|r| Some(r.2.meta.version.clone()).filter(|x| !x.is_empty())))),
-        ("via", utf8(rows.iter().map(|r| Some(r.2.meta.via.clone()).filter(|x| !x.is_empty())))),
-        ("chat", utf8(rows.iter().map(|r| Some(r.2.meta.chat.clone()).filter(|x| !x.is_empty())))),
-        ("from_user", utf8(rows.iter().map(|r| Some(r.2.meta.from_user.clone()).filter(|x| !x.is_empty())))),
+        ("size", i64s(rows.iter().map(|r| Some(r.1.size)))),
+        ("n_rows", i64s(rows.iter().map(|r| Some(r.1.agg.n_rows)))),
+        ("text_rows", i64s(rows.iter().map(|r| Some(r.1.agg.text_rows)))),
+        ("text_msgs", i64s(rows.iter().map(|r| Some(r.1.agg.text_msgs)))),
+        ("months", lists(rows.iter().map(|r| r.1.months.iter().map(|m| m.to_string()).collect()))),
+        ("cwd", utf8(rows.iter().map(|r| Some(r.1.meta.cwd.clone()).filter(|x| !x.is_empty())))),
+        ("title", utf8(rows.iter().map(|r| Some(r.1.meta.title.clone()).filter(|x| !x.is_empty())))),
+        ("branch", utf8(rows.iter().map(|r| Some(r.1.meta.branch.clone()).filter(|x| !x.is_empty())))),
+        ("version", utf8(rows.iter().map(|r| Some(r.1.meta.version.clone()).filter(|x| !x.is_empty())))),
+        ("via", utf8(rows.iter().map(|r| Some(r.1.meta.via.clone()).filter(|x| !x.is_empty())))),
+        ("chat", utf8(rows.iter().map(|r| Some(r.1.meta.chat.clone()).filter(|x| !x.is_empty())))),
+        ("from_user", utf8(rows.iter().map(|r| Some(r.1.meta.from_user.clone()).filter(|x| !x.is_empty())))),
         // the models that answered (most answers first) and their answer counts; tokens summed over the session's API
         // responses, each once (NULL-free: 0 when the transcript records none)
         ("models", lists(ranked.iter().map(|r| r.0.clone()))),
         ("model_msgs", int_lists(ranked.iter().map(|r| r.1.clone()))),
-        ("in_tokens", i64s(rows.iter().map(|r| Some(r.2.usage.inp)))),
-        ("out_tokens", i64s(rows.iter().map(|r| Some(r.2.usage.out)))),
-        ("cache_read_tokens", i64s(rows.iter().map(|r| Some(r.2.usage.cache_read)))),
-        ("cache_write_tokens", i64s(rows.iter().map(|r| Some(r.2.usage.cache_write)))),
+        ("in_tokens", i64s(rows.iter().map(|r| Some(r.1.usage.inp)))),
+        ("out_tokens", i64s(rows.iter().map(|r| Some(r.1.usage.out)))),
+        ("cache_read_tokens", i64s(rows.iter().map(|r| Some(r.1.usage.cache_read)))),
+        ("cache_write_tokens", i64s(rows.iter().map(|r| Some(r.1.usage.cache_write)))),
     ];
     for (j, n) in TYPES.iter().enumerate() {
-        scols.push((n, i64s(rows.iter().map(|r| Some(r.2.agg.by[j])))));
+        scols.push((n, i64s(rows.iter().map(|r| Some(r.1.agg.by[j])))));
     }
     write_parquet(&dir.join("sessions.parquet"), scols);
     let probe = cats.iter().filter(|c| *c == "probe (automated)").count();
     eprintln!("meta: {} months ({} re-aggregated) in {:.1}s · {} files · {} sessions ({} probe, {} with no file on disk) · {:.1}s -> {}/meta/",
-              months.len(), redone.load(Ordering::Relaxed), t_months, files.len(), rows.len(), probe, rows.iter().filter(|r| r.2.copies == 0).count(),
+              months.len(), redone.load(Ordering::Relaxed), t_months, files.len(), rows.len(), probe, rows.iter().filter(|r| r.1.copies == 0).count(),
               t0.elapsed().as_secs_f64(), out.display());
-    Summary { files: files.len() as i64, sessions: rows.len() as i64, rows: rows.iter().map(|r| r.2.agg.n_rows).sum() }
+    Summary { files: files.len() as i64, sessions: rows.len() as i64, rows: rows.iter().map(|r| r.1.agg.n_rows).sum() }
 }
 
 /// OUT/meta/jsonl.parquet: every .jsonl the scan saw, one row each. place = home (an agent home; parsed into the

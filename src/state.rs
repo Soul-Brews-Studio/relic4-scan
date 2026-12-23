@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -29,13 +29,34 @@ pub struct FileState {
     pub ctx: Ctx,
     pub prefix_len: u64,
     pub prefix_hash: i64,
-    /// of the last bytes before ctx.offset, as many as the prefix; None in a state from before v26.12.24
+    /// of the last bytes before ctx.offset, as many as the prefix; None in a state that an older version left
     pub tail_hash: Option<i64>,
     /// a copy the ledger recognised (same lines as a version read elsewhere): that file's path; its rows are there
     pub copy_of: Option<String>,
 }
 
+/// The states of files that are gone, by path; the newest last. A name that is not a session's (an omp task's, a chat's) can
+/// come to hold another one, so a path has one state for each session it has held.
+pub type Gone = HashMap<String, Vec<FileState>>;
+
 impl FileState {
+    /// The session of a file left in this state: the one in its name, if that has one. "" when nothing says it.
+    pub fn session_of<'a>(&'a self, path: &'a str) -> &'a str {
+        Some(crate::engine::session_in_name(path)).filter(|id| !id.is_empty()).unwrap_or(&self.ctx.session)
+    }
+    /// Two states of the file at `path` are of one session, as far as they say: one that was emptied says nothing.
+    pub fn is_one_with(&self, o: &FileState, path: &str) -> bool {
+        let (a, b) = (self.session_of(path), o.session_of(path));
+        a == b || a.is_empty() || b.is_empty()
+    }
+    /// Does this state say of the session all that `o` says?
+    fn covers(&self, o: &FileState) -> bool {
+        self.ctx.session == o.ctx.session && self.ctx.last_ms >= o.ctx.last_ms && both(o.clone(), self.clone()).ctx.meta == self.ctx.meta
+    }
+    /// How new a file is, compared with other copies of it.
+    pub fn age(&self) -> (Option<i64>, i64) {
+        (self.ctx.last_ms, self.ctx.lines)
+    }
     /// The state of a file that has been read, or recognised, up to ctx.offset.
     pub fn of(path: &str, (dev, ino, size): (u64, u64, u64), ctx: Ctx, copy_of: Option<String>) -> FileState {
         let (f, n) = (fs::File::open(path).ok(), ctx.offset.min(PREFIX));
@@ -56,25 +77,48 @@ impl FileState {
 }
 
 /// Two states a file was left in as one: `b`, the later one, with what only `a` says of the session. The first folder stays
-/// (where the session began); the title, branch and version are the newest there are.
+/// (where the session began), and with it the first line; the title, branch and version are the newest there are. It says more
+/// than either file did, so it is no other file's copy.
 pub fn then(a: FileState, mut b: FileState) -> FileState {
     let mut m = a.ctx.meta;
+    if !m.cwd.is_empty() {
+        b.ctx.first = a.ctx.first;
+    }
+    if b.ctx.session.is_empty() {
+        b.ctx.session = a.ctx.session; // it was emptied
+    }
     m.take(b.ctx.meta);
     b.ctx.meta = m;
     b.ctx.last_ms = b.ctx.last_ms.max(a.ctx.last_ms);
+    b.copy_of = None;
     b
 }
 
 /// The same for states of two indexes, where only what they say themselves tells which is the later one: it goes on longer.
 pub fn both(a: FileState, b: FileState) -> FileState {
-    let end = |s: &FileState| (s.ctx.last_ms, s.ctx.lines);
-    if end(&a) > end(&b) { then(b, a) } else { then(a, b) }
+    if a.age() > b.age() { then(b, a) } else { then(a, b) }
+}
+
+/// Add a state to those of its path: into the one of its session, or beside those of others.
+pub fn put(gone: &mut Gone, path: &str, s: FileState, fold: fn(FileState, FileState) -> FileState) {
+    let of = gone.entry(path.to_string()).or_default();
+    let s = match of.iter().rposition(|a| a.is_one_with(&s, path)) {
+        Some(i) => fold(of.remove(i), s),
+        None => s,
+    };
+    of.push(s);
 }
 
 /// No file has this path any more. One that may not be looked at is not gone, only closed to us.
 pub fn is_gone(path: &str) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     fs::metadata(path).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+}
+
+/// Does the file have a whole line from this byte on?
+pub fn has_more(path: &str, from: u64) -> bool {
+    let (Ok(mut f), mut line) = (fs::File::open(path), vec![]) else { return false };
+    f.seek(SeekFrom::Start(from)).is_ok() && BufReader::new(f).read_until(b'\n', &mut line).is_ok() && line.ends_with(b"\n")
 }
 
 fn hash_at(f: &fs::File, at: u64, len: u64) -> Option<i64> {
@@ -84,26 +128,50 @@ fn hash_at(f: &fs::File, at: u64, len: u64) -> Option<i64> {
 }
 
 pub fn load(out: &Path) -> HashMap<String, FileState> {
-    read(&out.join("_state.tsv"))
+    read(&out.join("_state.tsv")).into_iter().collect()
 }
 
 /// out/_gone.tsv, in the same columns: the last state of every file that some run found deleted or rewritten. What it said
-/// about its session (folder, title, branch, version) is in no row of the months, so it is kept here. A path can be in both.
-pub fn load_gone(out: &Path) -> HashMap<String, FileState> {
-    read(&out.join("_gone.tsv"))
+/// about its session (folder, title, branch, version) is in no row of the months, so it is kept here. A path can be in both, and
+/// here once for each session it has held.
+pub fn load_gone(out: &Path) -> Gone {
+    let mut m = Gone::new();
+    read(&out.join("_gone.tsv")).into_iter().for_each(|(p, s)| m.entry(p).or_default().push(s));
+    m
 }
 
-fn read(p: &Path) -> HashMap<String, FileState> {
-    let mut m = HashMap::new();
+/// The state files that are there and cannot be opened, and why.
+pub fn unreadable(out: &Path) -> impl Iterator<Item = (std::path::PathBuf, std::io::Error)> {
+    ["_state.tsv", "_gone.tsv"].map(|n| out.join(n)).into_iter()
+        .filter_map(|p| Some(p.clone()).zip(fs::File::open(p).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound)))
+}
+
+/// Before a run writes: such a file would be written anew from nothing, so it is kept under another name.
+pub fn keep_unreadable(out: &Path) {
+    for (p, why) in unreadable(out) {
+        let bad = std::path::PathBuf::from(format!("{}.bad", p.display()));
+        eprintln!("run: {} cannot be read: {why}. {}", p.display(), match fs::rename(&p, &bad) {
+            Ok(()) => format!("It is now {}, and a new one is made", bad.display()),
+            Err(e) => format!("It cannot be moved away either: {e}"),
+        });
+    }
+}
+
+/// The files of a state file, in its order. A line that is damaged is left out, and the others hold.
+fn read(p: &Path) -> Vec<(String, FileState)> {
+    let mut m = vec![];
     let Ok(f) = fs::File::open(p) else { return m };
-    for line in BufReader::new(f).lines().skip(1).map_while(Result::ok) {
-        let c: Vec<&str> = line.split('\t').collect();
-        if c.len() < 10 {
+    let (mut r, mut buf, mut n, mut damaged) = (BufReader::with_capacity(1 << 20, f), vec![], 0, 0);
+    while { buf.clear(); r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) } {
+        n += 1;
+        let c: Vec<&str> = std::str::from_utf8(&buf).unwrap_or("").trim_end_matches(['\n', '\r']).split('\t').collect();
+        if n == 1 || c.len() < 10 {
+            damaged += u64::from(n > 1);
             continue;
         }
         let num = |i: usize| c[i].parse::<i64>().unwrap_or(0);
         // columns 10-12 (first, chain, copy_of) came with the ledger; an older state has none and is seeded once
-        m.insert(c[0].to_string(), FileState {
+        m.push((c[0].to_string(), FileState {
             dev: num(1) as u64, ino: num(2) as u64, size: num(3) as u64,
             ctx: Ctx { offset: num(4) as u64, lines: num(5), session: c[6].to_string(), last_ms: c[7].parse().ok(),
                        first: c.get(10).and_then(|x| x.parse().ok()).unwrap_or(0),
@@ -116,51 +184,52 @@ fn read(p: &Path) -> HashMap<String, FileState> {
                            from_user: c.get(20).map(|x| x.to_string()).unwrap_or_default() } },
             prefix_len: num(8) as u64, prefix_hash: num(9), tail_hash: c.get(21).and_then(|x| x.parse().ok()),
             copy_of: c.get(12).filter(|x| !x.is_empty()).map(|x| x.to_string()),
-        });
+        }));
+    }
+    if damaged > 0 {
+        eprintln!("{} has {damaged} damaged line{}: left out", p.display(), if damaged == 1 { "" } else { "s" });
     }
     m
 }
 
-/// The state is written LAST: a crash re-reads, h folds it.
+/// After the month files: a run that dies between them and this reads the same lines again, and they fold by their hash.
 pub fn save(out: &Path, m: &HashMap<String, FileState>) {
-    write(out, "_state.tsv", m);
+    write(out, "_state.tsv", m.iter().collect());
 }
 
-/// Without the copies the ledger recognised whose original is known, in one of these states or in `left` itself: the rows of
-/// such a copy, and all it said, are that file's.
-pub fn drop_copies(left: &mut HashMap<String, FileState>, states: &[&HashMap<String, FileState>]) {
-    let copies: Vec<String> = left.iter().filter(|(_, s)| {
-        s.copy_of.as_ref().is_some_and(|o| left.contains_key(o) || states.iter().any(|m| m.contains_key(o)))
-    }).map(|(p, _)| p.clone()).collect();
-    copies.iter().for_each(|p| { left.remove(p); });
+/// Without the copies the ledger recognised whose original, in `st`, in `gone` or in `left` itself, says all that they say: their
+/// rows are that file's.
+pub fn drop_copies(left: &mut Gone, gone: &Gone, st: &HashMap<String, FileState>) {
+    let known = |s: &FileState| s.copy_of.as_ref().is_some_and(|o| {
+        [gone.get(o), left.get(o)].into_iter().flatten().flatten().chain(st.get(o)).any(|x| x.covers(s))
+    });
+    let copies: Vec<(String, usize)> = left.iter().flat_map(|(p, of)| of.iter().enumerate().filter(|x| known(x.1)).map(|x| (p.clone(), x.0))).collect();
+    for (p, i) in copies.into_iter().rev() {
+        left.get_mut(&p).expect("a file of these").remove(i);
+    }
+    left.retain(|_, of| !of.is_empty());
 }
 
 /// These files are gone, or their content is; `st` has the others. A file can go twice, and the second time say less than the
 /// first: nothing that is known of it is forgotten. `fold`: how the state it was left in before and this one become one.
-pub fn keep_gone(out: &Path, mut left: HashMap<String, FileState>, st: &HashMap<String, FileState>, fold: fn(FileState, FileState) -> FileState) {
+pub fn keep_gone(out: &Path, mut left: Gone, st: &HashMap<String, FileState>, fold: fn(FileState, FileState) -> FileState) {
     let mut gone = load_gone(out);
-    drop_copies(&mut left, &[&gone, st]);
+    drop_copies(&mut left, &gone, st);
     if left.is_empty() {
         return;
     }
-    for (p, s) in left {
-        let s = match gone.remove(&p) {
-            Some(before) => fold(before, s),
-            None => s,
-        };
-        gone.insert(p, s);
+    for (p, of) in left {
+        of.into_iter().for_each(|s| put(&mut gone, &p, s, fold));
     }
-    write(out, "_gone.tsv", &gone);
+    write(out, "_gone.tsv", gone.iter().flat_map(|(p, of)| of.iter().map(move |s| (p, s))).collect());
 }
 
-fn write(out: &Path, name: &str, m: &HashMap<String, FileState>) {
-    let tmp = out.join(format!("{name}.part"));
-    let mut w = std::io::BufWriter::new(fs::File::create(&tmp).unwrap());
+fn write(out: &Path, name: &str, mut files: Vec<(&String, &FileState)>) {
+    let tmp = crate::parse::Scratch(out.join(format!("{name}.part")));
+    let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap());
     writeln!(w, "path\tdev\tino\tsize\toffset\tlines\tsession\tlast_ms\tprefix_len\tprefix_hash\tfirst\tchain\tcopy_of\tmodel\tcwd\ttitle\tbranch\tversion\tvia\tchat\tfrom_user\ttail_hash").unwrap();
-    let mut keys: Vec<&String> = m.keys().collect();
-    keys.sort();
-    for k in keys {
-        let s = &m[k];
+    files.sort_by_key(|x| x.0); // stable: the states of one path stay in their order
+    for (k, s) in files {
         writeln!(w, "{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", s.dev, s.ino, s.size, s.ctx.offset, s.ctx.lines,
                  s.ctx.session, s.ctx.last_ms.map(|x| x.to_string()).unwrap_or_default(), s.prefix_len, s.prefix_hash, s.ctx.first,
                  crate::ledger::hex(&s.ctx.chain), s.copy_of.as_deref().unwrap_or(""), s.ctx.model,
@@ -169,7 +238,7 @@ fn write(out: &Path, name: &str, m: &HashMap<String, FileState>) {
     }
     // on disk before the rename, so a power cut can never leave a state that points past what was written
     w.into_inner().unwrap().sync_all().unwrap();
-    fs::rename(tmp, out.join(name)).unwrap();
+    fs::rename(&tmp.0, out.join(name)).unwrap();
 }
 
 /// A value for a state column: tab and line breaks become spaces (a title can hold any text).

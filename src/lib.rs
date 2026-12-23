@@ -157,7 +157,7 @@ pub fn default_agent() -> String {
 
 /// The names in the rows of an index, the one that most of its months have first, and of two that are as many the earlier
 /// month's. More than one: a release before v26.12.23 took the name of the day for the months it wrote. None: it has no rows yet.
-fn agents_of(out: &std::path::Path) -> Vec<String> {
+pub(crate) fn agents_of(out: &std::path::Path) -> Vec<String> {
     use arrow::array::{Array, ListArray, StringArray};
     let mut months: Vec<_> = std::fs::read_dir(out).into_iter().flatten().flatten().filter(|e| meta::month_of(&e.file_name().to_string_lossy()).is_some())
         .map(|e| e.path()).collect();

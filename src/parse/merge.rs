@@ -316,12 +316,15 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
     }
 }
 
-/// This run's raw rows of a month.
-fn read_parts(parts_dir: &Path, month: &str, mut each: impl FnMut(&RecordBatch)) {
+/// The part with rows that the month has already: as an older index read them, for what only it still knows (carry.rs).
+pub(crate) const LENT: &str = "lent.arrow";
+
+/// This run's raw rows of a month; with each batch, whether it is of the part LENT.
+fn read_parts(parts_dir: &Path, month: &str, mut each: impl FnMut(&RecordBatch, bool)) {
     if let Ok(rd) = fs::read_dir(parts_dir.join(month)) {
         for e in rd.flatten() {
             for b in FileReader::try_new(fs::File::open(e.path()).unwrap(), None).unwrap() {
-                each(&b.unwrap());
+                each(&b.unwrap(), e.file_name() == LENT);
             }
         }
     }
@@ -351,7 +354,8 @@ struct Folded {
 }
 
 impl Rows {
-    fn add(&mut self, b: &RecordBatch) {
+    /// `lent`: a row that is here already keeps what it says. It takes the files, and the session when the lowest is one of them.
+    fn add(&mut self, b: &RecordBatch, lent: bool) {
         let Rows { cands, at, srcs, tokens, read } = self;
         cands_from(b, srcs, &mut |mut c, tok| {
             *read += 1;
@@ -366,7 +370,9 @@ impl Rows {
             match at.entry((c.s.clone(), c.h, c.idx)) {
                 Entry::Occupied(o) => {
                     let stays = &mut cands[*o.get()];
-                    if c.first < stays.first {
+                    if lent && !c.from.is_empty() && c.first < stays.first {
+                        (stays.first, stays.sid) = (c.first.clone(), c.sid.clone());
+                    } else if !lent && c.first < stays.first {
                         std::mem::swap(stays, &mut c);
                     }
                     stays.from.append(&mut c.from);
@@ -538,11 +544,11 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     let existing = out.join(format!("{month}.parquet"));
     if existing.exists() {
         for b in month_reader(&existing).with_batch_size(READ_ROWS).build().unwrap() {
-            rows.add(&b.unwrap_or_else(|e| unreadable(&existing, &e)));
+            rows.add(&b.unwrap_or_else(|e| unreadable(&existing, &e)), false);
         }
     }
     let had = rows.read;
-    read_parts(parts_dir, month, |b| rows.add(b));
+    read_parts(parts_dir, month, |b, lent| rows.add(b, lent));
     let copies = rows.read - had;
     let f = rows.fold();
     let schema = month_schema();
@@ -632,7 +638,7 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
     }
     // what the new rows can touch
     let (mut copies, mut hs, mut asked, mut days) = (0, HashSet::new(), HashSet::new(), BTreeSet::new());
-    read_parts(parts_dir, month, |b| cands_from(b, &mut Sources::default(), &mut |c, _| {
+    read_parts(parts_dir, month, |b, _| cands_from(b, &mut Sources::default(), &mut |c, _| {
         copies += 1;
         hs.insert(c.h);
         days.insert(day_of(&c).map(str::to_string));
@@ -648,11 +654,11 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         if !decode.is_empty() {
             let r = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).ok()?.with_batch_size(READ_ROWS).with_row_groups(decode).build().ok()?;
             for b in r {
-                rows.add(&b.ok()?);
+                rows.add(&b.ok()?, false);
             }
         }
         let had: Vec<(Option<String>, Option<Word>)> = rows.cands.iter().map(|c| (c.msg_id.clone(), day_of(c).map(|d| rows.srcs.words.of(d)))).collect();
-        read_parts(parts_dir, month, |b| rows.add(b));
+        read_parts(parts_dir, month, |b, lent| rows.add(b, lent));
         let f = rows.fold();
         // (d): the ids the old rows no longer carry
         let mut stays = vec![false; had.len()];

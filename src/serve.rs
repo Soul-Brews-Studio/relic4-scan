@@ -128,7 +128,7 @@ fn files_of(out: &Path, sid: &str) -> Vec<String> {
         let (path, base, tier, file_sid) = (words(b, "path")?, words(b, "base")?, words(b, "tier")?, words(b, "file_sid")?);
         let is = |i: &usize| {
             let named = crate::map::get(file_sid, *i);
-            crate::meta::sid_of(base.value(*i), tier.value(*i), named).as_deref().unwrap_or(base.value(*i)) == sid
+            crate::meta::sid_of(path.value(*i), tier.value(*i), named).as_deref().unwrap_or(base.value(*i)) == sid
         };
         Some((0..b.num_rows()).filter(is).map(|i| path.value(i).to_string()).collect::<Vec<_>>())
     };
