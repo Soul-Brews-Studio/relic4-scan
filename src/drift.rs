@@ -1,8 +1,7 @@
 //! Record types the parser does not know, counted per agent, so an agent's format change shows on the first run after its
 //! update (#103). A type is known when we extract rows from it, or have looked at it in real files and decided that it
 //! holds no conversation of its own. One that holds conversation we drop stays out of the lists on purpose, so it keeps
-//! showing up: Codex response_item/agent_message (text between agents) and Claude declined-call. docs/CONTRACTS.md says what
-//! to do when a type shows up.
+//! showing up: Claude declined-call. docs/CONTRACTS.md says what to do when a type shows up.
 //!
 //! The key is "<agent> <type>": Codex "type/payload.type" for response_item and event_msg; Claude and omp also
 //! "type/block type" for a content block. Nothing finer is looked at: not the other kinds of Claude attachment or
@@ -19,8 +18,10 @@ const CLAUDE: &[&str] = &["attachment", "assistant", "user", "api-request", "api
     "queue-operation", "pr-link", "file-history-snapshot", "file-history-delta", "tools-used", "cost-state", "isolation-latch",
     "data-flow-incomplete", "derived-from", "summary", "custom-title", "agent-setting", "progress", "fork-context-ref"];
 const CODEX: &[&str] = &["token_usage_record", "inter_agent_communication_metadata", "world_state", "turn_context", "session_meta"];
+/// agent_message (text between agents) gives no row: most have an encrypted body, and the readable ones repeat a message
+/// line (#131: of 359, 288 and 71).
 const CODEX_ITEM: &[&str] = &["custom_tool_call", "custom_tool_call_output", "reasoning", "message", "function_call",
-    "function_call_output", "additional_tools"];
+    "function_call_output", "additional_tools", "agent_message"];
 /// item_completed and task_complete repeat the response_item lines.
 const CODEX_EVENT: &[&str] = &["item_completed", "token_count", "task_started", "task_complete", "thread_settings_applied", "turn_aborted"];
 const OMP: &[&str] = &["message", "title", "session", "model_change", "thinking_level_change", "custom", "title_change", "custom_message"];
@@ -136,10 +137,11 @@ mod tests {
     fn unknown_types_and_blocks_are_counted_and_known_ones_are_not() {
         assert_eq!(count("codex", &[
             r#"{"type":"response_item","payload":{"type":"message"}}"#, r#"{"type":"event_msg","payload":{"type":"token_count"}}"#,
-            r#"{"type":"response_item","payload":{"type":"agent_message"}}"#, r#"{"type":"response_item","payload":{"type":"agent_message"}}"#,
+            r#"{"type":"response_item","payload":{"type":"agent_message"}}"#, r#"{"type":"response_item","payload":{"type":"song"}}"#,
+            r#"{"type":"response_item","payload":{"type":"song"}}"#,
             r#"{"type":"event_msg","payload":{"type":"message"}}"#, r#"{"type":"event_msg"}"#, r#"{"type":"user"}"#, r#"{"type":7}"#, "{}",
         ]), [("codex (no type)", 2), ("codex event_msg/(no type)", 1), ("codex event_msg/message", 1),
-             ("codex response_item/agent_message", 2), ("codex user", 1)].map(|(k, n)| (k.to_string(), n)));
+             ("codex response_item/song", 2), ("codex user", 1)].map(|(k, n)| (k.to_string(), n)));
         assert_eq!(count("claude", &[
             r#"{"type":"user","message":{"content":"plain"}}"#, r#"{"type":"assistant","message":{"content":[{"type":"text"},{"type":"song"}]}}"#,
             r#"{"type":"attachment","attachment":{"type":"date"}}"#, r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":7}}"#,

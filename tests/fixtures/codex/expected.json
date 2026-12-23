@@ -4,7 +4,7 @@
     {"from": "archived.jsonl.txt", "to": ".codex/archived_sessions/rollout-2026-07-02T10-00-00-33333333-cccc-4ccc-8ccc-000000000003.jsonl.zst"}
   ],
   "bad_lines": 2,
-  "unknown_types": {"codex response_item/agent_message": 1},
+  "unknown_types": {"codex response_item/new_item": 1},
   "rows": [
     {"at": "rollout.jsonl.txt:4", "month": "2026-07", "s": "text", "idx": 0, "engine": "codex", "role": "user", "type": "response_item", "sid": "22222222-bbbb-4bbb-8bbb-000000000002", "ts": "2026-07-02T02:00:03.000Z", "ts_th": "2026-07-02T09:00:03.000+07:00", "text": "Run the tests."},
     {"at": "rollout.jsonl.txt:5", "month": "2026-07", "s": "thinking", "idx": 0, "engine": "codex", "role": "thinking", "type": "response_item", "sid": "22222222-bbbb-4bbb-8bbb-000000000002", "ts": "2026-07-02T02:00:04.000Z", "ts_th": "2026-07-02T09:00:04.000+07:00", "text": "Find the test command first.", "model": "gpt-6-astra", "msg_id": "resp_1", "out_tokens": 80, "in_tokens": 150, "cache_read": 1000, "cache_write": 50},
@@ -18,7 +18,7 @@
     {"at": "archived.jsonl.txt:8", "month": "2026-07", "s": "tools", "idx": 0, "engine": "codex", "sid": "33333333-cccc-4ccc-8ccc-000000000003", "ts": "2026-07-02T03:00:05.000Z", "ts_th": "2026-07-02T10:00:05.000+07:00", "kind": "result", "call_id": "call_9", "body": "# Shop", "err": false}
   ],
   "rows_when_the_cut_line_is_complete": [
-    {"at": "rollout.jsonl.txt:18", "month": "2026-07", "s": "text", "idx": 0, "engine": "codex", "role": "assistant", "type": "response_item", "sid": "22222222-bbbb-4bbb-8bbb-000000000002", "ts": "2026-07-02T02:00:12.000Z", "ts_th": "2026-07-02T09:00:12.000+07:00", "text": "One test fails.", "model": "gpt-6-astra"}
+    {"at": "rollout.jsonl.txt:19", "month": "2026-07", "s": "text", "idx": 0, "engine": "codex", "role": "assistant", "type": "response_item", "sid": "22222222-bbbb-4bbb-8bbb-000000000002", "ts": "2026-07-02T02:00:12.000Z", "ts_th": "2026-07-02T09:00:12.000+07:00", "text": "One test fails.", "model": "gpt-6-astra"}
   ],
   "sessions": [
     {"base": "rollout-2026-07-02T09-00-00-22222222-bbbb-4bbb-8bbb-000000000002.jsonl", "tier": "main", "sid": "22222222-bbbb-4bbb-8bbb-000000000002", "engine": "codex", "cat": "codex (no cwd in path)", "probe": false, "first_ts": "2026-07-02T02:00:03.000Z", "last_ts": "2026-07-02T02:00:10.000Z", "copies": 1, "machines": 1, "agents": ["t@x"], "n_rows": 7, "text_rows": 2, "text_msgs": 2, "months": ["2026-07"], "cwd": "/work/shop", "models": ["gpt-6-astra"], "model_msgs": [2], "in_tokens": 350, "out_tokens": 100, "cache_read_tokens": 2200, "cache_write_tokens": 50, "user_text": 1, "assistant_text": 1, "thinking": 1, "tool_calls": 2, "tool_results": 2, "tool_errors": 0},

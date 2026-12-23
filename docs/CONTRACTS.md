@@ -44,18 +44,19 @@ Every run counts that on the real files instead.
 ## When a record type shows up
 
 A run that reads lines of a type the parser does not know says so on stderr, and in `unknown_types` of the run report and
-of its line in `_scans.jsonl`: `{"codex response_item/agent_message": 185}`. The key is the agent and the line's `type`,
+of its line in `_scans.jsonl`: `{"codex response_item/new_item": 185}`. The key is the agent and the line's `type`,
 for Codex with the `payload.type`, for Claude and omp with the type of a content block (`claude assistant/<block>`).
 `(no type)` is a line without one. Of a line with unknown blocks, each block counts. A line is counted by the run that
 reads it, so the next run is silent until new ones come.
 At most 40 types are named; the lines of the others are counted together under `(more types)`.
 
-1. Look at real lines of that type: which fields, how long, and does another line say the same?
+1. Look at real lines of that type: which fields, how long, and does another line say the same? Compare with the rows of every type, and
+   look for the text inside longer rows too: #117 compared with `user` lines only and missed the copies in `api-request-blob`.
 2. It holds conversation that no other line has: read it in `src/engine.rs`, add a line of it to the fixture and its row to
    `expected.json`, then list the type in `src/drift.rs`.
-3. It holds none, or repeats another line: list it in `src/drift.rs`.
+3. It holds none, or repeats another line: list it in `src/drift.rs`. Codex `response_item/agent_message` is one (#131).
 4. It holds conversation and nobody has written the reading yet: leave it out of the list, so it keeps showing up. Today that is
-   Codex `response_item/agent_message` and Claude `declined-call`.
+   Claude `declined-call`.
 
 Only these keys are looked at. A new field, a new kind of Claude `attachment` or `system` line, or a new item inside a
 Codex `item_completed` is not seen. The omp list is the types found on one machine that has it; Gemini, thClaws and Grok Bot
