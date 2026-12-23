@@ -1,6 +1,7 @@
 use super::*;
 use crate::{RunArgs, run_inner};
 use arrow::array::BooleanArray;
+use arrow::datatypes::Field;
 use parquet::arrow::ArrowWriter;
 
 fn uuid(n: u32) -> String {
@@ -65,11 +66,10 @@ impl Drop for Home {
 fn edit(out: &Path, f: impl Fn(RecordBatch) -> RecordBatch) {
     let p = out.join("2026-12.parquet");
     let b = open(&p);
-    let schema = b.schema().clone();
-    let all: Vec<RecordBatch> = b.build().unwrap().map(|b| b.unwrap()).collect();
-    let mut w = ArrowWriter::try_new(fs::File::create(&p).unwrap(), schema, None).unwrap();
+    let all: Vec<RecordBatch> = b.build().unwrap().map(|b| f(b.unwrap())).collect();
+    let mut w = ArrowWriter::try_new(fs::File::create(&p).unwrap(), all[0].schema(), None).unwrap();
     for b in all {
-        w.write(&f(b)).unwrap();
+        w.write(&b).unwrap();
     }
     w.close().unwrap();
 }
@@ -180,6 +180,33 @@ fn rows_the_fresh_index_has_not_read_yet_are_no_loss() {
     h.index("new", "t@x", &[], &[]);
     assert_eq!(h.rows(&new), h.rows(&old));
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default());
+}
+
+/// An old month that pyarrow or DuckDB wrote again (#143): the inside of a list is called `element` there, not `item`; and one
+/// from before the model and token columns.
+#[test]
+fn an_old_month_another_tool_wrote_is_carried_over_too() {
+    let h = Home::new("tool");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "stays")]);
+    h.write(&f(2), &[line(2, 1, "gone")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    edit(&old, |b| {
+        let newer = ["model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
+        let (fields, cols): (Vec<_>, Vec<ArrayRef>) = b.schema().fields().iter().zip(b.columns()).filter(|(f, _)| !newer.contains(&f.name().as_str()))
+            .map(|(f, c)| match c.as_any().downcast_ref::<ListArray>() {
+                Some(l) => {
+                    let l = ListArray::new(Arc::new(Field::new("element", DataType::Utf8, true)), l.offsets().clone(), l.values().clone(), l.nulls().cloned());
+                    (Arc::new(f.as_ref().clone().with_data_type(l.data_type().clone())), Arc::new(l) as ArrayRef)
+                }
+                None => (f.clone(), c.clone()),
+            }).unzip();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+    });
+    fs::remove_file(h.path(&f(2))).unwrap();
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, read: 0, unread: 0 });
+    assert_eq!(h.rows(&new), [format!("claude gone t@x:{}:1", f(2)), format!("claude stays t@x:{}:1", f(1))]);
 }
 
 #[test]
