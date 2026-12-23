@@ -201,7 +201,7 @@ enum Cmd {
         /// behave like jt: a file stops at a line longer than jt's 8 MB chunk
         #[arg(long)]
         jt_compat: bool,
-        /// only files whose path contains this text (repeatable)
+        /// only files whose path has this text in it, or that are in this folder when it is the whole path of one (repeatable)
         #[arg(long)]
         only: Vec<String>,
         /// keep the per-thread raw parts (out/_parts)
@@ -315,9 +315,8 @@ fn main() {
             let agent = agent_or_exit(&out, agent);
             let _lock = lock_out(std::path::Path::new(&out)); // it writes the same raw parts and months as a run
             let mut jobs = parse::read_index(&index);
-            if !only.is_empty() {
-                jobs.retain(|j| only.iter().any(|o| j.path.contains(o.as_str())));
-            }
+            let only = only::Only::new(&only);
+            jobs.retain(|j| only.takes(&j.path));
             if !all {
                 let before = jobs.len();
                 jobs.retain(|j| !matches!(j.verdict.as_str(), "not-transcript" | "empty" | "unreadable"));

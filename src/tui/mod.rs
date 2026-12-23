@@ -232,7 +232,8 @@ mod tests {
         assert!(!app.repos.is_empty());
         for (k, r) in app.repos.iter().enumerate() {
             app.state.select(Some(k));
-            assert_eq!(app.page_link().split_once("/map#").unwrap().1, crate::links::enc(&format!("repo:\"{}\"", r.name)));
+            let term = if r.name.contains(' ') { format!("repo:\"{}\"", r.name) } else { format!("repo:{}", r.name) };
+            assert_eq!(app.page_link().split_once("/map#").unwrap().1, crate::links::enc(&term));
         }
     }
 }

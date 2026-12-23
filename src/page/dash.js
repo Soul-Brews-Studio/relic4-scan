@@ -52,7 +52,7 @@ let repoCap = 30;
 function dashBanks() {
   const H = homeStats(), order = D.homes.map((_, i) => i).sort((a, b) => D.homes[b].rows - D.homes[a].rows);
   const banks = order.map(i => { const h = D.homes[i];
-    return `<div class="bank" data-go="/tree#${encodeURIComponent(`home:"${h.path}"`)}">
+    return `<div class="bank" data-go="/tree#${encodeURIComponent(termOf("home", h.path))}">
       <div class="n">⌂ ${esc(tilde(h.path).split("/").slice(-2).join("/"))}<span class="badge">${h.origin}</span></div><div class="p">${esc(tilde(h.path))}</div>
       <div class="nums"><div><b>${fmt(H[i].n)}</b><span>SESSIONS</span></div><div><b>${fmt(h.rows)}</b><span>ROWS</span></div>
         <div><b>${fmt(h.files)}</b><span>FILES</span></div><div><b>${human(h.bytes)}</b><span>SIZE</span></div></div>
@@ -60,7 +60,7 @@ function dashBanks() {
   const R = new Map();
   for (let k = 0; k < N; k++) { const c = cat(k); const r = R.get(c) || R.set(c, { n: 0, rows: 0, k }).get(c); r.n++; r.rows += S.rows[k]; if (S.tier[k] === 0) r.k = k; }
   const repos = [...R].sort((a, b) => b[1].rows - a[1].rows);
-  const list = repos.slice(0, repoCap).map(([c, r]) => `<div class="repo" data-go="/map#repo:${encodeURIComponent(/\s/.test(c) ? '"' + c + '"' : c)}">
+  const list = repos.slice(0, repoCap).map(([c, r]) => `<div class="repo" data-go="/map#${encodeURIComponent(termOf("repo", c))}">
       <span style="color:var(--cyan)">▰</span><div class="r"><b>${esc(c)}</b><code>${esc(orgRepo(r.k))}</code></div>
       <div class="x"><b>${fmt(r.n)}</b><div>sessions · ${fmt(r.rows)} rows</div></div></div>`).join("");
   return `<h1>Banks &amp; Repositories${rangeChip()}</h1>

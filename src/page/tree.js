@@ -7,7 +7,7 @@ for (let k = 0; k < N; k++) {
 }
 const open = new Set(), cap = new Map();
 let treeFirst = false;
-let treeAuto = ""; // the query whose result has opened itself
+let treeAuto = "", opened = []; // the query whose result has opened itself, and what it opened
 const newAgg = () => ({ n: 0, rows: 0, ty: [0, 0, 0, 0, 0, 0], last: 0 });
 function addAgg(a, k) {
   a.n++; a.rows += S.rows[k]; TYPES.forEach(([key], j) => { a.ty[j] += S[key][k]; });
@@ -38,7 +38,7 @@ function sessRow(k, depth) {
 }
 function renderTree() {
   // a home: filter (a bank opened from Banks & Repos) shows that home only, not every home holding a copy
-  const q = $("q").value, terms = parseQuery(q), homeWant = terms.filter(t => t.key === "home" && !t.neg).map(t => t.val);
+  const terms = parseQuery(ran), homeWant = terms.filter(t => t.key === "home" && !t.neg).map(t => t.val);
   const repoWant = terms.filter(t => (t.key === "repo" || t.key === "cat") && !t.neg).map(t => t.val);
   const homeOk = h => homeWant.every(v => homeIs(v, D.homes[h].path, " " + D.homes[h].origin));
   const H = new Map(), HR = new Map();
@@ -48,8 +48,14 @@ function renderTree() {
     const key = h + "|" + S.cat[k];
     addAgg(HR.get(key) || HR.set(key, newAgg()).get(key), k);
   }
-  // a small result opens itself down to the repos: once for each query, so that what a click closes stays closed
-  if (active && countMatched <= 400 && treeAuto !== q) { for (const key of HR.keys()) { open.add("h:" + key.split("|")[0]); open.add("r:" + key); } treeAuto = q; }
+  // a small result opens itself down to the repos: once for each query, so that what a click closes stays closed. What the query
+  // before it opened closes again, or the tree grows with every one
+  if (active && countMatched <= 400 && treeAuto !== ran) {
+    for (const x of opened) open.delete(x);
+    opened = [...new Set([...HR.keys()].flatMap(key => ["h:" + key.split("|")[0], "r:" + key]))].filter(x => !open.has(x));
+    for (const x of opened) open.add(x);
+    treeAuto = ran;
+  }
   if (!active) treeAuto = "";
   // one bank: open it down to its repos
   if (homeWant.length && H.size <= 3) for (const h of H.keys()) open.add("h:" + h);

@@ -11,7 +11,7 @@
 //!                      "check" in the status (new, grown, rewritten, unchanged, gone, files, bytes, at) until a run.
 //!   GET  /api/log?from=N  the server's output while a run or check goes (lines from N on, the next N, the live line)
 //!   GET  /api/export?sid=…&months=…&fmt=md|jsonl  one session's rows as a download (Markdown or JSON lines)
-//!   POST /api/run?only=…, /api/check?only=…  the same, over the files whose path holds that text
+//!   POST /api/run?only=…, /api/check?only=…  the same, over the files in that folder, or whose path holds that text
 //!   POST /api/reveal?path=…|sid=…  show a .jsonl the scan saw (or a folder holding one) in Finder; other paths are
 //!                      refused, and so is what is not there any more
 //!   POST /api/stop     stop the run or check going on: it stops with nothing written, unless its merge has started
@@ -158,8 +158,8 @@ fn query(line: &str) -> std::collections::HashMap<String, String> {
     q.split('&').filter(|p| !p.is_empty()).map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (dec(k), dec(v)) }).collect()
 }
 
-/// Start a run (or, with `dry`, a check that writes nothing) in a thread, over every file or only the files whose
-/// path holds `only`; Err(message) when it cannot start.
+/// Start a run (or, with `dry`, a check that writes nothing) in a thread, over every file or only those that `only` asks for
+/// (`crate::Only`); Err(message) when it cannot start.
 fn start(c: &Arc<Ctx>, dry: bool, only: Option<String>) -> Result<(), String> {
     let mut j = c.job.lock().unwrap();
     if j.running {

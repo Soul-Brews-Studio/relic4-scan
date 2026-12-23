@@ -15,8 +15,9 @@ const kMark = (s, q) => { const i = q ? s.toLowerCase().indexOf(q) : -1;
 const kMonths = k => { if (S.t0[k] == null) return ["undated"]; const a = monthIdx(S.t0[k]), b = monthIdx(S.t1[k] ?? S.t0[k]), out = [];
   for (let m = a; m <= b && out.length < 24; m++) out.push(mLabel(m)); return out; };
 // show a file or folder in Finder (the server checks that the index holds it, and that it is still there)
-const kReveal = q => relicPost("/api/reveal?" + q).then(r => r.ok);
-// `el` says for a moment what came of `p`, then its own words again: an action that the server refuses answers false
+const kReveal = q => relicPost("/api/reveal?" + q).then(r => { if (!r.ok && r.status !== 404) throw new Error(r.status); return r.ok; });
+// `el` says for a moment what came of `p`, then its own words again: an action that the server refuses answers false, one that
+// did not work (no server, no file manager) fails
 const kSay = (el, p, yes, no) => { const was = el.dataset.was ??= el.textContent;
   Promise.resolve(p).then(ok => ok !== false ? yes : no, () => "failed").then(t => { el.textContent = t; setTimeout(() => { el.textContent = was; }, 1500); }); };
 const kShow = (el, q) => kSay(el, kReveal(q), "shown in Finder", "not found");
@@ -71,11 +72,12 @@ function kGroups(qRaw) {
     const repos = new Map(); for (let k = 0; k < N; k++) { const c = S.cat[k]; const r = repos.get(c) || repos.set(c, [0, 0]).get(c); r[0]++; r[1] += S.rows[k]; }
     add("Repos", rank([...repos].filter(([c]) => c >= 0), ([c]) => D.cats[c]).slice(0, 60).map(([c, [n, rows]]) => ({
       t: D.cats[c], mt: q, d: `${n.toLocaleString()} sessions · ${rows.toLocaleString()} rows`,
-      go: () => { location.href = kHref("map", `repo:"${D.cats[c]}"`); } })));
-    // the server looks for `only` anywhere in a path: the slash keeps .claude-work out when .claude is asked for
+      go: () => { location.href = kHref("map", termOf("repo", D.cats[c])); } })));
+    // the server takes the whole path of a folder for what is in it. The slash is for a home that is gone: then it looks for the
+    // text anywhere in a path, and .claude-work stays out when .claude is asked for
     add("Homes", rank(D.homes.map((h, i) => [h, i]), ([h]) => h.path + " " + h.origin + " " + (h.agent || "")).slice(0, 40).map(([h]) => ({
       t: tilde(h.path), mt: q, d: `${h.agent || "agent?"} · ${h.origin} · ${h.files.toLocaleString()} files · ${h.rows.toLocaleString()} rows`,
-      go: () => { location.href = kHref("tree", `home:"${h.path}"`); },
+      go: () => { location.href = kHref("tree", termOf("home", h.path)); },
       acts: [SERVED && ["open folder", () => kReveal("path=" + encodeURIComponent(h.path)), "not found"],
              SERVED && ["check", () => kRun(h.path + "/", true), "busy"], SERVED && ["index", () => kRun(h.path + "/", false), "busy"]].filter(Boolean) })));
   }

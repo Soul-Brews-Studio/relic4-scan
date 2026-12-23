@@ -12,7 +12,12 @@ impl App {
         let k = self.visible().get(at).copied();
         match (self.tab, self.open.or(k)) {
             (Tab::Sessions, Some(k)) => links::session_url(&base, &self.sess[k].sid, self.sess[k].copies > 0),
-            (Tab::Repos, Some(k)) => links::query_url(&base, "map", &format!("repo:\"{}\"", self.repos[k].name)),
+            // in quotes only when it has a space in it, as on the page: a name can hold a quote itself
+            (Tab::Repos, Some(k)) => {
+                let name = &self.repos[k].name;
+                let quote = if name.contains(char::is_whitespace) { "\"" } else { "" };
+                links::query_url(&base, "map", &format!("repo:{quote}{name}{quote}"))
+            }
             (Tab::Paths, _) => match self.dir_pick.or(k.filter(|_| self.dir_pick.is_none())) {
                 Some(d) => links::query_url(&base, "paths", &self.dirs[d].path),
                 None => links::view_url(&base, "paths"),

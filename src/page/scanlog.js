@@ -52,7 +52,7 @@ async function openScan(r) {
   const e = await (await fetch("/api/scans/" + r.dataset.i)).json();
   const list = e.diff || [], cap = 300;
   const line = ([st, p, size, from]) => `<div class="ld"><span class="st-${st}">${st}</span>
-    <span class="r">${st === "grown" || st === "resumed" ? "+" + human(size - from) : st === "gone" ? "was " + human(from) : st === "copy" ? "not read" : human(size)}</span><code>${esc(ptilde2(p))}</code></div>`;
+    <span class="r">${st === "grown" || st === "resumed" ? "+" + human(size - from) : st === "gone" ? "was " + human(from) : st === "copy" ? "not read" : human(size)}</span><code>${esc(tilde(p))}</code></div>`;
   const draw = all => {
     box.innerHTML = (list.length ? (all ? list : list.slice(0, cap)).map(line).join("") : `<div class="muted">No file changed.</div>`)
       + (!all && list.length > cap ? `<button class="ghost" style="margin-top:12px;min-width:0;padding:8px 16px;font-size:14px">show all ${list.length.toLocaleString()}</button>` : "")
@@ -61,7 +61,6 @@ async function openScan(r) {
   };
   draw(false);
 }
-const ptilde2 = s => D.home && s.startsWith(D.home) ? "~" + s.slice(D.home.length) : s;
 async function loadRecent() {
   if (!SERVED || !$("srecent")) return;
   const es = (await (await fetch("/api/scans")).json()).entries.slice(0, 6);

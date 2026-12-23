@@ -160,9 +160,13 @@ function parseQuery(q) {
   }).filter(t => t.word !== "");
 }
 const cmp = (x, op, n) => op === ">" ? x > n : op === "<" ? x < n : op === ">=" ? x >= n : op === "<=" ? x <= n : x === n;
+// key:value for the query box: in quotes only when the value has a space in it, so that a name with a quote in it stays one term
+const termOf = (key, v) => `${key}:${/\s/.test(v) ? `"${v}"` : v}`;
 let picked = false; // the open session was picked by the query, not by a click
+let ran = ""; // the query that was asked last: the box can hold a newer one already
 function run(q) {
   if (VIEW === "paths") return prun(q);
+  ran = q;
   const terms = parseQuery(q);
   active = terms.length > 0;
   let n = 0, last = -1;

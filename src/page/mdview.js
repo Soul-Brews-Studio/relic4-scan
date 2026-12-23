@@ -10,11 +10,11 @@ function mdInline(t) {
   const ref = (u, x) => tag("span", x, ` class="mref" title="${words(u)}"`);
   const link = (u, x) => tag("a", x, ` href="${words(u)}" target="_blank" rel="noopener"`);
   return esc(t.replace(/\u0000/g, "")).replace(/`([^`]+)`/g, (_, c) => keep(`<code>${c}</code>`))
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, a) => tag("span", `[image: ${a || "untitled"}]`, ` class="mimg"`))
-    .replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (_, a, u) => /^(https?:|mailto:)/i.test(u) ? link(u, a) : ref(u, a))
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s[^)]*)?\)/g, (_, a) => tag("span", `[image: ${a || "untitled"}]`, ` class="mimg"`))
+    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s[^)]*)?\)/g, (_, a, u) => /^(https?:|mailto:)/i.test(u) ? link(u, a) : ref(u, a))
     .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, a, b) => ref(a, b || a))
-    // an address in the text is kept whole, underscores too; the marks of bold and strike around it are not part of it
-    .replace(/(^|[\s(])(https?:\/\/(?:(?!~~)[^\s<)*\u0000])+)/g, (_, p, u) => p + link(u, keep(u)))
+    // an address in the text is kept whole, with _ and * inside it; the marks of bold and strike around it are not part of it
+    .replace(/(^|[\s(])(https?:\/\/(?:(?!~~|\*(?![\w/]))[^\s<)\u0000])+)/g, (_, p, u) => p + link(u, keep(u)))
     .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => tag("b", a || b))
     .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\*)/g, (_, p, x) => p + tag("i", x))
     .replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, (_, p, x) => p + tag("i", x))
@@ -57,7 +57,7 @@ function md2html(src) {
     if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
       flush(); const items = [];
       for (; i < L.length && (/^\s*([-*+]|\d+[.)])\s+/.test(L[i]) || (/^\s{2,}\S/.test(L[i]) && items.length)); i++) {
-        const mm = L[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        const mm = L[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/s); // s: a line can hold U+2028
         if (mm) items.push({ d: Math.floor(mm[1].replace(/\t/g, "  ").length / 2), ol: /\d/.test(mm[2]), t: mm[3] });
         else items[items.length - 1].t += " " + L[i].trim();
       }

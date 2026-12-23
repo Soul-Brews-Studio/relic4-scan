@@ -63,6 +63,8 @@ function prun(q) {
   // a small result opens every folder it touches
   if (pact && pcount <= 3000) for (let id = 0; id < nodes.length; id++) if (agg[id][0]) popen.add(id);
   history.replaceState(null, "", location.pathname + location.search + (q ? "#" + encodeURIComponent(q) : ""));
+  // as run() does with a session: what this query does not match is closed
+  if (psel >= 0 && !pm[psel]) psel = -1;
   $("count").textContent = pact ? `${fmt(pcount)} / ${fmt(PN)} .jsonl` : `${fmt(PN)} .jsonl`;
   tabs(); psummary(); prender();
 }
