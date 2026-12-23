@@ -119,6 +119,16 @@ fn content_text(c: Option<&Value>) -> String {
     }
 }
 
+/// The session id that ends the name of a transcript: rollout-<time>-<id>.jsonl (.zst), <id>.jsonl, <time>_<id>.jsonl. "" when
+/// the name ends in no UUID.
+pub fn session_in_name(path: &str) -> &str {
+    let b = path.rsplit('/').next().unwrap_or(path);
+    let b = b.strip_suffix(".zst").unwrap_or(b).strip_suffix(".jsonl").unwrap_or("");
+    let id = b.len().checked_sub(36).and_then(|i| b.get(i..)).unwrap_or("");
+    let uuid = id.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() });
+    if uuid { id } else { "" }
+}
+
 pub struct Extract {
     pub typ: String,
     pub role: String,

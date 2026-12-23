@@ -359,3 +359,52 @@ fn a_fork_does_not_count_the_token_lines_copied_from_its_parent() {
     assert_eq!(sums(&own, own.len()), [1, 2, 4, 8, 16]);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Codex names the session only in the first line. A file rewritten without it takes the id from its name (#147): its rows
+/// stay in their session, also when it grows.
+#[test]
+fn a_rollout_without_its_first_line_stays_in_its_session() {
+    let d = tmp("headless");
+    let id = "019f0000-0000-7000-8000-00000000abcd";
+    let p = d.join(format!("rollout-2026-07-06T02-00-00-{id}.jsonl"));
+    let all: Vec<String> = rollout(true).into_iter().map(|l| l.replace(r#""id":"x1""#, &format!(r#""id":"{id}""#))).collect();
+    let sids = |out: &Path| {
+        let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(out.join("2026-07.parquet")).unwrap()).unwrap();
+        let all = r.build().unwrap().flat_map(|b| merge::col_str(&b.unwrap(), "sid").iter().map(|s| s.unwrap_or("").to_string()).collect::<Vec<_>>());
+        all.collect::<std::collections::BTreeSet<_>>()
+    };
+    let (whole, same, grown) = (d.join("whole"), d.join("same"), d.join("grown"));
+    fs::write(&p, all.concat()).unwrap();
+    index(&[(&p, &Ctx::default())], &whole, 1 << 20);
+    index(&[(&p, &Ctx::default())], &same, 1 << 20);
+    let want: std::collections::BTreeSet<_> = [id.to_string()].into();
+    assert_eq!(sids(&whole), want);
+
+    // the lines move up by one, so the row read again wins over the one that is there
+    fs::write(&p, all[1..].concat()).unwrap();
+    index(&[(&p, &Ctx::default())], &same, 1 << 20);
+    assert_eq!(sids(&same), want);
+    assert_eq!(rows(&same).len(), rows(&whole).len());
+
+    // read in two parts, cut between an answer and its token line: the rows that waited are made again by the second run
+    let half = all.iter().position(|l| l.contains(r#""text":"four""#)).unwrap() + 1;
+    fs::write(&p, all[1..half].concat()).unwrap();
+    let ctx = index(&[(&p, &Ctx::default())], &grown, 1 << 20).remove(0);
+    assert_eq!(ctx.session, "", "no line names it");
+    fs::write(&p, all[1..].concat()).unwrap();
+    index(&[(&p, &ctx)], &grown, 1 << 20);
+    assert_eq!(sids(&grown), want);
+    assert_eq!(rows(&grown).len(), rows(&whole).len());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_name_of_a_transcript_ends_in_its_session() {
+    let id = "019f0000-0000-7000-8000-00000000abcd";
+    for name in ["rollout-2026-07-06T02-00-00-ID.jsonl", "rollout-2026-07-06T02-00-00-ID.jsonl.zst", "ID.jsonl", "2026-07-06T02-00-00-000Z_ID.jsonl"] {
+        assert_eq!(engine::session_in_name(&format!("/w/{}", name.replace("ID", id))), id, "{name}");
+    }
+    for name in ["history.jsonl", "agent-a1b2.jsonl", "ID.json", "ID", "019f0000-0000-7000-8000-00000000abcg.jsonl", "ก่อน-0000-7000-8000-00000000abcd.jsonl", ".jsonl"] {
+        assert_eq!(engine::session_in_name(&format!("/w/{}", name.replace("ID", id))), "", "{name}");
+    }
+}
