@@ -9,7 +9,8 @@
 //!                        and the files that are gone         -> sessions.parquet (one row per file NAME, copies folded)
 //!
 //! A file that is gone has rows in the months still, so its session has its row still (#146): `copies` and `size` count the
-//! files on disk and are 0 when there is none; what the file said about the session is in _gone.tsv.
+//! files on disk and are 0 when there is none; what the file said about the session is in _gone.tsv. A session that only the
+//! rows of other files name (those of its subagents) has a row as well (#156).
 //!
 //! It lives in OUT/meta/, not beside the months: `relic4 truth import --from-scan` reads every OUT/*.parquet as a month.
 //! One difference from meta.py: a session's counts include rows whose only source file has since been deleted
@@ -288,6 +289,38 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     for (k, e) in ss.iter_mut() {
         e.usage = usages.sum.remove(&(k.0.to_string(), k.1.to_string())).unwrap_or_default();
     }
+    let sid_of = |base: &str, tier: &str, s: &Sess| {
+        // a Claude subagent is named agent-<id>.jsonl; an omp subagent is named for its task, so its id is the
+        // session id written inside the file, the one its rows carry
+        // a Claude session file is named <session id>.jsonl; a resumed or forked one starts with lines of the
+        // session it came from, so the first id inside it is not its own: the name wins when it is a uuid
+        let rule = if tier == "main" { &rx().uuid_file } else { &rx().agent_sid };
+        Some(extract(rule, base, 1)).filter(|x| !x.is_empty()).or(s.file_sid.map(str::to_string))
+    };
+    // every id a row carries is a session here. The rows of a Claude subagent carry the id of the session it works for, and
+    // that one's own file may never have been seen: Claude Code deletes it after a time, but not the folder beside it (#156)
+    let known: HashSet<String> = ss.iter().filter_map(|((_, tier), s)| sid_of(s.base, tier, s)).collect();
+    let mut lone: BTreeMap<&str, (Named, BTreeSet<&str>)> = BTreeMap::new();
+    for (m, a) in &aggs {
+        for (id, n) in a.sids.iter().filter(|x| !known.contains(x.0)) {
+            let e = lone.entry(id).or_default();
+            e.0.add(id, &n.path, n.first_ts.as_deref(), n.last_ts.as_deref());
+            e.1.insert(m);
+        }
+    }
+    let bases: Vec<String> = lone.keys().map(|id| format!("{id}.jsonl")).collect();
+    let by_path: HashMap<&str, &FileRow> = if lone.is_empty() { HashMap::new() } else { left.iter().chain(&files).map(|f| (f.path.as_str(), f)).collect() };
+    let named = lone.iter().zip(&bases).filter_map(|((id, (n, months)), base)| {
+        // where it ran and with which version, a file of its rows says; what it was called, none does
+        let f = by_path.get(n.path.as_str())?;
+        let meta = crate::engine::SessMeta { cwd: f.meta.cwd.clone(), branch: f.meta.branch.clone(), version: f.meta.version.clone(), ..Default::default() };
+        Some(((base.as_str(), "main"), Sess {
+            base, engine: f.engine, last_ms: n.last_ts.as_deref().and_then(crate::engine::parse_iso), copies: 0, size: 0, proj: f.proj.as_deref(),
+            file_sid: Some(id), parent_sid: None, agg: Agg { first_ts: n.first_ts.clone(), last_ts: n.last_ts.clone(), ..Default::default() },
+            months: months.clone(), meta, meta_ms: None, usage: Usage::default(),
+        }))
+    });
+    let ss: HashMap<(&str, &str), Sess> = named.chain(ss).collect(); // a session with a file is told by its file
     let mut keys: Vec<(&str, &str)> = ss.keys().copied().collect();
     keys.sort_by(|a, b| {
         let (x, y) = (&ss[a].agg.first_ts, &ss[b].agg.first_ts);
@@ -299,17 +332,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     let mut scols = vec![
         ("base", utf8(rows.iter().map(|r| Some(r.0.to_string())))),
         ("tier", utf8(rows.iter().map(|r| Some(r.1.to_string())))),
-        ("sid", utf8(rows.iter().map(|(base, tier, s)| {
-            // a Claude subagent is named agent-<id>.jsonl; an omp subagent is named for its task, so its id is the
-            // session id written inside the file, the one its rows carry
-            // a Claude session file is named <session id>.jsonl; a resumed or forked one starts with lines of the
-            // session it came from, so the first id inside it is not its own: the name wins when it is a uuid
-            if *tier == "main" {
-                Some(extract(&rx().uuid_file, base, 1)).filter(|x| !x.is_empty()).or(s.file_sid.map(str::to_string))
-            } else {
-                Some(extract(&rx().agent_sid, base, 1)).filter(|x| !x.is_empty()).or(s.file_sid.map(str::to_string))
-            }
-        }))),
+        ("sid", utf8(rows.iter().map(|(base, tier, s)| sid_of(base, tier, s)))),
         ("parent_sid", utf8(rows.iter().map(|(_, tier, s)| {
             s.parent_sid.or(if *tier != "main" { s.file_sid } else { None }).map(str::to_string)
         }))),
