@@ -105,7 +105,7 @@ fn without(out: &Path, text: &str) {
         let keep: BooleanArray = col::<StringArray>(&b, "text").iter().map(|t| Some(t != Some(text))).collect();
         arrow::compute::filter_record_batch(&b, &keep).unwrap()
     });
-    manifest::take(out, "test", &[], None).unwrap();
+    manifest::build_at(out, &manifest::bangkok_month());
 }
 
 const P: &str = ".claude/projects/-w";

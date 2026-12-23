@@ -85,15 +85,15 @@ function dashHealth() {
   const mirrors = D.homes.filter(h => h.origin !== "own").length;
   const UR = D.unreadable || { count: 0, folders: [] };
   const checks = [
-    ...(LACKS || []).map(l => ["warn", `The month ${esc(l.month)} lacks ${rowsN(l.rows)} that it had (found ${when(l.at)}). They do not come back by themselves: put its file back from a copy, then make a new index and carry this one into it. Without a copy, only the second step.`, ["/scans", "the runs"]]),
-    ...CHANGED.map(c => ["info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.same_keys ? "It was taken as it is."
+    ...(LACKS || []).map(l => ["warn", `The month ${esc(l.month)} lacks ${rowsN(l.rows)} that it had (found ${when(l.at)}). They do not come back by themselves: make a new index and carry this one into it. If you have a copy of the month's file, put it alone into another folder and carry that one too. If they are gone for good, relic-scan seals --accept ${esc(l.month)} takes the month as it is.`, ["/scans", "the runs"]]),
+    ...CHANGED.map(c => ["info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.same_keys || !c.had ? "It was taken as it is."
       : "It was taken as it is. If you put it back from a copy, the rows that came after the copy are not in it: make a new index and carry this one into it."}`, [`/scans#${c.i}`, "the run"]]),
     [UR.count ? "warn" : "ok", UR.count ? `${fmt(UR.count)} folders could not be read (no permission), so a transcript inside them is never seen. On macOS, give the terminal or ARRA Relic Scan Full Disk Access to include them.`
       : "Every folder under the roots could be read.", UR.count ? ["#unreadable", "see them"] : null],
     [age > 86400 ? "warn" : "ok", age === Infinity ? "Never indexed." : `Last run ${agoText(age)}${age > 86400 ? ": transcripts written since then are not in the index yet" : ""}.`, age > 86400 ? ["/scan", "index"] : null],
     [SC.loose_transcripts ? "warn" : "ok", SC.loose_transcripts ? `${fmt(SC.loose_transcripts)} .jsonl outside every agent home look like transcripts. They are listed, not indexed (usually test fixtures).` : "No transcript sits outside an agent home.", SC.loose_transcripts ? ["/paths#-is:indexed verdict:transcript", "see them"] : null],
     [T.orphans / Math.max(1, T.sats) > 0.01 ? "warn" : "ok", `${fmt(T.sats - T.orphans)} of ${fmt(T.sats)} subagent and workflow sessions found their main session${T.orphans ? `; ${fmt(T.orphans)} have none on disk` : ""}.`, null],
-    [T.undated ? "info" : "ok", T.undated ? `${fmt(T.undated)} sessions carry no timestamp; their rows are in the undated month.` : "Every session has a timestamp.", null],
+    [T.undated ? "info" : "ok", T.undated ? `${fmt(T.undated)} sessions carry no timestamp; their rows are in the undated month.` : "Every session that has rows has a timestamp.", null],
     [SC.empty ? "info" : "ok", SC.empty ? `${fmt(SC.empty)} indexed files produced no rows (empty or summary-only sessions).` : "Every indexed file produced rows.", SC.empty ? ["/paths#is:indexed rows=0", "see them"] : null],
     ...(SC.before_range ? [["info", `This folder holds only ${esc(D.range.human)}: ${fmt(SC.before_range)} files last written before it were not read. The full index is a run without --month, --day, --from or --to.`, null]] : []),
     ["info", `${fmt(SC.skipped)} files in agent homes are not transcripts (workflow journals, prompt logs, omx logs) and were skipped by the content sniff.`, ["/paths#is:skipped", "see them"]],

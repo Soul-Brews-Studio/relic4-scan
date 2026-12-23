@@ -30,7 +30,7 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use list::{differ, is_seal, month_of, months_of, notes, object, rows_sealed, seal_of, seals_of_store, stored_list, three_years};
+use list::{differ, is_seal, month_of, months_of, notes, object, seal_of, seals_of_store, stored_list, three_years};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -369,7 +369,7 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let head = |key: &str| client.head(key).or_else(|_| client.head(key));
     let answers = crate::ledger::each_path(&ask, 8, |_, m| head(&key_of(m)));
     // why a month is not sent
-    let (lost, mut why) = (std::cell::LazyCell::new(|| crate::manifest::lost(&o.out)), BTreeMap::new());
+    let mut why = BTreeMap::new();
     let mut unasked = vec![];
     for (month, answer) in ask.into_iter().zip(answers) {
         let key = key_of(&month);
@@ -427,15 +427,16 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
         };
         let month = month_of(&t.key);
         // Only the file that was sealed goes: another one must not replace a good copy, nor pass for one. Nor does a month that
-        // lacks rows here that it had, unless its copy there is known to have no more rows than the file here.
+        // lacks rows here that it had, unless the copy there is known to lack the same ones. How many rows the two have says
+        // nothing: others can have come in since.
         let bad = month.as_ref().filter(|_| action != "same").and_then(|m| {
-            let fewer = || {
-                let c = lost.iter().find(|c| status == 200 && c.month == *m)?;
-                let (here, copy) = (seal_of(&ours, m, Some(size)), seal_there(None, m, remote.as_deref(), held));
-                let more = copy.and_then(|s| rows_sealed(&s)).is_none_or(|n| here.and_then(|s| rows_sealed(&s)).is_none_or(|h| n > h));
-                more.then(|| format!("it lacks {} here that it had", crate::manifest::rows(c.rows)))
+            let lacks = || {
+                let here = seal_of(&ours, m, Some(size))?["lacks"].take();
+                let there = seal_there(None, m, remote.as_deref(), held).map(|mut s| s["lacks"].take());
+                (status == 200 && !here.is_null() && there != Some(here.clone()))
+                    .then(|| format!("it lacks {} here that it had", crate::manifest::rows(here["rows"].as_u64().unwrap_or(0))))
             };
-            crate::manifest::as_sealed(&o.out, m).err().or_else(fewer)
+            crate::manifest::as_sealed(&o.out, m).err().or_else(lacks)
         });
         let cut = bad.as_ref().and_then(|_| whole(month.as_deref()?, remote.as_deref(), held));
         let action = match bad {

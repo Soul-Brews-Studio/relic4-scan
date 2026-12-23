@@ -321,10 +321,13 @@ pub fn try_lock_out(outp: &std::path::Path) -> Result<std::fs::File, String> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(outp.join(".lock"))
         .map_err(|e| format!("cannot open {}/.lock: {e}", outp.display()))?;
     f.try_lock().map_err(|_| format!("another relic-scan is writing {} (wait for it, or use another --out)", outp.display()))?;
-    // the rows and the months that a run was writing when it was killed. Nobody else is at work here
-    let _ = std::fs::remove_dir_all(outp.join("_parts"));
-    for e in std::fs::read_dir(outp).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".parquet.part")) {
-        let _ = std::fs::remove_file(e.path());
+    // the rows and the months that a run was writing when it was killed: nobody else is at work here. A folder without a state is no
+    // index, only named by mistake maybe, and what it has is somebody's own
+    if outp.join("_state.tsv").exists() {
+        let _ = std::fs::remove_dir_all(outp.join("_parts"));
+        for e in std::fs::read_dir(outp).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".parquet.part")) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
     Ok(f)
 }

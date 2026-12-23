@@ -100,6 +100,9 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         None if dry_run => None,
         None => Some(lock_out(outp)),
     };
+    // Another folder can stand at this path by the time this run writes, as when a new index takes the place of an old one: what it
+    // has in hand is of the old one
+    let holds = || lock.as_ref().map_or(Ok(()), |l| still_holds(l, outp));
     let range = range::Range::settle(outp, asked, !dry_run).unwrap_or_else(|e| fail(e));
     let out_flag = if out != out_dir(DEFAULT_OUT, &kind) { format!(" --out {}", tilde(&out)) } else { String::new() };
     if let Some(g) = &range {
@@ -119,13 +122,15 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     if !given && agent != default_agent() {
         eprintln!("run: the rows of this index are of {agent}, as this machine was called when it was made; new rows are too");
     }
-    let mut months_changed = crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e));
-    crate::manifest::say("run", &months_changed);
-    for l in crate::manifest::lost(outp).iter().filter(|l| !months_changed.iter().any(|c| c.month == l.month)) {
+    let (again, mut months_changed) = (crate::manifest::anew(outp), crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e)));
+    crate::manifest::say("run", &months_changed, again);
+    for l in crate::manifest::still_lack(outp, &months_changed) {
         eprintln!("run: {l}; `relic-scan seals --verify` says what to do");
     }
-    if !dry_run {
-        crate::manifest::take(outp, "run", &months_changed, None).unwrap_or_else(|e| fail(format!("{e}. No row was read")));
+    if dry_run {
+        crate::manifest::say_unread("run", outp);
+    } else {
+        crate::manifest::take(outp, "run", &months_changed, None, &holds).unwrap_or_else(|e| fail(format!("{e}. No row was read")));
     }
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
@@ -377,9 +382,6 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let sizes: std::collections::HashMap<String, (u64, u64, u64)> =
         r.files.iter().map(|f| (f.path.clone(), (f.dev, f.ino, f.size))).collect();
-    // Another folder can stand at this path by now, as when a new index takes the place of an old one: what the run has in hand is of
-    // the old one
-    let holds = || lock.as_ref().map_or(Ok(()), |l| still_holds(l, outp));
     let not_yet = |e: String| -> ! { fail(format!("{e}. The state is as it was: the next run reads the same lines again")) };
     let still = || holds().unwrap_or_else(|e| not_yet(e));
     still();
@@ -393,7 +395,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     // the list of the months is first, then the ledger, and last the state, which says what no run reads again
     still();
-    months_changed.extend(crate::manifest::placed(outp, "run").unwrap_or_else(|e| not_yet(e)));
+    months_changed.extend(crate::manifest::placed(outp, "run", again, &holds).unwrap_or_else(|e| not_yet(e)));
     let report = Report { bad_lines, unknown_types, months_changed, ..report };
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
@@ -416,7 +418,9 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     still();
     state::save(outp, &st);
     crate::manifest::settled(outp);
-    holds().unwrap_or_else(|e| fail(format!("{e}. All that this run read is in it, wherever it is now, and its next run makes the tables")));
+    // all that this run read is in the index now; what comes is made of it
+    let still = || holds().unwrap_or_else(|e| fail(format!("{e}. All that this run read is in it, wherever it is now, and its next run makes the tables")));
+    still();
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();
     PHASE.store(4, Relaxed);
@@ -429,13 +433,16 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // every ψ vault and its notes, as plain JSON (meta/vaults.json)
     let tv = std::time::Instant::now();
     let vs = crate::vault::index(vaults, outp, threads);
+    still();
     eprintln!("vaults: {} ψ vaults · {} notes · {:.1} GB (+ {} worktree {}) in {:.1}s -> {}/meta/vaults.json", num(vs.vaults as u64),
               num(vs.notes), vs.bytes as f64 / 1e9, num(vs.worktrees as u64), if vs.worktrees == 1 { "copy" } else { "copies" },
               tv.elapsed().as_secs_f64(), out);
     let m = meta::build(outp, &agent, &st, threads);
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
+    still();
     map::build(outp, &agent);
+    still();
     let t_map = t2.elapsed().as_secs_f64();
     eprintln!("run: done in {:.1}s · state {} files -> {}/_state.tsv", t0.elapsed().as_secs_f64(), num(st.len() as u64), out);
     let kind_flag = if !out_flag.is_empty() { out_flag } else { kind.iter().map(|k| format!(" --kind {k}")).collect() };

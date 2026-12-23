@@ -26,11 +26,13 @@ pub fn merge_month(parts: &Path, month: &str, out: &Path, agent: &str) -> (usize
 }
 pub fn merge_month_in_groups(parts: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
     fs::create_dir_all(out).unwrap();
-    place(out, merge::merge_month_in_groups(parts, month, out, agent, group, by_day))
+    let was = crate::manifest::stamp(&out.join(format!("{month}.parquet"))).ok();
+    place(out, merge::merge_month_in_groups(parts, month, out, agent, group, by_day, was))
 }
 pub(super) fn merge_month_partial(parts: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<(usize, merge::Partial)> {
     fs::create_dir_all(out).unwrap();
-    let (m, p) = merge::merge_month_partial(parts, month, out, agent, group)?;
+    let was = crate::manifest::stamp(&out.join(format!("{month}.parquet"))).ok();
+    let (m, p) = merge::merge_month_partial(parts, month, out, agent, group, was)?;
     Some((place(out, m).0, p))
 }
 
@@ -165,6 +167,37 @@ fn incremental_equals_cold() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The month's file goes away, or an older copy takes its place, after the merge has compared it with its entry and before it reads it.
+#[test]
+fn the_file_that_was_checked_is_the_one_that_is_merged() {
+    let d = tmp("checked");
+    let (a, b, c, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("c.jsonl"), d.join("out"));
+    let job = |p: &Path| vec![Job { path: p.display().to_string(), size: 1, verdict: String::new(), ctx: Ctx::default() }];
+    for (day, p) in [(2, &a), (3, &b), (4, &c)] {
+        fs::write(p, lines(day, 5)).unwrap();
+    }
+    let f = out.join("2026-07.parquet");
+    run(job(&a), &out, "t@x", 2, false, false, None);
+    let older = fs::read(&f).unwrap();
+    run(job(&b), &out, "t@x", 2, false, false, None);
+    let (whole, was) = (fs::read(&f).unwrap(), crate::manifest::stamp(&f).ok());
+    run(job(&c), &d.join("other"), "t@x", 2, false, true, None);
+    let merged = || merge::merge_month_in_groups(&d.join("other/_parts"), "2026-07", &out, "t@x", usize::MAX, true, was);
+    let stops = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    fs::remove_file(&f).unwrap();
+    assert!(stops(&|| publish(&out, &[merged()])) && !f.exists());
+    fs::write(&f, &older).unwrap();
+    assert!(stops(&|| publish(&out, &[merged()])) && fs::read(&f).unwrap() == older);
+    // it was read whole before it went away: all that it had is in the merged one
+    fs::write(&f, &whole).unwrap();
+    let was = crate::manifest::stamp(&f).ok();
+    let m = merge::merge_month_in_groups(&d.join("other/_parts"), "2026-07", &out, "t@x", usize::MAX, true, was);
+    fs::remove_file(&f).unwrap();
+    publish(&out, &[m]);
+    assert!(month_rows(&f).len() > lines(2, 5).lines().count() * 2);
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// What a failed run wrote is of no use to anybody; on a full disk it would keep the disk full until the next run.
 #[test]
 fn a_failed_run_takes_its_own_files_away() {
@@ -184,8 +217,15 @@ fn a_failed_run_takes_its_own_files_away() {
     fs::create_dir_all(out.join("_parts/2026-07")).unwrap();
     fs::write(out.join("_parts/2026-07/t07-00000.arrow"), "ARROW1").unwrap();
     fs::write(out.join("2026-05.parquet.part"), "PAR1").unwrap();
-    drop(crate::try_lock_out(&out).unwrap());
-    fs::remove_file(out.join(".lock")).unwrap();
+    let lock = || {
+        drop(crate::try_lock_out(&out).unwrap());
+        fs::remove_file(out.join(".lock")).unwrap();
+        files()
+    };
+    assert_eq!(lock(), ["2026-05.parquet.part", "_parts"], "a folder without a state is no index: what it has is somebody's own");
+    fs::write(out.join("_state.tsv"), "").unwrap();
+    assert_eq!(lock(), ["_state.tsv"]);
+    fs::remove_file(out.join("_state.tsv")).unwrap();
     run();
     assert_eq!(files(), ["2026-07.parquet", "_unsealed.tsv"], "and that its month is not sealed yet");
     let _ = fs::remove_dir_all(&d);

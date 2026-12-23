@@ -231,7 +231,7 @@ pub fn keep_gone(out: &Path, mut left: Gone, st: &HashMap<String, FileState>, fo
 
 fn write(out: &Path, name: &str, mut files: Vec<(&String, &FileState)>) {
     let tmp = crate::parse::Scratch(out.join(format!("{name}.part")));
-    let stop = |e: std::io::Error| -> ! { panic!("cannot write {}: {e}. It is as it was: the next run reads the same lines again", out.join(name).display()) };
+    let stop = |e: std::io::Error| -> ! { panic!("cannot write {}: {e}. It is as it was: give the same command again", out.join(name).display()) };
     let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap_or_else(|e| stop(e)));
     writeln!(w, "path\tdev\tino\tsize\toffset\tlines\tsession\tlast_ms\tprefix_len\tprefix_hash\tfirst\tchain\tcopy_of\tmodel\tcwd\ttitle\tbranch\tversion\tvia\tchat\tfrom_user\ttail_hash").unwrap_or_else(|e| stop(e));
     files.sort_by_key(|x| x.0); // stable: the states of one path stay in their order

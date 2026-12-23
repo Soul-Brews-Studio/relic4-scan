@@ -4,7 +4,7 @@
 //!    "new", "grown", "rewritten", "unchanged", "gone", "before_range", "files", "bytes", "scan_secs", "secs",
 //!    "bad_lines" (lines read that were not JSON),
 //!    "months_changed" ([{"month", "had", "now", "gone", "same_keys"}]: months whose file was not the one that the last run left
-//!    when this one began, with their rows then and now; see manifest/check.rs),
+//!    when this one began, or that somebody changed while it was at work, with their rows then and now; see manifest/check.rs),
 //!    "unknown_types" ({"codex response_item/new_item": 185}: lines of a record type the parser does not know, and
 //!    under "(more types)" those of the types past the cap; see drift.rs), "rows", "sessions" (index only: the totals after it),
 //!    "diff": [[status, path, size, from], ...], "diff_total"}

@@ -48,7 +48,7 @@ Paths are relative to `~/.relic-scan`. Month files hold the rows; `meta/` holds 
 | `YYYY-MM.parquet` | message, thinking block, tool call or result | `sid`, `engine`, `ts`, `ts_th` (Bangkok), `role` (user, assistant, thinking), `kind` (call, result), `name` (tool), `text`, `body`, `err`, `sources`, `model`, `msg_id`, `out_tokens`, `in_tokens`, `cache_read`, `cache_write` |
 | `meta/sessions.parquet` | session | `sid`, `parent_sid`, `tier` (main, subagent, workflow-agent), `cat` (repo), `proj`, `first_ts`, `last_ts`, `last_ms`, `n_rows`, `user_text`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`, `tool_errors`, `cwd` (where the session began), `title` (its newest `custom-title`), `branch`, `version` (the agent's own, on its newest line that names one; NULL where none does), `via`, `chat`, `from_user` (the channel plugin, room and sender of the session's first channel message, e.g. `plugin:discord:discord`), `models` (the models that answered, most answers first) and `model_msgs` (their answer counts), `in_tokens`, `out_tokens`, `cache_read_tokens`, `cache_write_tokens` (summed over the session's API responses, each once; 0 where the transcript records none), `copies` (transcripts of it on disk; 0 when they were deleted) |
 | `meta/files.parquet`, `meta/jsonl.parquet` | transcript file | path, home, size, verdict |
-| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only), `file_hash` (of a sealed month: blake2b-16 of the file as the last run left it, so other text under the same keys shows too). `relic-scan seals --verify` reads each month again and checks it. Beside `months`, and only when there is one: `lost`, the months that lack rows they had, `{"2026-07": {"rows": 120, "at": <unix seconds when that was found>}}` |
+| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only), `file_hash` (of a sealed month: blake2b-16 of the file as the last run left it, so other text under the same keys shows too), `lacks` (only of a month in `lost`: the same as there, so that the entry of its copy in a store says it too). `relic-scan seals --verify` reads each month again and checks it. Beside `months`, and only when there is one: `lost`, the months that lack rows they had, `{"2026-07": {"rows": 120, "at": <unix seconds when that was found>}}` (`_lost.json` is a copy of it, as an older version that writes the list leaves it out) |
 | `meta/vaults.json`, `meta/vaults/<id>.json` | ψ vault, and its notes | plain JSON: id (a number made from the vault's path, so it stays the same), name, path, kind, notes, sections; notes as `[path, section, title, bytes, mtime_ms]` |
 
 **Start here: count everything once, by what it is.** The total is the number the app shows on Smart Scan; report a
@@ -146,15 +146,23 @@ mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
   hold rows of transcripts that are deleted by now.
 
 **A month file that is gone, cut or damaged.** A run reads a transcript again only when it changed, so what the file held does not
-come back by itself. Put the file back from a copy, if there is one (an S3 copy, a backup): the rows that came after the copy are
-missing then. Make a new index and `carry` this one into it, as above: that brings them back, and every row whose transcript is still
-on disk. Without a copy only this second step is left, and the rows of that month whose transcripts are deleted are lost. A file that
-no program can read stops every run: move it out of the folder first. Keep no copy of a month in the folder itself (`relic-scan`
-passes over a name like `2026-10 copy.parquet`, but `'*.parquet'` in a query counts it). Until a file with the rows is put back, each
-run, Health and `seals --verify` (exit code 1) say how many the month lacks; `lost` in `meta/months.json` is where that is kept, and
-taking a month out of it accepts the loss. When `seals --verify` calls a month `not sealed yet`, a run did not come to its end: the next
-`relic-scan run` seals it. And a file that the system does not let you open (`NOT READABLE for this user`) may be right: in both cases
-nothing is to be put back.
+come back by itself. If you have the file as the last run left it, and no run has been since, put it back, and nothing is missing.
+Otherwise make a new index and `carry` this one into it, as above: that has every row whose transcript is still on disk, and those that
+the file has now. If there is a copy of the file (an S3 copy, a backup), put it alone into another folder and `carry` that one too, which
+adds what only the copy has: `relic-scan carry ~/copy --out ~/.relic-scan.new` with `~/copy/2026-10.parquet`. Do not put it over the file
+in this folder: rows can have come in since the loss, and they would be gone. Without a copy, the rows of that month whose transcripts are
+deleted are lost.
+
+- A file that cannot be read as a month stops every run. Without a copy move it out of the folder first.
+- `SPOILED`: the content is not what the last run left, under the same size and time, as when a disk goes bad. A run stops when a row
+  comes into that month. Without a copy leave the file where it is, so that `carry` has its rows.
+- `not sealed yet`: a run did not come to its end, and the next `relic-scan run` seals the month. `NOT READABLE for this user`: the system
+  does not let you open the file, and it may be right. In both cases nothing is to be put back.
+- Until the file that went away is back, each run, Health and `seals --verify` (exit code 1) say how many rows the month lacks. They are
+  counted and not compared, so the number can be wrong after another file was put there. When the rows are gone for good, or you know that
+  none is missing, `relic-scan seals --accept 2026-10` takes the month as it is.
+- Keep no copy of a month in the folder itself: `relic-scan` passes over a name like `2026-10 copy.parquet`, but `'*.parquet'` in a query
+  counts it.
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next
@@ -203,9 +211,10 @@ mode 600; a file others can read is refused), which is what an app started from 
 
 Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-manifest.json`. Each object stores its sha256 in
 `x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store is refused unless `--overwrite`; both lists then keep what the store has for that month.
-A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`, nor is a
-month that lacks rows here that it had: its line says `changed`, the exit code is 1, and a line at the end says why. The copy there is then the one to
-put back; `no copy` says that the store does not have the month either.
+A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`. Nor is a
+month that lacks rows here that it had, unless the copy there lacks the same ones (`lacks` in its entry of `meta/months.json` there):
+how many rows the two have says nothing, as others can have come in since. Its line says `changed`, the exit code is 1, and a line at the
+end says why. The copy there is then the one to put back; `no copy` says that the store does not have the month either.
 It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another
 copy of a transcript, or a newer version packs the rows otherwise. Plain http is allowed only to this machine or the tailnet
 (`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store. Give each machine a prefix of its own: two exports to one

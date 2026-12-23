@@ -122,6 +122,11 @@ impl Ledger {
     }
 }
 
+/// Does it know no version of any file? One that is not there knows none.
+pub fn is_empty(out: &Path) -> bool {
+    fs::read(path(out)).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |b| b.iter().filter(|&&c| c == b'\n').count() < 2)
+}
+
 pub fn path(out: &Path) -> PathBuf {
     out.join("_ledger.tsv")
 }

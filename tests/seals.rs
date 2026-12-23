@@ -177,20 +177,43 @@ fn a_run_that_failed_after_its_merge_is_no_damage() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// A carry that did not come to its end: each run says to give it again, until that was done, and then nobody does.
+/// A carry that does not come to its end (here: OUT/meta takes no file): each run says to give it again, until that was done, and then
+/// nobody does. When the new index has taken the older one's place in the meantime, nobody is told to carry it into itself.
 #[test]
 fn a_carry_without_an_end_is_said_until_it_is_given_again() {
+    use std::os::unix::fs::PermissionsExt;
     let d = dir("uncarried");
-    let (root, out) = (d.join("a"), index(&d, "a", &["one"]));
-    let old = fs::canonicalize(index(&d, "old", &["one", "two"])).unwrap();
-    fs::remove_dir_all(d.join("old")).unwrap();
-    fs::write(out.join("_unsealed.tsv"), format!("carry\t{}\n", old.display())).unwrap();
-    let again = format!("`relic-scan carry {}` into this index did not come to its end: give it again", old.display());
-    assert!(run(&root, &out).contains(&again) && run(&root, &out).contains(&again));
-    let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", out.to_str().unwrap()]);
-    let said = String::from_utf8_lossy(&r.stderr);
-    assert!(r.status.success() && said.contains("1 rows carried over") && !said.contains("give it again"), "{said}");
-    assert!(!out.join("_unsealed.tsv").exists() && !run(&root, &out).contains("give it again"));
+    let (root, old) = (d.join("a"), index(&d, "a", &["one"]));
+    let old = fs::canonicalize(old).unwrap();
+    let new = d.join("new");
+    fs::remove_dir_all(&root).unwrap();
+    say(&root, 6, &["june"]);
+    run(&root, &new);
+    let carry = |old: &std::path::Path, new: &std::path::Path| {
+        let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", new.to_str().unwrap()]);
+        (r.status.success(), String::from_utf8_lossy(&r.stderr).into_owned())
+    };
+    let mode = |m| fs::set_permissions(new.join("meta"), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let (ok, said) = carry(&old, &new);
+    mode(0o755);
+    assert!(!ok && said.contains("Give this carry again"), "{said}");
+    let begins = format!("`relic-scan carry {}` into this index did not come to its end", old.display());
+    let again = format!("{begins}: give it again");
+    assert!(run(&root, &new).contains(&again) && run(&root, &new).contains(&again));
+    // the two `mv` of the upgrade
+    let (away, out) = (d.join("away"), old.clone());
+    fs::rename(&old, &away).unwrap();
+    assert!(run(&root, &new).contains("If you moved it, give the carry again with its new path"));
+    fs::rename(&new, &out).unwrap();
+    for _ in 0..2 {
+        let said = run(&root, &out);
+        assert!(said.contains(&begins) && said.contains("is not there any more") && !said.contains(&again), "{said}");
+    }
+    let (ok, said) = carry(&away, &out);
+    assert!(ok && !said.contains("did not come to its end"), "{said}");
+    assert!(!out.join("_unsealed.tsv").exists() && !run(&root, &out).contains("did not come to its end"));
+    assert_eq!(seals(&out, &["--verify"]).1.len(), 3, "June, July and the head line");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -220,8 +243,10 @@ fn a_loss_is_not_forgotten_by_the_next_run() {
     refused("3 rows");
     assert!(run(&root, &out).contains("the month 2026-07 lacks 3 rows that it had"), "each run says it");
     put(&copy, &month);
+    refused("1 row"); // it counts from when it is there
     let said = run(&root, &out);
     assert!(said.contains("is not the one that the last run left: it had 1 row then, and has 3 rows now") && said.contains("came after the copy"), "{said}");
+    assert!(said.contains("the month 2026-07 lacks 1 row that it had"), "{said}");
     refused("1 row");
     // the way that the message says: a new index, and this one carried into it
     let new = d.join("new");
@@ -230,6 +255,81 @@ fn a_loss_is_not_forgotten_by_the_next_run() {
     let said = String::from_utf8_lossy(&r.stderr);
     assert!(r.status.success() && said.contains("lacks 1 row that it had") && said.contains("cannot be carried over"), "{said}");
     assert!(seals(&new, &["--verify"]).0 == Some(0) && seals(&new, &[]).1[1].contains(" 4 "), "{:?}", seals(&new, &[]));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The file is lost, and the transcripts of its rows are deleted: a copy of it, alone in a folder, is carried into the new index too.
+#[test]
+fn a_copy_of_a_lost_month_is_carried_from_a_folder_of_its_own() {
+    let d = dir("copy-alone");
+    let (root, out, new, copy) = (d.join("a"), index(&d, "a", &["one", "two", "three"]), d.join("new"), d.join("copy"));
+    fs::create_dir_all(&copy).unwrap();
+    fs::rename(out.join("2026-07.parquet"), copy.join("2026-07.parquet")).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    say(&root, 7, &["late"]);
+    assert!(run(&root, &out).contains("is gone, 3 rows with it"));
+    run(&root, &new);
+    let rows = |old: &Path| {
+        let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", new.to_str().unwrap()]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        seals(&new, &[]).1[1].split_whitespace().nth(1).unwrap().to_string()
+    };
+    assert_eq!((rows(&out), rows(&copy), rows(&copy)), ("1".into(), "4".into(), "4".into()));
+    assert_eq!(fs::read_dir(&copy).unwrap().flatten().filter(|e| e.path().extension().is_some()).count(), 1, "it is only read");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// `rm OUT/*` leaves the folder `meta`. The next run reads everything again, and nobody misses the rows that are there.
+#[test]
+fn an_index_that_begins_anew_misses_nothing() {
+    let d = dir("anew");
+    let (root, out) = (d.join("a"), index(&d, "a", &["one", "two"]));
+    fs::remove_file(out.join("2026-07.parquet")).unwrap();
+    assert!(run(&root, &out).contains("is gone, 2 rows with it") && run(&root, &out).contains("lacks 2 rows"));
+    for e in fs::read_dir(&out).unwrap().flatten().filter(|e| e.path().is_file()) {
+        fs::remove_file(e.path()).unwrap();
+    }
+    assert_eq!(seals(&out, &["--verify"]).0, Some(1), "as long as it is not made anew");
+    let said = run(&root, &out);
+    assert!(!said.contains("the file of the month") && !said.contains("lacks"), "{said}");
+    assert!(seals(&out, &["--verify"]).0 == Some(0) && !run(&root, &out).contains("lacks"));
+    // the state and one month are gone, and the other one is there
+    say(&root, 6, &["june"]);
+    run(&root, &out);
+    for name in ["_state.tsv", "_ledger.tsv", "2026-06.parquet"] {
+        fs::remove_file(out.join(name)).unwrap();
+    }
+    let said = run(&root, &out);
+    assert!(said.contains("the file of the month 2026-06 is gone, 1 row with it. Nothing here says which transcripts were read"), "{said}");
+    assert!(seals(&out, &["--verify"]).0 == Some(0) && !run(&root, &out).contains("lacks"));
+    // a month is taken as it is
+    fs::remove_file(out.join("2026-06.parquet")).unwrap();
+    assert!(run(&root, &out).contains("1 row with it. A run reads a transcript again only when it changed"));
+    assert_eq!((seals(&out, &["--verify"]).0, seals(&out, &["--accept", "2026-05"]).0), (Some(1), Some(1)));
+    assert_eq!((seals(&out, &["--accept", "2026-06"]).0, seals(&out, &["--verify"]).0), (Some(0), Some(0)));
+    assert!(!run(&root, &out).contains("lacks"));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A dry run, and a carry of this index into another, make no new list. That it cannot be read is said by them as well.
+#[test]
+fn a_list_that_cannot_be_read_is_said_by_whoever_needs_it() {
+    let d = dir("unread");
+    let (root, out, new) = (d.join("a"), index(&d, "a", &["one"]), index(&d, "new", &["two"]));
+    let list = out.join("meta/months.json");
+    let good = fs::read(&list).unwrap();
+    let said = |args: &[&str]| {
+        let r = relic_scan(args);
+        assert!(r.status.success());
+        String::from_utf8_lossy(&r.stderr).contains("months.json cannot be read")
+    };
+    let (root, out, new) = (root.to_str().unwrap(), out.to_str().unwrap(), new.to_str().unwrap());
+    for cut in [false, true] {
+        fs::write(&list, if cut { &good[..good.len() / 2] } else { &good }).unwrap();
+        assert_eq!(said(&["run", "--dry-run", "--agent", "t@x", "--root", root, "--out", out]), cut);
+        assert_eq!(said(&["carry", out, "--out", new]), cut);
+        assert_eq!(said(&["run", "--agent", "t@x", "--root", root, "--out", out]), cut);
+    }
     let _ = fs::remove_dir_all(&d);
 }
 

@@ -264,17 +264,18 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     // a row that OUT lost with a month's file would pass for one that today's rules do not give
     let found = manifest::check(out, true)?;
     let missing = |found: &[manifest::Changed], of: &Path| -> Vec<String> {
-        found.iter().filter(|c| c.lost()).map(|c| c.to_string()).chain(manifest::lost(of).iter().map(|l| l.to_string())).collect()
+        found.iter().filter(|c| c.lost()).map(|c| c.to_string()).chain(manifest::still_lack(of, found).iter().map(|l| l.to_string())).collect()
     };
     if let Some(l) = missing(&found, out).first() {
         return Err(format!("{}: {l}. Make a new index and carry this one into it, and what else you have of it", out.display()));
     }
+    manifest::say_unread("carry", old);
     for l in missing(&manifest::check(old, false)?, old) {
         eprintln!("carry: {}: {l}. What no transcript on disk gives any more cannot be carried over", old.display());
     }
-    manifest::say("carry", &found);
+    manifest::say("carry", &found, false);
     if !dry_run {
-        manifest::take(out, "carry", &found, Some(old))?;
+        manifest::take(out, "carry", &found, Some(old), &|| Ok(()))?;
     }
     let (kinds, days) = (kinds(out)?, range::Range::read(out));
     let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
@@ -473,7 +474,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     manifest::begin_carry(out, old);
     parse::publish(out, &merged);
     drop(scratch);
-    manifest::placed(out, "carry").map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
+    manifest::placed(out, "carry", false, &|| Ok(())).map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
     state::keep_gone(out, left, &st, state::both);
     manifest::end_carry(out, old);
     meta::build(out, &agent, &st, threads);

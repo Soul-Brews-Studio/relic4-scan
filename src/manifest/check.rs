@@ -2,17 +2,23 @@
 //! when the merged ones are in their places (`placed`), before one is sent to a store (`as_sealed`), and for `relic-scan seals
 //! --verify` (`verify`).
 //!
-//! OUT/_unsealed.tsv is there while a run is at work, and stays when it does not come to its end (it was killed, or the disk was full):
+//! OUT/_unsealed.tsv is there from when a run has a month to put in its place until its state is written, and stays when it does not
+//! come that far (it was killed, or the disk was full):
 //!
-//!   merged  month  rows  bytes   a month file that this program wrote, said before it is put in its place: no other program's work
-//!   carry   path                 an older index of which only a part is here yet; only the same `carry`, given again, ends this
+//!   merged  month  rows  bytes  size  time   a month file that this program wrote, said before it is put in its place: no other
+//!                                program's work. With the size and time of the file that it was merged from, 0 if there was none
+//!   carry   path                 an older index of which only a part is here yet; a `carry` of it that comes to its end ends this
 
 use super::*;
 use std::collections::HashSet;
 
-/// What brings rows back that a month has lost.
-const WAY_BACK: &str = "A run reads a transcript again only when it changed, so they do not come back by themselves: put the file back from a \
-                        copy, then make a new index and `relic-scan carry` this one into it; without a copy, only the second step (AGENTS.md)";
+/// What brings rows back that a month has lost. The file has the rows that came in since, and a copy that is put over it has not.
+pub(super) const WAY_BACK: &str = "A run reads a transcript again only when it changed, so they do not come back by themselves: make a new index and \
+                        `relic-scan carry` this one into it. If you have a copy of the file, put it alone into another folder and carry that \
+                        one too (AGENTS.md)";
+
+/// Without a state and a ledger it is otherwise.
+const ALL_AGAIN: &str = "Nothing here says which transcripts were read, so all of them are read again, and the rows of those that are on disk come back";
 
 /// A month file that is not the one that the last run left: the rows it had then, and has now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,8 +42,8 @@ impl Changed {
     pub fn advice(&self) -> &'static str {
         if self.lost() {
             WAY_BACK
-        } else if self.same_keys {
-            "It is taken as it is"
+        } else if self.same_keys || self.had == 0 {
+            "It is taken as it is" // what a month that is there again lacks still is counted, and said beside this
         } else {
             "It is taken as it is. A run of an older version that was killed leaves such a file. If you put it back from a copy, the rows \
              that came after the copy are not in it: a new index and `relic-scan carry` of this one bring them back (AGENTS.md)"
@@ -58,39 +64,19 @@ impl std::fmt::Display for Changed {
     }
 }
 
-/// A month that lacks rows it had, and when a run found that (unix seconds).
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Lacks {
-    pub month: String,
-    pub rows: u64,
-    pub at: i64,
-}
-
-impl Lacks {
-    pub fn advice(&self) -> &'static str {
-        WAY_BACK
-    }
-}
-
-impl std::fmt::Display for Lacks {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let day = chrono::DateTime::from_timestamp(self.at, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string());
-        write!(f, "the month {} lacks {} that it had (found on {})", self.month, rows(self.rows), day.unwrap_or_default())
-    }
-}
-
-/// The months that lack rows they had. Their transcripts count as read, so no run brings the rows back; and a copy of such a month
-/// elsewhere is better than its file here.
-pub fn lost(out: &Path) -> Vec<Lacks> {
-    load(out).unwrap_or_default().lost.into_iter().map(|(month, l)| Lacks { month, rows: l.rows, at: l.at }).collect()
-}
-
 /// OUT/_unsealed.tsv.
 #[derive(Default)]
 struct Left {
-    /// each month with its rows and bytes, in the order they were written
-    merged: Vec<(String, u64, u64)>,
+    /// in the order they were written
+    merged: Vec<Wrote>,
     carries: Vec<String>,
+}
+
+struct Wrote {
+    month: String,
+    rows: u64,
+    bytes: u64,
+    from: Stamp,
 }
 
 fn unsealed(out: &Path) -> PathBuf {
@@ -102,19 +88,25 @@ impl Left {
         let mut l = Left::default();
         for line in fs::read(unsealed(out)).unwrap_or_default().split(|&b| b == b'\n') {
             match std::str::from_utf8(line).unwrap_or("").split('\t').collect::<Vec<_>>()[..] {
-                ["merged", month, rows, bytes] => l.merged.extend(rows.parse().ok().zip(bytes.parse().ok()).map(|(r, b)| (month.into(), r, b))),
+                ["merged", month, rows, bytes, size, time] => l.merged.extend((|| {
+                    Some(Wrote { month: month.into(), rows: rows.parse().ok()?, bytes: bytes.parse().ok()?, from: (size.parse().ok()?, time.parse().ok()?) })
+                })()),
                 ["carry", old] => l.carries.push(old.into()),
                 _ => {} // torn by a crash
             }
         }
         l
     }
-    /// The rows of the month's file, if a run wrote it as it is. A copy of it has another time, so only its size is asked.
-    fn wrote(&self, out: &Path, month: &str) -> Option<u64> {
-        let (of, f) = (self.merged.iter().filter(|w| w.0 == month).collect::<Vec<_>>(), file(out, month));
+    /// The note of the month's file, if a run wrote it as it is. A copy of it has another time, so only its size is asked.
+    fn wrote(&self, out: &Path, month: &str) -> Option<&Wrote> {
+        let (of, f) = (self.merged.iter().filter(|w| w.month == month).collect::<Vec<_>>(), file(out, month));
         let bytes = stamp(&f).ok().filter(|_| !of.is_empty())?.0;
         let rows = open_month(&f).ok()?.metadata().file_metadata().num_rows() as u64;
-        of.iter().any(|w| (w.1, w.2) == (rows, bytes)).then_some(rows)
+        of.into_iter().rfind(|w| (w.rows, w.bytes) == (rows, bytes))
+    }
+    /// Did a run make the month's file of the one that has this entry? It can have fewer rows then: those that say the same are one.
+    fn went_on(&self, out: &Path, e: &Entry) -> bool {
+        self.wrote(out, &e.month).is_some_and(|w| w.rows >= e.rows || w.from == (e.bytes, e.mtime_ms))
     }
 }
 
@@ -124,11 +116,12 @@ fn note(out: &Path, lines: &str) {
     wrote.unwrap_or_else(|e| panic!("cannot write {}: {e}", p.display()));
 }
 
-/// The months that are to be put in place now: (month, rows, the file that is renamed). It is on disk before they are.
-pub(crate) fn announce<'a>(out: &Path, all: impl Iterator<Item = (&'a str, u64, &'a Path)>) {
-    let line = |(month, rows, file): (&str, u64, &Path)| match stamp(file) {
-        Ok((bytes, _)) => format!("merged\t{month}\t{rows}\t{bytes}\n"),
-        Err(e) => panic!("{} cannot be read: {e}. No month was put in its place", file.display()),
+/// The months that are to be put in place now: (month, rows, the file that is renamed, size and time of the one that it was merged from).
+/// It is on disk before they are.
+pub(crate) fn announce<'a>(out: &Path, all: impl Iterator<Item = (&'a str, u64, &'a Path, Option<Stamp>)>) {
+    let line = |(month, rows, file, from): (&str, u64, &Path, Option<Stamp>)| match (stamp(file), from.unwrap_or_default()) {
+        (Ok((bytes, _)), (size, time)) => format!("merged\t{month}\t{rows}\t{bytes}\t{size}\t{time}\n"),
+        (Err(e), _) => panic!("{} cannot be read: {e}. No month was put in its place", file.display()),
     };
     note(out, &all.map(line).collect::<String>());
 }
@@ -142,13 +135,19 @@ pub(crate) fn begin_carry(out: &Path, old: &Path) {
     note(out, &format!("carry\t{}\n", name_of(old)));
 }
 
-pub(crate) fn end_carry(out: &Path, old: &Path) {
-    clear(out, |c| c != name_of(old));
+/// Is the older index not there any more, under the name that it was carried by? After an upgrade this one has its path (AGENTS.md).
+fn moved(out: &Path, old: &str) -> bool {
+    !Path::new(old).is_dir() || old == name_of(out)
 }
 
-/// The list is as the files are. A carry that did not come to its end is still to be said, as long as there is something to carry.
+/// One that was moved since its carry was cut off is most likely this one.
+pub(crate) fn end_carry(out: &Path, old: &Path) {
+    clear(out, |c| c != name_of(old) && !moved(out, c));
+}
+
+/// The list is as the files are. A carry that did not come to its end is said until one does: rows can be missing here.
 pub fn settled(out: &Path) {
-    clear(out, |old| Path::new(old).is_dir());
+    clear(out, |_| true);
 }
 
 fn clear(out: &Path, stays: impl Fn(&str) -> bool) {
@@ -186,6 +185,13 @@ pub(crate) fn way_on(p: &Path, why: &dyn std::fmt::Display) -> String {
              carry` this one into it: that brings back the rows whose transcripts are still on disk (AGENTS.md)", p.1)
 }
 
+/// That a file has other content than it was sealed with, and nobody wrote it, by its size and time: a disk that goes bad, for one. It
+/// can be read, so it stays where it is: moved out of the folder, `carry` would not have its rows.
+fn spoiled(p: &Path) -> String {
+    format!("{} is not what was sealed, though its size and time are as they were. Put it back from a copy. Without one leave it where it is, make \
+             a new index and `relic-scan carry` this one into it: only the rows that no transcript on disk gives are taken from it (AGENTS.md)", p.display())
+}
+
 /// The months as the last run left them, before anything is written: those that lost rows, because their file is gone or was
 /// replaced by a smaller one, and those whose file another program wrote. The merge makes a new file for a row that comes in, and
 /// `take` a new seal for whatever is there, so this is asked first. Err: a month file cannot be read, and a run would stop in its
@@ -194,57 +200,70 @@ pub fn check(out: &Path, deep: bool) -> Result<Vec<Changed>, String> {
     compare(out, deep, false).map_err(|e| format!("{e}. Nothing was written"))
 }
 
-/// What `check` found, to the one who runs this.
-pub fn say(who: &str, found: &[Changed]) {
-    found.iter().for_each(|c| eprintln!("{who}: {c}. {}", c.advice()));
+/// What `check` found, to the one who runs this. `again`: every transcript will be read (`anew`).
+pub fn say(who: &str, found: &[Changed], again: bool) {
+    found.iter().for_each(|c| eprintln!("{who}: {c}. {}", if again && c.lost() { ALL_AGAIN } else { c.advice() }));
 }
 
 /// The list as the files are, before a run changes one: what `check` found missing is kept in it, whatever becomes of the run.
 /// `now`: the older index that is being carried, if one is.
-pub fn take(out: &Path, who: &str, found: &[Changed], now: Option<&Path>) -> Result<(), String> {
+pub fn take(out: &Path, who: &str, found: &[Changed], now: Option<&Path>, still: Still) -> Result<(), String> {
     let left = Left::of(out);
-    renew(out, &bangkok_month(), found)?;
+    if anew(out) && months_in(out).is_empty() && let Some(n) = list(out).ok().map(|l| l.len()).filter(|&n| n > 0) {
+        eprintln!("{who}: the list of {n} months in {} is of an index that is gone, with its months, state and ledger: this one begins anew", path(out).display());
+    }
+    renew(out, &bangkok_month(), found, anew(out), still)?;
     if !left.merged.is_empty() {
         eprintln!("{who}: the last run did not come to its end; this one goes on from what it wrote");
     }
     let now = now.map(name_of);
-    for old in left.carries.into_iter().filter(|c| now.as_ref() != Some(c)) {
-        eprintln!("{who}: `relic-scan carry {old}` into this index did not come to its end: {}", if Path::new(&old).is_dir() { "give it again" }
-            else { "a part of its rows is missing here, and it is not there any more" });
+    for old in left.carries {
+        match moved(out, &old) {
+            true if now.is_none() => eprintln!("{who}: `relic-scan carry {old}` into this index did not come to its end, and the older index is not there any more: \
+                rows of it can be missing here. If you moved it, give the carry again with its new path; if it is gone for good, take its line out of {}", unsealed(out).display()),
+            false if now.as_ref() != Some(&old) => eprintln!("{who}: `relic-scan carry {old}` into this index did not come to its end: give it again"),
+            _ => {}
+        }
     }
     settled(out);
     Ok(())
 }
 
 /// The months of this run are in their places: the list as they are now. What somebody else did to a month while it was at work.
-/// Err: the list cannot be written, or a month not be read; the state must not say then that the rows of this run were read.
-pub fn placed(out: &Path, who: &str) -> Result<Vec<Changed>, String> {
+/// Err: the list cannot be written, or a month not be read; the state must not say then that the rows of this run were read. `again`:
+/// this run has read every transcript there is, as it knew of none.
+pub fn placed(out: &Path, who: &str, again: bool, still: Still) -> Result<Vec<Changed>, String> {
     let found = compare(out, false, true)?;
-    renew(out, &bangkok_month(), &found)?;
-    say(who, &found);
+    renew(out, &bangkok_month(), &found, again, still)?;
+    say(who, &found, false);
     Ok(found)
 }
 
 /// `after`: when the months of a run are in their places. Their rows count as read from then on, before that only those of the list do.
 fn compare(out: &Path, deep: bool, after: bool) -> Result<Vec<Changed>, String> {
-    let (all, left) = (load(out).unwrap_or_default(), Left::of(out)); // a list that cannot be read: `renew` says so
+    let (all, left) = (known(out).unwrap_or_default(), Left::of(out)); // a list that cannot be read: `renew` says so
+    let lost = all.lost.unwrap_or_default();
     let mut names: Vec<String> = all.months.iter().map(|e| e.month.clone()).chain(months_in(out)).collect();
-    names.extend(left.merged.iter().filter(|_| after).map(|w| w.0.clone()));
+    names.extend(left.merged.iter().filter(|_| after).map(|w| w.month.clone()));
     names.sort();
     names.dedup();
     let look = |m: &str| -> Result<Option<Changed>, String> {
         let f = file(out, m);
         let bad = |why: String| way_on(&f, &why);
-        let mine = left.merged.iter().rfind(|w| after && w.0 == m).map(|w| w.1);
+        let mine = left.merged.iter().rfind(|w| after && w.month == m).map(|w| w.rows);
         let e = all.months.iter().find(|e| e.month == m && mine.is_none());
         // one that went away, and is missed since: what is there now has come back
-        let had = mine.or(e.map(|e| e.rows)).or(all.lost.contains_key(m).then_some(0));
+        let had = mine.or(e.map(|e| e.rows)).or(lost.contains_key(m).then_some(0));
         let changed = |now, gone, same_keys| had.map(|had| Changed { month: m.into(), had, now, gone, same_keys });
         if !fs::metadata(&f).map_or_else(|e| crate::state::is_there(&e), |md| md.is_file()) {
             return Ok(changed(0, true, false).filter(Changed::lost));
         }
         let now = stamp(&f).map_err(|e| bad(e.to_string()))?;
-        if had.is_none() || e.is_some_and(|e| now == (e.bytes, e.mtime_ms)) || left.wrote(out, m).is_some_and(|n| Some(n) >= had) {
+        let by_run = || match e {
+            Some(e) => left.went_on(out, e),
+            None => left.wrote(out, m).is_some_and(|w| Some(w.rows) >= had),
+        };
+        if had.is_none() || e.is_some_and(|e| now == (e.bytes, e.mtime_ms)) || by_run() {
             // no run has sealed it, or it is as one left it: is it read before the run ends?
             let read = had.is_none() || e.is_some_and(|e| e.sealed && e.file_hash.is_empty()) || !crate::meta::counted(out, m);
             return if deep && read { read_whole(&f).map(|_| None) } else { open_month(&f).map(|_| None) }.map_err(bad);
@@ -264,21 +283,57 @@ fn compare(out: &Path, deep: bool, after: bool) -> Result<Vec<Changed>, String> 
     crate::ledger::each_path(&names, 0, |_, m| look(m)).into_iter().filter_map(Result::transpose).collect()
 }
 
-/// Before a month is merged: is its file the one of the list, so that a part of it can go along unread? Err: somebody changed it since
-/// this run began, or it is another one though its size and time are the same, as when a disk goes bad: the merge would seal that.
-pub(crate) fn before_merge(out: &Path, month: &str) -> Result<bool, String> {
+/// That somebody changed a month under the hands of a run. The next one begins with what is there then, and says what is missing.
+pub(crate) fn meanwhile(f: &Path) -> String {
+    let what = if f.exists() { "was changed by another program" } else { "went away" };
+    format!("{} {what} while this run was at work: run again", f.display())
+}
+
+/// Is each month in the list that is made `now` as it was `found`? What somebody did to one since would pass for what a run left.
+pub(super) fn as_found(out: &Path, found: &[Changed], before: &[Entry], now: &[Entry]) -> Result<(), String> {
+    let (left, of) = (Left::of(out), |m: &str| now.iter().find(|e| e.month == m));
+    let is = |m: &str, rows: u64| if of(m).map_or(0, |e| e.rows) == rows { Ok(()) } else { Err(meanwhile(&file(out, m))) };
+    found.iter().try_for_each(|c| is(&c.month, c.now))?;
+    for e in before.iter().filter(|e| !found.iter().any(|c| c.month == e.month)) {
+        if of(&e.month).is_none_or(|n| n.keys != e.keys && left.wrote(out, &e.month).is_none()) {
+            return Err(meanwhile(&file(out, &e.month)));
+        }
+    }
+    Ok(())
+}
+
+/// The list of an index that a program reads and does not make anew, when it cannot be read.
+pub fn say_unread(who: &str, out: &Path) {
+    if let Err(e) = list(out) {
+        eprintln!("{who}: {e}. Whether a month is gone or lacks rows is not known");
+    }
+}
+
+/// Before a month is merged: its file is the one of the list, and a part of it can go along unread. Its size and time, by which `publish`
+/// knows it again; none if there is no file. Err: somebody changed it since this run began, or it is another one though its size and time
+/// are the same: the merge would seal that.
+pub(crate) fn before_merge(out: &Path, month: &str) -> Result<Option<Stamp>, String> {
     let entry = list(out).ok().and_then(|l| l.into_iter().find(|e| e.month == month));
-    let (f, Some(e)) = (file(out, month), entry) else { return Ok(true) };
-    match stamp(&f) {
-        Ok(now) if now == (e.bytes, e.mtime_ms) => {}
+    let f = file(out, month);
+    let now = match stamp(&f) {
         Err(e) if crate::state::is_there(&e) => return Err(way_on(&f, &e)),
-        now => return Err(format!("{} {} while this run was at work. No month was put in its place: run again", f.display(),
-                                  if now.is_ok() { "was changed by another program" } else { "went away" })),
+        s => s.ok(),
+    };
+    let Some(e) = entry else {
+        // `take` has made the list of all the months that were there
+        return if now.is_some() && path(out).exists() { Err(meanwhile(&f)) } else { Ok(now) };
+    };
+    if now != Some((e.bytes, e.mtime_ms)) {
+        return Err(meanwhile(&f));
     }
     if !e.file_hash.is_empty() && hash_of(&f).map_err(|e| way_on(&f, &e))? != e.file_hash {
-        return Err(way_on(&f, &"its content is not what was sealed, though its size and time are"));
+        return Err(match read_whole(&f) {
+            _ if stamp(&f).ok() != now => meanwhile(&f),
+            Ok(_) => spoiled(&f),
+            Err(e) => way_on(&f, &e),
+        });
     }
-    Ok(true)
+    Ok(now)
 }
 
 /// Is the month's file, if it has a seal, still the one that was sealed? If not, why, and who says more or helps.
@@ -310,6 +365,9 @@ pub enum Now {
     Changed(u64),
     /// the same rows with other text or columns
     Text,
+    /// it holds other rows or other text, this many, under the size and time that the last run left: no run notices that before it
+    /// merges the month
+    Spoiled(u64),
     /// the file cannot be read as a month
     Damaged(String),
     /// the system does not give what is in it: no right to read it, a disk that is not there
@@ -350,7 +408,8 @@ pub fn verify(out: &Path) -> Result<Vec<(Entry, Now)>, String> {
             Ok(match n.keys == if open { &e.keys } else { &e.sealed_keys }.as_str() {
                 true if open => Now::Open,
                 true if e.file_hash.is_empty() => Now::Rows,
-                _ if left.wrote(out, m).is_some_and(|n| n >= e.rows) => Now::Unsealed(n.rows),
+                _ if stamp(&f).is_ok_and(|s| s == (e.bytes, e.mtime_ms)) => Now::Spoiled(n.rows),
+                _ if left.went_on(out, e) => Now::Unsealed(n.rows),
                 _ if !known.contains(m) => Now::Unknown(n.rows),
                 false => Now::Changed(n.rows),
                 true => Now::Text,
