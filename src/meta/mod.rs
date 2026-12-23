@@ -26,9 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
+use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder};
 use arrow::datatypes::{Field, Schema};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
@@ -143,7 +142,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
                 let a = match load_cache(&cp, &stamp, agent) {
                     Some(a) => a,
                     None => {
-                        let a = month_agg(&src, agent);
+                        let a = month_agg(&src);
                         save_cache(&cp, &stamp, agent, &a);
                         redone.fetch_add(1, Ordering::Relaxed);
                         a
@@ -443,7 +442,8 @@ pub fn month_file(out: &Path, m: &str) -> Option<std::path::PathBuf> {
     (ok && p.is_file()).then_some(p)
 }
 
-/// Every month file in OUT, oldest first: {month, bytes, modified_ms} (for the Export view's list of months).
+/// Every month file in OUT, oldest first: {month, bytes, modified_ms} (for the Export view's list of months), and the rows of each
+/// month as the last run left them (for Health: a month that lost rows and has them again).
 pub fn months(out: &Path) -> serde_json::Value {
     let mut v: Vec<(String, u64, i64)> = std::fs::read_dir(out).into_iter().flatten().flatten().filter_map(|e| {
         let n = e.file_name().to_string_lossy().to_string();
@@ -454,5 +454,6 @@ pub fn months(out: &Path) -> serde_json::Value {
         Some((m, md.len(), t))
     }).collect();
     v.sort();
-    serde_json::json!({"out": out.display().to_string(), "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
+    let rows: serde_json::Map<_, _> = crate::manifest::list(out).unwrap_or_default().into_iter().map(|e| (e.month, e.rows.into())).collect();
+    serde_json::json!({"out": out.display().to_string(), "rows": rows, "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
 }

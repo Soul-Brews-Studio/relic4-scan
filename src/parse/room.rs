@@ -50,7 +50,7 @@ impl Drop for Leaves<'_> {
     }
 }
 
-/// What the merges of a run may hold together: a quarter of the machine's memory, at most 8 GB. More saves little time, and
+/// What the merges of a run may hold together: a quarter of the machine's memory, 1 GB at least and 8 GB at most. More saves little time, and
 /// only when many months are new at once. RELIC_SCAN_MEM changes it: "16G", "500M", "1.5 GB".
 pub(super) fn budget() -> u64 {
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };

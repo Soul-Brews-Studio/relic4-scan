@@ -129,6 +129,12 @@ pub fn session_in_name(path: &str) -> &str {
     if uuid { id } else { "" }
 }
 
+/// The session of a stored row. A release before v26.12.23 left it empty for a line that names none and stands before the one
+/// that does, or in a file that has lost it: the name of its file has the id, as for a line read today (#147).
+pub fn session_or_named<'a>(sid: &'a str, file: &'a str) -> &'a str {
+    if sid.is_empty() { session_in_name(file) } else { sid }
+}
+
 pub struct Extract {
     pub typ: String,
     pub role: String,

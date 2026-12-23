@@ -390,11 +390,33 @@ fn a_rollout_without_its_first_line_stays_in_its_session() {
     let half = all.iter().position(|l| l.contains(r#""text":"four""#)).unwrap() + 1;
     fs::write(&p, all[1..half].concat()).unwrap();
     let ctx = index(&[(&p, &Ctx::default())], &grown, 1 << 20).remove(0);
-    assert_eq!(ctx.session, "", "no line names it");
+    assert_eq!(ctx.session, id, "no line names it, the file does");
     fs::write(&p, all[1..].concat()).unwrap();
     index(&[(&p, &ctx)], &grown, 1 << 20);
     assert_eq!(sids(&grown), want);
     assert_eq!(rows(&grown).len(), rows(&whole).len());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A fork's file holds its parent's first line as well. Without its own, all of it went to the parent's session.
+#[test]
+fn a_fork_without_its_first_line_is_not_its_parent() {
+    let d = tmp("headless-fork");
+    let (fork, parent) = ("019f0000-0000-7000-8000-0000000000ff", "019f0000-0000-7000-8000-0000000000aa");
+    let meta = |id: &str| line("session_meta", 0, &format!(r#"{{"id":"{id}","cwd":"/w"}}"#));
+    let say = |at, t: &str| line("response_item", at, &format!(r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{t}"}}]}}"#));
+    let p = d.join(format!("rollout-2026-07-06T02-00-00-{fork}.jsonl"));
+    let sids = |out: &Path| {
+        let b = merge::month_reader(&out.join("2026-07.parquet")).build().unwrap();
+        b.flat_map(|b| merge::col_str(&b.unwrap(), "sid").iter().map(|s| s.unwrap_or("").to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    fs::write(&p, [meta(parent), say(1, "asked before the fork"), say(2, "asked after it")].concat()).unwrap();
+    index(&[(&p, &Ctx::default())], &d.join("cut"), 1 << 20);
+    assert_eq!(sids(&d.join("cut")), [fork, fork]);
+    // one that began as a copy of the parent's file, which the ledger knows, and goes on
+    let half = Ctx { offset: 0, session: parent.into(), ..Ctx::default() };
+    let c = index(&[(&p, &half)], &d.join("known"), 1 << 20);
+    assert_eq!((sids(&d.join("known")), c[0].session.as_str()), (vec![fork.to_string(); 2], fork));
     let _ = fs::remove_dir_all(&d);
 }
 

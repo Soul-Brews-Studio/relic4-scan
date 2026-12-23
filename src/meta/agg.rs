@@ -212,20 +212,21 @@ impl Usages {
     }
 }
 
-pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
-    let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap()).unwrap();
+pub(super) fn month_agg(path: &Path) -> MonthAgg {
+    let b = crate::parse::merge::month_reader(path);
     // model and the token columns came later: a month written before them has none
-    let want = ["s", "sid", "role", "kind", "err", "ts", "ts_th", "text", "sources", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
+    let want = ["s", "sid", "role", "kind", "err", "ts", "ts_th", "text", "sources", "machines", "model", "msg_id", "out_tokens", "in_tokens", "cache_read",
+                "cache_write"];
     let idx: Vec<usize> = want.iter().filter_map(|n| b.schema().index_of(n).ok()).collect();
     let mask = ProjectionMask::roots(b.parquet_schema(), idx);
-    let rd = b.with_projection(mask).with_batch_size(16_384).build().unwrap();
-    let prefix = format!("{agent}:");
+    // few at a time: every thread holds the texts and the sources of so many rows, beside those of the others
+    let rd = b.with_projection(mask).with_batch_size(2048).build().unwrap();
     let mut out = MonthAgg::default();
     let mut class: HashMap<String, (String, String)> = HashMap::new(); // path -> session key (name_of, tier)
     let mut msgs: HashMap<(String, String), HashSet<u64>> = HashMap::new();
     let mut touched: Vec<(String, String)> = vec![];
     for batch in rd {
-        let batch = batch.unwrap();
+        let batch = batch.unwrap_or_else(|e| crate::parse::merge::unreadable(path, &e));
         let (s, role, ts, text) = (str_col(&batch, "s"), str_col(&batch, "role"), str_col(&batch, "ts"), str_col(&batch, "text"));
         let (sid, kind) = (str_col(&batch, "sid"), str_col(&batch, "kind"));
         let ts_th = str_col(&batch, "ts_th");
@@ -234,16 +235,17 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
         let msg_id = batch.column_by_name("msg_id").map(|a| a.as_any().downcast_ref::<StringArray>().unwrap());
         let tok = |n: &str| batch.column_by_name(n).map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap());
         let (t_out, t_in, t_cr, t_cw) = (tok("out_tokens"), tok("in_tokens"), tok("cache_read"), tok("cache_write"));
-        let src = batch.column_by_name("sources").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
-        let vals = src.values().as_any().downcast_ref::<StringArray>().unwrap();
-        let offs = src.value_offsets();
+        let copies = crate::parse::merge::Copies::new(&batch);
         for i in 0..batch.num_rows() {
             let is_text = s.value(i) == "text";
             let t = opt(ts, i);
             let ty = types_of(s.value(i), opt(role, i), opt(kind, i), !err.is_null(i) && err.value(i));
             touched.clear();
-            for j in offs[i] as usize..offs[i + 1] as usize {
-                let Some((p, _line)) = crate::parse::merge::file_of(vals.value(j), &prefix) else { continue };
+            let id = match opt(sid, i).unwrap_or("") {
+                "" => crate::engine::session_or_named("", copies.at(i).map(|c| c.0).min().unwrap_or("")),
+                id => id,
+            };
+            for (p, _line) in copies.at(i) {
                 let fa = out.files.entry(p.to_string()).or_default();
                 fa.n_rows += 1;
                 fa.text_rows += is_text as i64;
@@ -251,7 +253,6 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                     *a += b;
                 }
                 fa.ts(t);
-                let id = opt(sid, i).unwrap_or("");
                 fa.says(id, p);
                 match out.sids.get_mut(id) {
                     Some(n) => n.add(id, p, t, t),

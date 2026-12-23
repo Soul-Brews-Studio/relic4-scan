@@ -3,7 +3,10 @@ const when = at => { const d = new Date(at * 1000), p = x => String(x).padStart(
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 const zn = x => x ? x.toLocaleString() : `<span class="z">0</span>`;
 const files = n => `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
-const scanWhat = e => e.files ? `${files(e.files)} · ${human(e.bytes)}` : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed";
+// months whose file was gone, or had fewer rows than the last run left, when a run began
+const lostText = l => l.now ? `${l.month} had ${fmt(l.had)} rows and has ${fmt(l.now)}` : `the file of ${l.month} is gone, ${fmt(l.had)} row${l.had === 1 ? "" : "s"} with it`;
+const lostRows = e => (e.months_lost || []).map(lostText);
+const scanWhat = e => lostRows(e).length ? lostRows(e)[0] : e.files ? `${files(e.files)} · ${human(e.bytes)}` : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed";
 function dashScans() {
   return `<h1>Scan log${rangeChip()}</h1>
     <p class="sub">Every index and check, newest first. Open one to see its files.</p>${scopeLine()}
@@ -26,7 +29,7 @@ async function loadScans() {
         <span><span class="chip ${e.job}">${e.job}</span></span>
         <span class="r">${zn(e.new)}</span><span class="r">${zn(e.grown)}</span><span class="r">${zn(e.rewritten)}</span><span class="r">${zn(e.gone)}</span>
         <span class="r">${e.bytes ? human(e.bytes) : `<span class="z">—</span>`}</span><span class="r">${e.secs.toFixed(1)}s</span>
-        <span class="x muted">${e.job === "index" ? (d != null ? `${d >= 0 ? "+" : ""}${d.toLocaleString()} rows` : `${(e.rows || 0).toLocaleString()} rows`) : (e.files ? "would read " + files(e.files) : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed")}${led(e)}</span></div>`; }).join("");
+        <span class="x muted">${e.job === "index" ? (d != null ? `${d >= 0 ? "+" : ""}${d.toLocaleString()} rows` : `${(e.rows || 0).toLocaleString()} rows`) : (e.files ? "would read " + files(e.files) : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed")}${led(e)}${lostRows(e).map(x => ` · <b style="color:var(--amber)">${esc(x)}</b>`).join("")}</span></div>`; }).join("");
   for (const r of $("slog").querySelectorAll(".lrow[data-i]")) {
     r.onclick = () => openScan(r);
     r.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openScan(r); } };

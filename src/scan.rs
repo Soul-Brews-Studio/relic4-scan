@@ -131,8 +131,10 @@ fn is_uuid_jsonl(n: &str) -> bool {
     })
 }
 
+/// A folder to walk, as a whole path: the rows, the state and the ledger name their files by it from any folder.
 fn expand(p: &str) -> PathBuf {
-    PathBuf::from(crate::expand(p))
+    let p = PathBuf::from(crate::expand(p));
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 fn walker(root: &Path, depth: Option<usize>, threads: usize) -> WalkBuilder {

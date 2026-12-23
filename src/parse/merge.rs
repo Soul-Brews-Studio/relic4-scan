@@ -156,13 +156,68 @@ pub(super) fn s_opt(a: &StringArray, i: usize) -> Option<String> {
     if a.is_null(i) { None } else { Some(a.value(i).to_string()) }
 }
 
-/// (file, line) of a source, "agent:path:line". `mine` is "agent:" with the name of this index; a month can have rows under
-/// another one, from a time when a run took the machine's name of the day (#148).
-pub(crate) fn file_of<'a>(source: &'a str, mine: &str) -> Option<(&'a str, &'a str)> {
-    source.strip_prefix(mine).or_else(|| source.find(":/").map(|i| &source[i + 1..]))?.rsplit_once(':')
+/// A month file that cannot be read stops the run, which says its name: until it is put back or moved away, every run does.
+pub(crate) fn unreadable(p: &Path, why: &dyn std::fmt::Display) -> ! {
+    panic!("{} cannot be read as a month: {why}", p.display())
 }
 
-fn cands_from(b: &RecordBatch, srcs: &mut Sources, agent: &str, out: &mut dyn FnMut(Cand, Tokens)) {
+pub(crate) type Month = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder<fs::File>;
+
+/// Open a month file. Its columns come as this program writes them, also when another tool wrote the file: strings that are large
+/// ones, views or a dictionary to that tool are the same in the file. Err: it is no Parquet file, or a column is missing or of
+/// another kind. The columns from `model` on came later, and the names in `machines` are in the sources as well: NULL without them.
+pub(crate) fn open_month(p: &Path) -> Result<Month, String> {
+    let as_stored = parquet::arrow::arrow_reader::ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let b = fs::File::open(p).map_err(|e| e.to_string()).and_then(|f| Month::try_new_with_options(f, as_stored).map_err(|e| e.to_string()))?;
+    for want in month_schema().fields() {
+        let n = want.name();
+        match (b.schema().field_with_name(n).map(|has| has.data_type().clone()), want.data_type()) {
+            (Ok(DataType::List(has)), DataType::List(want)) if has.data_type() == want.data_type() => {}
+            (Ok(has), want) if has == *want => {}
+            (Ok(has), _) => return Err(format!("the column {n} is of the type {has}")),
+            (Err(_), _) if ["machines", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"].contains(&n.as_str()) => {}
+            (Err(_), _) => return Err(format!("it has no column {n}")),
+        }
+    }
+    Ok(b)
+}
+
+pub(crate) fn month_reader(p: &Path) -> Month {
+    open_month(p).unwrap_or_else(|e| unreadable(p, &e))
+}
+
+/// The copies of the rows of a month file: its `sources`, "agent:path:line" each.
+pub(crate) struct Copies<'a> {
+    of: &'a ListArray,
+    files: &'a StringArray,
+    names: Option<(&'a ListArray, &'a StringArray)>,
+}
+
+impl<'a> Copies<'a> {
+    pub(crate) fn new(b: &'a RecordBatch) -> Self {
+        let list = |n: &str| {
+            let l = b.column_by_name(n)?.as_any().downcast_ref::<ListArray>()?;
+            Some((l, l.values().as_any().downcast_ref::<StringArray>()?))
+        };
+        let (of, files) = list("sources").expect("the sources of a month, a list of strings");
+        Copies { of, files, names: list("machines") }
+    }
+    /// (path, line) of each copy of row i. The agent is one of the row's own `machines`: a month can have rows from a time when
+    /// a run took the machine's name of the day (#148), and an index made with a relative --root has paths without a slash.
+    pub(crate) fn at(&self, i: usize) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let part = move |l: &'a ListArray, v: &'a StringArray| {
+            let r = if l.is_null(i) { 0..0 } else { l.value_offsets()[i] as usize..l.value_offsets()[i + 1] as usize };
+            r.filter(|&j| !v.is_null(j)).map(|j| v.value(j))
+        };
+        let names = self.names;
+        part(self.of, self.files).filter_map(move |s| {
+            let named = names.and_then(|(l, v)| part(l, v).find_map(|n| s.strip_prefix(n)?.strip_prefix(':')));
+            named.or_else(|| s.find(":/").map(|i| &s[i + 1..]))?.rsplit_once(':')
+        })
+    }
+}
+
+fn cands_from(b: &RecordBatch, srcs: &mut Sources, out: &mut dyn FnMut(Cand, Tokens)) {
     let (h, idx) = (b.column_by_name("h").unwrap().as_any().downcast_ref::<Int64Array>().unwrap(),
                     b.column_by_name("idx").unwrap().as_any().downcast_ref::<Int64Array>().unwrap());
     let err = b.column_by_name("err").unwrap().as_any().downcast_ref::<BooleanArray>().unwrap();
@@ -175,20 +230,16 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, agent: &str, out: &mut dyn Fn
     let (model, msg_id) = (opt("model"), opt("msg_id"));
     let tok_col = |n: &str| b.column_by_name(n).map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap());
     let toks = [tok_col("out_tokens"), tok_col("in_tokens"), tok_col("cache_read"), tok_col("cache_write")];
-    let raw = b.column_by_name("file").is_some();
-    let prefix = format!("{agent}:");
+    let raw = b.column_by_name("file").map(|f| (f.as_any().downcast_ref::<StringArray>().unwrap(), tok_col("line").unwrap()));
+    let copies = raw.is_none().then(|| Copies::new(b));
     for i in 0..b.num_rows() {
         let hv = h.value(i);
-        let first = if raw {
-            let l = b.column_by_name("line").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(i);
-            (srcs.add(hv, c("file").value(i), l), l)
+        let first = if let Some((file, line)) = raw {
+            (srcs.add(hv, file.value(i), line.value(i)), line.value(i))
         } else {
             // an existing month row: its sources list holds every copy; its own copy is the lowest (file, line)
-            let list = b.column_by_name("sources").unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap().value(i);
-            let list = list.as_any().downcast_ref::<StringArray>().unwrap();
             let mut best: Option<(Word, i64)> = None;
-            for j in 0..list.len() {
-                let Some((f, l)) = file_of(list.value(j), &prefix) else { continue };
+            for (f, l) in copies.iter().flat_map(|c| c.at(i)) {
                 let l: i64 = l.parse().unwrap_or(i64::MAX);
                 let f = srcs.add(hv, f, l);
                 if best.as_ref().is_none_or(|b| (&f, l) < (&b.0, b.1)) {
@@ -198,10 +249,11 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, agent: &str, out: &mut dyn Fn
             best.unwrap_or_else(|| (srcs.words.of(""), i64::MAX))
         };
         let w = &mut srcs.words;
+        let of = engine::session_or_named(if sid.is_null(i) { "" } else { sid.value(i) }, &first.0);
         let tok = std::array::from_fn(|k| toks[k].and_then(|a| (!a.is_null(i)).then(|| a.value(i))));
         out(Cand {
             s: w.of(s.value(i)), h: hv, idx: idx.value(i), engine: w.opt(eng, i), role: w.opt(role, i), typ: w.opt(typ, i),
-            sid: w.opt(sid, i), ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: w.opt(kind, i),
+            sid: if of.is_empty() { w.opt(sid, i) } else { Some(w.of(of)) }, ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: w.opt(kind, i),
             call_id: s_opt(cid, i), name: w.opt(name, i), body: s_opt(body, i), err: if err.is_null(i) { None } else { Some(err.value(i)) },
             red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first,
         }, tok);
@@ -252,7 +304,7 @@ fn content_key(c: &Cand) -> [u8; 16] {
 /// content_key of each row of a batch of month rows.
 pub(crate) fn says(b: &RecordBatch) -> Vec<[u8; 16]> {
     let mut keys = Vec::with_capacity(b.num_rows());
-    cands_from(b, &mut Sources::default(), "", &mut |c, _| keys.push(content_key(&c)));
+    cands_from(b, &mut Sources::default(), &mut |c, _| keys.push(content_key(&c)));
     keys
 }
 
@@ -262,7 +314,9 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
     if !partial_merge() {
         return merge_month_in_groups(parts_dir, month, out, agent, group_bytes(), day_groups());
     }
-    match merge_month_partial(parts_dir, month, out, agent, group_bytes()) {
+    // a group that is copied is not read: damage in the file of a sealed month would go along and be sealed again
+    let part = if crate::manifest::as_sealed(out, month) { merge_month_partial(parts_dir, month, out, agent, group_bytes()) } else { None };
+    match part {
         Some(p) => {
             let again = if p.passes > 1 { format!(", decoded {} times", p.passes) } else { String::new() };
             eprintln!("  {month}: {} of {} row groups copied as they were{again}", p.copied, p.groups);
@@ -307,9 +361,9 @@ struct Folded {
 }
 
 impl Rows {
-    fn add(&mut self, b: &RecordBatch, agent: &str) {
+    fn add(&mut self, b: &RecordBatch) {
         let Rows { cands, at, srcs, tokens, read } = self;
-        cands_from(b, srcs, agent, &mut |mut c, tok| {
+        cands_from(b, srcs, &mut |mut c, tok| {
             *read += 1;
             if let (Some(id), true) = (&c.msg_id, tok[0].is_some()) {
                 match tokens.get_mut(id) {
@@ -491,13 +545,12 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     let mut rows = Rows::default();
     let existing = out.join(format!("{month}.parquet"));
     if existing.exists() {
-        let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&existing).unwrap()).unwrap();
-        for b in r.with_batch_size(READ_ROWS).build().unwrap() {
-            rows.add(&b.unwrap(), agent);
+        for b in month_reader(&existing).with_batch_size(READ_ROWS).build().unwrap() {
+            rows.add(&b.unwrap_or_else(|e| unreadable(&existing, &e)));
         }
     }
     let had = rows.read;
-    read_parts(parts_dir, month, |b| rows.add(b, agent));
+    read_parts(parts_dir, month, |b| rows.add(b));
     let copies = rows.read - had;
     let f = rows.fold();
     let schema = month_schema();
@@ -587,7 +640,7 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
     }
     // what the new rows can touch
     let (mut copies, mut hs, mut asked, mut days) = (0, HashSet::new(), HashSet::new(), BTreeSet::new());
-    read_parts(parts_dir, month, |b| cands_from(b, &mut Sources::default(), agent, &mut |c, _| {
+    read_parts(parts_dir, month, |b| cands_from(b, &mut Sources::default(), &mut |c, _| {
         copies += 1;
         hs.insert(c.h);
         days.insert(day_of(&c).map(str::to_string));
@@ -603,11 +656,11 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         if !decode.is_empty() {
             let r = ParquetRecordBatchReaderBuilder::try_new(file.try_clone().unwrap()).ok()?.with_batch_size(READ_ROWS).with_row_groups(decode).build().ok()?;
             for b in r {
-                rows.add(&b.ok()?, agent);
+                rows.add(&b.ok()?);
             }
         }
         let had: Vec<(Option<String>, Option<Word>)> = rows.cands.iter().map(|c| (c.msg_id.clone(), day_of(c).map(|d| rows.srcs.words.of(d)))).collect();
-        read_parts(parts_dir, month, |b| rows.add(b, agent));
+        read_parts(parts_dir, month, |b| rows.add(b));
         let f = rows.fold();
         // (d): the ids the old rows no longer carry
         let mut stays = vec![false; had.len()];
