@@ -27,7 +27,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder};
 use arrow::datatypes::Schema;
@@ -39,9 +38,13 @@ use crate::parse::merge::{LENT, month_reader, unreadable};
 use crate::state::FileState;
 use crate::{engine, ledger, manifest, map, meta, parse, range, scan, scanlog, state};
 
+mod knew;
+mod look;
 mod say;
 mod shape;
 pub use say::say;
+use knew::Knew;
+use look::{Look, look};
 use shape::{RESPONSE, only_response, response, sid_today, today, write_part};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,6 +75,8 @@ struct Lost {
     sid: String,
     when: u64,
     files: Vec<usize>,
+    /// OUT, or an index that was carried into it before, had read this line: if the month lacks rows, this is one of them
+    back: bool,
 }
 
 /// A row of OLD whose message OUT has, and what OLD may know of it that OUT does not: that it is of the sessions of these `files`
@@ -137,12 +142,6 @@ impl Folders {
     }
 }
 
-enum Look {
-    Gone,
-    /// the wanted lines the file holds: up to where OUT has read it, and after that
-    Holds(HashSet<i64>, HashSet<i64>),
-}
-
 fn columns(p: &Path, names: &[&str]) -> impl Iterator<Item = RecordBatch> {
     let b = month_reader(p);
     let mask = ProjectionMask::columns(b.parquet_schema(), names.iter().copied());
@@ -182,22 +181,6 @@ fn kinds(out: &Path) -> Result<Vec<String>, String> {
     let runs: Vec<Vec<String>> = scanlog::read(out)?.iter().filter(|e| e["job"] == "index")
         .map(|e| serde_json::from_value(e["kind"].clone()).unwrap_or_default()).collect();
     Ok(if runs.iter().any(|k| k.is_empty()) { vec![] } else { runs.concat() })
-}
-
-/// `end`: the byte OUT has read the file to; 0 of a file that it has not met.
-fn look(path: &str, want: &HashSet<i64>, end: u64) -> Look {
-    if fs::File::open(path).is_err() {
-        return Look::Gone;
-    }
-    let (mut read, mut unread, mut at) = (HashSet::new(), HashSet::new(), 0);
-    parse::each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line| {
-        // a last line that was read before its "\n" was written has the hash without it
-        let found = [line, line.strip_suffix(b"\n").unwrap_or(line)].map(engine::key).into_iter().filter(|h| want.contains(h));
-        if at < end { read.extend(found) } else { unread.extend(found) }
-        at += line.len() as u64;
-        read.len() < want.len() && unread.len() < want.len()
-    });
-    Look::Holds(read, unread)
 }
 
 pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Carried, String> {
@@ -245,9 +228,12 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }
     let (kinds, days) = (kinds(out)?, range::Range::read(out));
     // of what kind or day the rows were that OLD had lost, nobody knows: they are missed where all of them would be
-    let same_kinds = || self::kinds(old).is_ok_and(|k| !k.is_empty() && k.iter().all(|k| kinds.contains(k)));
-    let all_of_it = days.as_ref().is_none_or(|d| Some(d) == range::Range::read(old).as_ref()) && (kinds.is_empty() || same_kinds());
-    let theirs_lost = if all_of_it { manifest::lack(old, &theirs_found) } else { manifest::All::new() };
+    let same_kinds = kinds.is_empty() || self::kinds(old).is_ok_and(|k| !k.is_empty() && k.iter().all(|k| kinds.contains(k)));
+    let same_days = days.as_ref().is_none_or(|d| Some(d) == range::Range::read(old).as_ref());
+    let mut theirs_lost = manifest::lack(old, &theirs_found);
+    theirs_lost.retain(|m, _| same_kinds && (same_days || days.as_ref().is_some_and(|d| d.holds_month(m))));
+    let of = |lost: &manifest::All, dir| if lost.is_empty() { Knew::default() } else { Knew::of(dir) };
+    let (knew, mine) = (of(&theirs_lost, old), of(&lacked, out));
     // the home of an agent can lie in that of another one: a run goes by the outer one, and its --root says which that is
     let of_kinds = |p: &str| kinds.is_empty() || {
         let mut homes = p.rsplit('/').skip(1).filter_map(scan::agent_kind).peekable();
@@ -264,23 +250,28 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     let mut lent: Vec<Lent> = vec![];
     let mut whose = meta::Sessions::default();
     let all: Vec<&String> = theirs.union(&ours).collect();
-    // of a month that OLD has lost rows of: those here that OLD has not, and that are from before the loss was found
+    // of a month that OLD has lost rows of: those here that OLD has not, though it had read their file, from before the loss was found
     let mut besides: Vec<HashSet<Key>> = vec![HashSet::new(); all.len()];
     for (m, name) in all.iter().enumerate() {
         let month = format!("{name}.parquet");
         let mut has = Has::default();
         let found = theirs_lost.get(*name).and_then(|l| chrono::DateTime::from_timestamp(l.at, 0)).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         if ours.contains(*name) {
-            let more = if theirs.contains(*name) { &["sources", "machines"][..] } else { &[] };
+            let both = theirs.contains(*name);
+            let more = if both || found.is_some() { &["sources", "machines"][..] } else { &[] };
             for b in columns(&out.join(&month), &[&["s", "h", "idx", "sid", "ts"], more, &RESPONSE].concat()) {
                 known.extend(col::<StringArray>(&b, "sid").iter().flatten().map(str::to_string));
-                if let Some(found) = &found {
-                    besides[m].extend((0..b.num_rows()).filter(|&i| text(&b, "ts", i) <= found.as_str()).map(|i| key(&b, i)));
-                }
                 if more.is_empty() {
                     continue;
                 }
                 let copies = parse::merge::Copies::new(&b);
+                if let Some(found) = &found {
+                    let theirs = |i: &usize| text(&b, "ts", *i) <= found.as_str() && copies.at(*i).any(|c| knew.has(c, here(c.0).map(|x| x.1)));
+                    besides[m].extend((0..b.num_rows()).filter(theirs).map(|i| key(&b, i)));
+                }
+                if !both {
+                    continue;
+                }
                 for i in 0..b.num_rows() {
                     let (k, sid, (of, tokens)) = (key(&b, i), text(&b, "sid", i), response(&b, i));
                     has.rows.insert(k, of);
@@ -312,9 +303,10 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
                     from.first().into_iter().for_each(|p| unread_in.add(p));
                     continue;
                 }
+                let back = copies.at(i).any(|c| mine.has(c, None));
                 let sid = sid_today(had, from.iter().min().unwrap_or(&""));
                 let when = hash((sid, text(&b, "ts", i)));
-                lost.push(Lost { month: m, row, h: k.1, sid: sid.into(), when, files: from.into_iter().map(&mut file).collect() });
+                lost.push(Lost { month: m, row, h: k.1, sid: sid.into(), when, files: from.into_iter().map(&mut file).collect(), back });
             }
             at += b.num_rows();
         }
@@ -371,6 +363,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }).into_iter().flatten().collect();
     let less: HashSet<&str> = versions.by_first.values().flatten().filter(|v| !still.contains(&(v.lines, v.chain))).map(|v| v.path.as_str()).collect();
     let mut gone: Vec<Vec<usize>> = vec![vec![]; all.len()];
+    let mut back = vec![0; all.len()];
     let mut sessions = HashSet::new();
     for l in &lost {
         let one = |is: &dyn Fn(&Look) -> bool| l.files.iter().find(|&&f| is(&looks[f]));
@@ -382,6 +375,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         } else {
             r.gone += 1;
             gone[l.month].push(l.row);
+            back[l.month] += u64::from(l.back);
             if !known.contains(&l.sid) {
                 sessions.insert(&l.sid);
             }
@@ -389,7 +383,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }
     r.sessions = sessions.len() as u64;
     let lacks = manifest::after_carry(lacked, theirs_lost, old, &|name| {
-        all.iter().position(|n| *n == name).map_or((0, 0), |m| (besides[m].len() as u64, gone[m].len() as u64))
+        all.iter().position(|n| *n == name).map_or((0, 0), |m| (besides[m].len() as u64, back[m]))
     });
     r.lacks = manifest::as_list(lacks.clone());
     r.unread_in = unread_in.most();
@@ -474,8 +468,11 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }
     parse::publish(out, &merged);
     drop(scratch);
-    manifest::placed(out, "carry", false, &|| Ok(())).and_then(|_| manifest::keep(out, lacks))
-        .map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
+    let changed = manifest::placed(out, "carry", false, &|| Ok(())).map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
+    if !changed.is_empty() {
+        return Err(format!("somebody changed {} while this carry was at work, and it is not at its end: make a new index and carry again", out.display()));
+    }
+    manifest::keep(out, lacks)?;
     state::keep_gone(out, left, &st, state::both);
     manifest::end_carry(out, old);
     meta::build(out, &agent, &st, threads);

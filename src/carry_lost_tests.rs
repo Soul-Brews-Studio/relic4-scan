@@ -98,22 +98,111 @@ fn a_copy_that_is_carried_too_ends_it() {
     assert_eq!((carry(&whole, &new, 2, false).unwrap().gone, lacks(&new), has(&new)), (3, vec![], 5));
 }
 
-/// A row that is newer than the loss is none of those that came back.
+/// Only a line that the older index had read before can have come back.
 #[test]
-fn a_newer_row_does_not_pass_for_a_lost_one() {
-    let (h, old, ..) = lossy("newer");
-    let day = |n: u32, year: &str| [line(n, 1, "late one"), line(n, 2, "late two")].map(|l| l.replace("2026-12-01T", year));
-    let list = manifest::path(&old);
+fn a_row_that_it_never_had_does_not_pass_for_a_lost_one() {
+    let (h, old, _, whole) = lossy("never");
+    let (f, days) = (|n: u32| format!("{P}/{}.jsonl", uuid(n)), |year: &str| [1, 2].map(|i| line(6, i, "of another").replace("2026-12-01T", year)));
+    let lacks_in = |name: &str| {
+        let new = h.index(name, "t@x", &[], &[]);
+        (carry(&old, &new, 2, false).unwrap().lacks.iter().map(|l| l.rows).collect::<Vec<_>>(), new)
+    };
     // the loss was found on December 10
+    let list = manifest::path(&old);
     let mut seals: serde_json::Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
     seals["lost"][MONTH]["at"] = 1_796_860_800.into();
     fs::write(&list, seals.to_string()).unwrap();
-    h.write(&format!("{P}/{}.jsonl", uuid(6)), &day(6, "2026-12-11T"));
-    let new = h.index("new", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap().lacks.iter().map(|l| l.rows).collect::<Vec<_>>(), [3]);
-    h.write(&format!("{P}/{}.jsonl", uuid(7)), &day(7, "2026-12-09T"));
-    let new = h.index("other", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap().lacks.iter().map(|l| l.rows).collect::<Vec<_>>(), [1], "these can be of them");
+    // a file that it has never seen, with rows of the days before that
+    h.write(&f(6), &days("2026-12-09T"));
+    assert_eq!(lacks_in("file").0, [3]);
+    // one that it knows, which went on: with a line of the day after, and with one that a slow disk wrote later
+    let known = [line(1, 1, "a1"), line(1, 2, "a2")];
+    let and = |day: &str, n: u32| known.iter().cloned().chain([line(1, n, "went on").replace("2026-12-01T", day)]).collect::<Vec<_>>();
+    h.write(&f(1), &and("2026-12-11T", 3));
+    assert_eq!(lacks_in("later").0, [3]);
+    h.write(&f(1), &and("2026-12-09T", 3));
+    let (lacks, new) = lacks_in("line");
+    assert_eq!(lacks, [3]);
+    // its home has another name now: these are still the files that it had read
+    fs::rename(h.path(".claude"), h.path(".claude-moved")).unwrap();
+    assert_eq!(lacks_in("moved").0, [3]);
+    carry(&whole, &new, 2, false).unwrap();
+    assert_eq!(super::lost::lacks(&new), []);
+}
+
+/// A row of another month, whose transcript stays: an index without any month file is none to carry.
+fn november(h: &Home) {
+    h.write(&format!("{P}/{}.jsonl", uuid(9)), &[line(9, 1, "before").replace("2026-12-", "2026-11-")]);
+}
+
+/// An older index with sessions of its own, whose transcripts are gone.
+fn another(name: &str, n: std::ops::Range<u32>) -> (Home, PathBuf) {
+    let h = Home::new(name);
+    november(&h);
+    n.clone().for_each(|n| h.write(&format!("{P}/{}.jsonl", uuid(n)), &[line(n, 1, &format!("other {n}"))]));
+    let out = h.index("old", "t@x", &[], &[]);
+    n.for_each(|n| fs::remove_file(h.path(&format!("{P}/{}.jsonl", uuid(n)))).unwrap());
+    (h, out)
+}
+
+/// Rows that another index brings do not make up for a loss, however many they are and whichever comes first. Two losses are two.
+#[test]
+fn two_older_indexes_do_not_hide_what_one_had_lost() {
+    let (h, old, _, whole) = lossy("two");
+    let (_o, other) = another("two-other", 10..14);
+    let new = h.index("one-way", "t@x", &[], &[]);
+    assert_eq!([&old, &other].map(|o| (carry(o, &new, 2, false).unwrap().gone, lacks(&new))), [(0, vec![(3, 3)]), (4, vec![(3, 3)])]);
+    let new = h.index("other-way", "t@x", &[], &[]);
+    assert_eq!([&other, &old].map(|o| (carry(o, &new, 2, false).unwrap().gone, lacks(&new))), [(4, vec![]), (0, vec![(3, 3)])]);
+    // the other one loses its month as well, and a copy of each brings its rows back
+    let copy = alone(&h, "copy-of-other", &other);
+    fs::remove_file(month(&other)).unwrap();
+    for (name, order, first) in [("a", [&old, &other], 3), ("b", [&other, &old], 4)] {
+        let new = h.index(name, "t@x", &[], &[]);
+        assert_eq!(order.map(|o| { carry(o, &new, 2, false).unwrap(); lacks(&new) }), [vec![(first, first)], vec![(7, 7)]]);
+        // given once more they say the same, and since when
+        let at = |out: &Path| manifest::lost(out)[0].at;
+        let list = fs::read_to_string(manifest::path(&new)).unwrap().replace(&format!("\"at\": {}", at(&new)), "\"at\": 5");
+        fs::write(manifest::path(&new), list).unwrap();
+        order.iter().for_each(|o| drop(carry(o, &new, 2, false).unwrap()));
+        assert_eq!((lacks(&new), at(&new)), (vec![(7, 7)], 5));
+        carry(&whole, &new, 2, false).unwrap();
+        assert_eq!(lacks(&new), [(4, 4)]);
+        carry(&copy, &new, 2, false).unwrap();
+        assert_eq!(lacks(&new), []);
+    }
+}
+
+/// The month went away, rows came in, and it went away again: a copy of the first file has not all of it.
+#[test]
+fn a_month_that_was_lost_twice_is_not_whole_with_one_of_its_files() {
+    let (h, old, _, whole) = lossy("twice");
+    let second = alone(&h, "second", &old);
+    november(&h);
+    h.index("old", "t@x", &[], &[]);
+    fs::remove_file(month(&old)).unwrap();
+    fs::remove_file(h.path(&format!("{P}/{}.jsonl", uuid(4)))).unwrap();
+    h.index("old", "t@x", &[], &[]);
+    assert_eq!(lacks(&old), [(6, 0)]);
+    let after = |name: &str, copies: &[&PathBuf]| {
+        let new = h.index(name, "t@x", &[], &[]);
+        std::iter::once(&old).chain(copies.iter().copied()).map(|o| { carry(o, &new, 2, false).unwrap(); lacks(&new) }).collect::<Vec<_>>()
+    };
+    assert_eq!(after("a", &[&whole, &second]), [vec![(4, 4)], vec![(1, 1)], vec![]]);
+    assert_eq!(after("b", &[&second, &whole]), [vec![(4, 4)], vec![(3, 3)], vec![]]);
+}
+
+/// An index of some days misses the rows of a month that lies in them whole.
+#[test]
+fn an_index_of_some_days_knows_what_its_months_lack() {
+    let (h, old, ..) = lossy("days");
+    for (from, to, n) in [("2026-12-01", "2026-12-31", 1), ("2026-11-30", "", 1), ("", "2026-12-31", 1), ("2026-12-02", "2026-12-31", 0), ("2026-12-01", "2026-12-30", 0)] {
+        let name = format!("days{from}{to}");
+        let new = h.index(&name, "t@x", &[], &[]);
+        fs::write(new.join("_range"), format!("{from}\t{to}\tsome\n")).unwrap();
+        carry(&old, &new, 2, false).unwrap();
+        assert_eq!(lacks(&new), vec![(3, 3); n], "{name}");
+    }
 }
 
 /// Nothing is missed when every transcript of the month is still there, nor in an index that is only of a part of it.

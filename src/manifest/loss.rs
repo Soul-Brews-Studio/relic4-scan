@@ -1,6 +1,9 @@
-//! The months that lack rows they had. What is missing is counted from what a run `found`. It is kept until the file that went away is
+//! The months that lack rows they had. What is missing is counted from what a run `found`. It is kept until the files that went away are
 //! there again, and each run, Health and `relic-scan seals --verify` say it until then. What an older index had lost is missing in the
 //! one it is carried into as well, but for what came back from the transcripts.
+//!
+//! Rows are counted here, and no list says which ones are missing. So a count can be too high, never too low: what may be another row
+//! than a lost one does not count as one that came back.
 
 use super::*;
 
@@ -13,15 +16,30 @@ pub(crate) type All = BTreeMap<String, Lost>;
 pub struct Lost {
     pub rows: u64,
     pub at: i64,
-    /// the keys of the file that went away, if they are known: when it is back, nothing is missing
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub keys: String,
-    /// a run has put rows into the month since, so that file alone is not all of it any more
+    /// the files that went away with them, by their keys, or `?` and a time for one of which no list had the keys. When all of them are
+    /// back, nothing is missing
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// a run has put rows into the month since: what is there now is not only a part of these files
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
     /// how many of them were never here: an older index that was carried into this one had lost them
     #[serde(skip_serializing_if = "none")]
     pub older: u64,
+}
+
+impl Lost {
+    /// The file with these keys is there again. Is it the last one of those that went away?
+    fn back(&mut self, keys: &str) -> bool {
+        let had = self.files.len();
+        self.files.retain(|f| f != keys);
+        had > 0 && self.files.is_empty()
+    }
+    fn went(&mut self, file: String) {
+        if !self.files.contains(&file) {
+            self.files.push(file);
+        }
+    }
 }
 
 fn none(n: &u64) -> bool {
@@ -49,28 +67,31 @@ pub(super) fn kept(out: &Path) -> All {
 /// that came back with its months from a backup, and then the copy tells of a file that is there.
 pub(super) fn unsaid(out: &Path, months: &[Entry]) -> All {
     let mut all: All = months.iter().filter_map(|e| Some((e.month.clone(), e.lacks.clone()?))).chain(kept(out)).collect();
-    all.retain(|m, l| l.keys.is_empty() || !months.iter().any(|e| e.month == *m && e.keys == l.keys));
+    all.retain(|m, l| !matches!(&l.files[..], [f] if months.iter().any(|e| e.month == *m && e.keys == *f)));
     all
 }
 
 /// What was `found` counted in: rows that went away are missing, and a file that was put there has some of them again. `was`: the rows
 /// and keys that the list has of the month; `is`: the keys it has now.
 fn count_in(lost: &mut All, found: &[Changed], was: &dyn Fn(&Changed) -> (u64, String), is: &dyn Fn(&str) -> String) {
+    let at = chrono::Utc::now().timestamp();
     for c in found.iter().filter(|c| !c.same_keys) {
         let (rows, keys) = was(c);
         let by_run = c.had != rows; // it has put its rows into the month, and then somebody changed that
-        let l = lost.entry(c.month.clone()).or_insert_with(|| Lost { keys: if by_run { String::new() } else { keys }, ..Default::default() });
+        let l = lost.entry(c.month.clone()).or_default();
+        let first = l.files.is_empty();
         l.more |= by_run;
-        l.at = chrono::Utc::now().timestamp();
-        let back = !l.keys.is_empty() && is(&c.month) == l.keys;
+        l.at = at;
+        l.back(&is(&c.month));
+        // of what somebody else put there since, nobody misses a row
+        if c.had > 0 && (first || l.more) {
+            l.went(if by_run || keys.is_empty() { format!("?{at}") } else { keys });
+        }
         l.rows = match (l.rows + c.had).checked_sub(c.now) {
-            _ if back && !l.more => 0,
-            Some(n) if n > 0 || l.more || l.keys.is_empty() => n,
+            _ if l.files.is_empty() => 0,
+            Some(n) if n > 0 => n,
             _ => l.rows, // another file: that it has as many rows does not say that it has these
         };
-        if back {
-            l.keys.clear(); // what is still missing is not of the file that is there
-        }
     }
     settle(lost);
 }
@@ -85,10 +106,10 @@ pub(super) fn count(mut lost: All, found: &[Changed], (before, now): (&[Entry], 
         if was == is {
             continue;
         }
-        l.rows = match again {
-            _ if !is.is_empty() && is == l.keys => 0,
-            true => (l.rows + had).saturating_sub(has),
-            false => l.rows,
+        l.rows = match (l.back(&is), again) {
+            (true, _) => 0,
+            (_, true) => (l.rows + had).saturating_sub(has),
+            _ => l.rows,
         };
         l.more = true;
     }
@@ -97,12 +118,12 @@ pub(super) fn count(mut lost: All, found: &[Changed], (before, now): (&[Entry], 
 }
 
 /// What the months lack after a carry from the index `old`: what they lacked before it (`lost`, all of it by an earlier carry), and what
-/// OLD had lost (`theirs`). `of`: how many rows of a month are here besides those of OLD, so that many of the lost ones can have come
-/// back; and how many came over from it.
+/// OLD had lost (`theirs`). `of`: how many rows of a month are here that OLD must have lost, and how many came over from it now that this
+/// index must have missed.
 pub(crate) fn after_carry(mut lost: All, theirs: All, old: &Path, of: &dyn Fn(&str) -> (u64, u64)) -> All {
     for (m, l) in &mut lost {
-        let whole = !l.keys.is_empty() && read_month(&file(old, m), m, None).is_ok_and(|e| e.keys == l.keys);
-        l.rows = if whole { 0 } else { l.rows.saturating_sub(of(m).1) };
+        let is = read_month(&file(old, m), m, None).map_or(String::new(), |e| e.keys);
+        l.rows = if l.back(&is) { 0 } else { l.rows.saturating_sub(of(m).1) };
     }
     settle(&mut lost);
     for (m, t) in theirs {
@@ -110,9 +131,14 @@ pub(crate) fn after_carry(mut lost: All, theirs: All, old: &Path, of: &dyn Fn(&s
         if rows == 0 {
             continue;
         }
-        let one = lost.get(&m).is_none_or(|l| l.keys == t.keys); // and not two losses, of which none is over when the file of one is back
-        let l = lost.entry(m).or_default();
-        *l = Lost { rows: rows.max(l.rows), at: t.at, keys: if one { t.keys } else { String::new() }, ..Default::default() };
+        let l = lost.entry(m).or_insert_with(|| Lost { at: t.at, ..Default::default() });
+        let all_in = |a: &[String], b: &[String]| a.iter().all(|f| b.contains(f));
+        if all_in(&t.files, &l.files) || all_in(&l.files, &t.files) {
+            l.rows = l.rows.max(rows); // the same loss, given once more
+        } else {
+            (l.rows, l.at) = (l.rows + rows, l.at.max(t.at));
+        }
+        t.files.into_iter().for_each(|f| l.went(f));
     }
     lost.values_mut().for_each(|l| (l.more, l.older) = (true, l.rows));
     lost
