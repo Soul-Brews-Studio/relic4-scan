@@ -94,6 +94,7 @@ struct Cand {
     name: Option<Word>, body: Option<String>, err: Option<bool>, red: Option<Word>,
     model: Option<Word>, msg_id: Option<String>,
     first: (Word, i64), // the copy's (file, line): the lowest wins, so incremental == cold
+    from: Vec<(Word, i64)>, // the list a row of a month file came with
 }
 
 /// Tokens of an API response: out, in, cache read, cache write.
@@ -118,7 +119,9 @@ impl Words {
     }
 }
 
-/// The files each line of the month stands in, by the line's hash.
+/// The files that this run read, by the hash of each line they hold: such a file is a source of every row of the line. The list
+/// a row of a month file came with is of that row alone (Cand::from): a copy that says the same as one row of a line, like an
+/// empty thinking block at the same time, can differ in the others.
 #[derive(Default)]
 struct Sources {
     of: HashMap<i64, Vec<(Word, i64)>>,
@@ -135,16 +138,9 @@ impl Sources {
         }
         file
     }
-    /// After the last `add`: each file once, by its name, with the lowest of its lines.
-    fn settle(&mut self) {
-        for v in self.of.values_mut().filter(|v| v.len() > 1) {
-            v.sort_unstable();
-            v.dedup_by(|b, a| Rc::ptr_eq(&a.0, &b.0));
-        }
-    }
-    /// The files of a line; none when its row names none.
-    fn at(&self, h: i64) -> &[(Word, i64)] {
-        self.of.get(&h).map_or(&[], |v| v)
+    /// The files of a candidate, as they were read.
+    fn at<'a>(&'a self, c: &'a Cand) -> impl Iterator<Item = &'a (Word, i64)> {
+        c.from.iter().chain(self.of.get(&c.h).into_iter().flatten())
     }
 }
 
@@ -234,19 +230,13 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, out: &mut dyn FnMut(Cand, Tok
     let copies = raw.is_none().then(|| Copies::new(b));
     for i in 0..b.num_rows() {
         let hv = h.value(i);
+        let mut from = vec![];
         let first = if let Some((file, line)) = raw {
             (srcs.add(hv, file.value(i), line.value(i)), line.value(i))
         } else {
             // an existing month row: its sources list holds every copy; its own copy is the lowest (file, line)
-            let mut best: Option<(Word, i64)> = None;
-            for (f, l) in copies.iter().flat_map(|c| c.at(i)) {
-                let l: i64 = l.parse().unwrap_or(i64::MAX);
-                let f = srcs.add(hv, f, l);
-                if best.as_ref().is_none_or(|b| (&f, l) < (&b.0, b.1)) {
-                    best = Some((f, l));
-                }
-            }
-            best.unwrap_or_else(|| (srcs.words.of(""), i64::MAX))
+            from.extend(copies.iter().flat_map(|c| c.at(i)).map(|(f, l)| (srcs.words.of(f), l.parse().unwrap_or(i64::MAX))));
+            from.iter().min().cloned().unwrap_or_else(|| (srcs.words.of(""), i64::MAX))
         };
         let w = &mut srcs.words;
         let of = engine::session_or_named(if sid.is_null(i) { "" } else { sid.value(i) }, &first.0);
@@ -255,7 +245,7 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, out: &mut dyn FnMut(Cand, Tok
             s: w.of(s.value(i)), h: hv, idx: idx.value(i), engine: w.opt(eng, i), role: w.opt(role, i), typ: w.opt(typ, i),
             sid: if of.is_empty() { w.opt(sid, i) } else { Some(w.of(of)) }, ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: w.opt(kind, i),
             call_id: s_opt(cid, i), name: w.opt(name, i), body: s_opt(body, i), err: if err.is_null(i) { None } else { Some(err.value(i)) },
-            red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first,
+            red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first, from,
         }, tok);
     }
 }
@@ -354,8 +344,8 @@ struct Rows {
 struct Folded {
     /// indexes into the candidates, sorted by (ts, s, h, idx)
     order: Vec<usize>,
-    /// the hashes of the copies folded into a row by what it says: their sources go on the row
-    also: HashMap<usize, Vec<i64>>,
+    /// the candidates folded into a row by what it says: their sources go on the row
+    also: HashMap<usize, Vec<usize>>,
     /// the tokens of a response, on the first of its rows
     first_of: HashMap<usize, Tokens>,
 }
@@ -379,6 +369,7 @@ impl Rows {
                     if c.first < stays.first {
                         std::mem::swap(stays, &mut c);
                     }
+                    stays.from.append(&mut c.from);
                     lend(stays, &c);
                 }
                 Entry::Vacant(v) => {
@@ -394,17 +385,16 @@ impl Rows {
     /// first, and every copy's source is kept on the row that stays.
     fn fold(&mut self) -> Folded {
         self.at = HashMap::new();
-        self.srcs.settle();
         let cands = &mut self.cands;
         let mut same: HashMap<[u8; 16], usize> = HashMap::with_capacity(cands.len());
-        let mut also: HashMap<usize, Vec<i64>> = HashMap::new();
+        let mut also: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut kept: Vec<usize> = (0..cands.len()).collect();
         kept.sort_by(|&a, &b| cands[a].first.cmp(&cands[b].first).then(cands[a].h.cmp(&cands[b].h)).then(cands[a].idx.cmp(&cands[b].idx)));
         for i in kept {
             match same.entry(content_key(&cands[i])) {
                 Entry::Occupied(o) => {
                     let [stays, copy] = cands.get_disjoint_mut([*o.get(), i]).unwrap();
-                    also.entry(*o.get()).or_default().push(copy.h);
+                    also.entry(*o.get()).or_default().push(i);
                     lend(stays, copy);
                 }
                 Entry::Vacant(v) => {
@@ -460,15 +450,24 @@ impl<'a> Plan<'a> {
         // the month goes out in batches of at most batch_rows() rows AND batch_bytes() bytes
         let len = |o: &Option<String>| o.as_ref().map_or(0, |x| x.len());
         let word = |o: &Option<Word>| o.as_ref().map_or(0, |x| x.len());
-        let src_bytes = |h: &i64| srcs.at(*h).iter().map(|(f, _)| agent.len() + f.len() + 22).sum::<usize>(); // "agent:file:line", line <= 20 digits
+        let mut plan = Plan { cands, srcs, f, agent, sizes: vec![] };
         let row_bytes = |i: usize| {
             let c = &cands[i];
             c.s.len() + word(&c.engine) + word(&c.role) + word(&c.typ) + word(&c.sid) + len(&c.ts) + len(&c.ts_th) + len(&c.text)
                 + word(&c.kind) + len(&c.call_id) + word(&c.name) + len(&c.body) + word(&c.red) + word(&c.model) + len(&c.msg_id)
-                + src_bytes(&c.h) + f.also.get(&i).into_iter().flatten().map(src_bytes).sum::<usize>()
+                + plan.files(i).iter().map(|(f, _)| agent.len() + f.len() + 22).sum::<usize>() // "agent:file:line", line <= 20 digits
         };
-        let sizes = f.order.iter().map(|&i| row_bytes(i)).collect();
-        Plan { cands, srcs, f, agent, sizes }
+        plan.sizes = f.order.iter().map(|&i| row_bytes(i)).collect();
+        plan
+    }
+
+    /// The files that row `i` stands in, by name, each with the lowest of its lines: its own, and those of the rows folded into it.
+    fn files(&self, i: usize) -> Vec<(&'a str, i64)> {
+        let folded = self.f.also.get(&i).into_iter().flatten();
+        let mut v: Vec<(&str, i64)> = std::iter::once(&i).chain(folded).flat_map(|&j| self.srcs.at(&self.cands[j])).map(|(f, l)| (&**f, *l)).collect();
+        v.sort_unstable();
+        v.dedup_by_key(|x| x.0);
+        v
     }
 
     /// The row groups of the rows `rows` of `order`, each as its batches. The row groups are cut first, by the text's own
@@ -491,7 +490,7 @@ impl<'a> Plan<'a> {
     }
 
     fn batch(&self, r: std::ops::Range<usize>, schema: &Arc<Schema>) -> RecordBatch {
-        let (cands, srcs, agent, first_of) = (self.cands, self.srcs, self.agent, &self.f.first_of);
+        let (cands, agent, first_of) = (self.cands, self.agent, &self.f.first_of);
         let rows = &self.f.order[r];
         let strs = |f: &dyn Fn(&Cand) -> Option<&str>| -> ArrayRef {
             // the size is known: a buffer that grows is copied, and for a while there are two
@@ -512,14 +511,7 @@ impl<'a> Plan<'a> {
             eb.append_option(c.err);
             machines.values().append_value(agent);
             machines.append(true);
-            let mut all: BTreeMap<&str, i64> = srcs.at(c.h).iter().map(|(f, l)| (&**f, *l)).collect();
-            for h in self.f.also.get(&i).into_iter().flatten() {
-                for (f, l) in srcs.at(*h) {
-                    let e = all.entry(f).or_insert(*l);
-                    *e = (*e).min(*l);
-                }
-            }
-            for (f, l) in all {
+            for (f, l) in self.files(i) {
                 sources.values().append_value(format!("{agent}:{f}:{l}"));
             }
             sources.append(true);
