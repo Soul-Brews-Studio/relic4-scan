@@ -210,6 +210,13 @@ pub fn lock_out(outp: &std::path::Path) -> std::fs::File {
     })
 }
 
+/// Keeps an index from being written while it is read in several steps. None when it has no lock: no run has written it here.
+pub fn try_lock_to_read(dir: &std::path::Path) -> Result<Option<std::fs::File>, String> {
+    let Ok(f) = std::fs::File::open(dir.join(".lock")) else { return Ok(None) };
+    f.try_lock_shared().map_err(|_| format!("another relic-scan is writing {} (wait for it)", dir.display()))?;
+    Ok(Some(f))
+}
+
 /// The OUT lock, or why it cannot be had.
 pub fn try_lock_out(outp: &std::path::Path) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(outp).map_err(|e| format!("cannot create {}: {e}", outp.display()))?;

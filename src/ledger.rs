@@ -5,14 +5,17 @@
 //! run appends, for each file it read or recognised, the version it reached:
 //!
 //!   first (h of line 1) · lines · bytes · chain · session · last_ms · path · at · how (read | copy | seed)
+//!   (bytes: of an archive that was read, its size on disk)
 //!
 //! Before a new or changed path is parsed, the ledger answers what it is, wherever it came from:
 //!   same          its whole chain is a known version: a copy, nothing to read (its state says copy_of)
-//!   update        a known version is a prefix of it: read only what comes after that version
+//!   update        a known version is a prefix of it: read only what comes after that version (an archive is read whole)
 //!   past-changed  its first line is known but no known version is a prefix: the past changed; read it all
 //!                 (old rows stay, as everywhere in relic-scan)
 //!   never         its first line was never seen: read it all
 //! Only a file whose first line is known is hashed through, so a never-seen file costs one line to answer.
+//! A version holds no more of the session than its id. What its lines said (folder, title, branch, version, the model of the
+//! last turn) is in the state that was left at it, or is read from the file again (`resume`).
 //! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
 //! ledger only the versions that begin with one of their first lines (#96: 713 MB on an M5 Mac, read whole every run).
 //! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only).
@@ -66,11 +69,27 @@ impl Version {
         Version { first: c.first, lines: c.lines, bytes: c.offset, chain: c.chain, session: c.session.clone(), last_ms: c.last_ms,
                   path: path.to_string() }
     }
-    /// The ctx a parse of a file holding this version goes on from.
-    pub fn ctx(&self) -> crate::parse::Ctx {
+    /// The ctx a parse of a file holding this version goes on from; `told`: what its lines say of the session.
+    fn ctx(&self, (model, meta): (String, crate::engine::SessMeta)) -> crate::parse::Ctx {
         crate::parse::Ctx { offset: self.bytes, lines: self.lines, session: self.session.clone(), last_ms: self.last_ms,
-                            first: self.first, chain: self.chain, model: String::new(), meta: Default::default() }
+                            first: self.first, chain: self.chain, model, meta }
     }
+    /// Did this state end where the version does?
+    pub fn is_of(&self, s: &crate::state::FileState) -> bool {
+        s.ctx.lines == self.lines && s.ctx.chain == self.chain
+    }
+}
+
+/// The ctx of each of these files at the version it was found to hold, in their order. What the version's lines say of the
+/// session is looked for in `states`; when none was left at it (a copy that came later than the file it copies went on, or
+/// a run that was cut off), those lines are read again.
+pub fn resume(known: &[(String, Version)], states: &[&HashMap<String, crate::state::FileState>], threads: usize) -> Vec<crate::parse::Ctx> {
+    let paths: Vec<String> = known.iter().map(|x| x.0.clone()).collect();
+    each_path(&paths, threads, |i, p| {
+        let v = &known[i].1;
+        let left = states.iter().flat_map(|m| [m.get(p), m.get(&v.path)]).flatten().find(|s| v.is_of(s) && s.ctx.says());
+        v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
+    })
 }
 
 /// The loaded versions, by the hash of their first line; one entry per (first, lines, chain), the first path seen.
@@ -181,7 +200,7 @@ pub fn answer(l: &Ledger, path: &str) -> Answer {
     let mut first: Option<i64> = None;
     let mut versions: &[Version] = &[];
     let (mut n, mut chain, mut bytes) = (0i64, Chain::default(), 0u64);
-    let mut best: Option<&Version> = None;
+    let mut best: Option<(&Version, u64)> = None; // and the bytes to its end in this file: an archive's version has others
     let mut next = 0usize;
     let read = crate::parse::each_line(path, 0, 8 << 20, &quiet, &mut |line: &[u8]| {
         let h = crate::engine::key(line);
@@ -199,8 +218,8 @@ pub fn answer(l: &Ledger, path: &str) -> Answer {
             next += 1;
         }
         while next < versions.len() && versions[next].lines == n {
-            if versions[next].chain == chain && versions[next].bytes == bytes {
-                best = Some(&versions[next]);
+            if versions[next].chain == chain {
+                best = Some((&versions[next], bytes));
             }
             next += 1;
         }
@@ -212,9 +231,9 @@ pub fn answer(l: &Ledger, path: &str) -> Answer {
     if versions.is_empty() {
         return Answer::Never;
     }
-    match best {
-        Some(v) if v.lines == n && v.bytes == bytes => Answer::Same(v.clone()),
-        Some(v) => Answer::Update(v.clone()),
+    match best.map(|(v, bytes)| Version { bytes, ..v.clone() }) {
+        Some(v) if v.lines == n => Answer::Same(v),
+        Some(v) => Answer::Update(v),
         None => Answer::PastChanged,
     }
 }

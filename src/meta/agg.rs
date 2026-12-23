@@ -221,7 +221,7 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
     let rd = b.with_projection(mask).with_batch_size(16_384).build().unwrap();
     let prefix = format!("{agent}:");
     let mut out = MonthAgg::default();
-    let mut class: HashMap<String, Option<(String, String)>> = HashMap::new(); // path -> session key (None = tier other)
+    let mut class: HashMap<String, (String, String)> = HashMap::new(); // path -> session key (name_of, tier)
     let mut msgs: HashMap<(String, String), HashSet<u64>> = HashMap::new();
     let mut touched: Vec<(String, String)> = vec![];
     for batch in rd {
@@ -260,10 +260,9 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                 }
                 let k = class.entry(p.to_string()).or_insert_with(|| {
                     let tier = tier_of(p);
-                    (tier != "other").then(|| (name_of(p).to_string(), tier.to_string()))
+                    (name_of(p, tier).to_string(), tier.to_string())
                 });
-                if let Some(k) = k
-                    && !touched.contains(k) {
+                if !touched.contains(k) {
                     touched.push(k.clone()); // a row counts once per session, however many of its copies it holds
                 }
             }
@@ -329,9 +328,9 @@ pub(super) fn agg_from(c: &[&str]) -> Agg {
 }
 
 /// The cache format and the rules it was counted with: bump it when a path rule changes what a session is (#4: omp
-/// subagents are sessions; #6: E lines; #7: I lines, a file's session id, and one session of a rollout and its archive), so
-/// every month is counted again once.
-const CACHE_V: &str = "#7";
+/// subagents are sessions; #6: E lines; #7: I lines, a file's session id, and one session of a rollout and its archive; #8: what
+/// names a session, see name_of), so every month is counted again once.
+const CACHE_V: &str = "#8";
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     let tmp = p.with_extension("tsv.part");

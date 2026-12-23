@@ -160,6 +160,70 @@ fn a_session_that_only_other_files_name_has_its_row() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// One row for each session, whatever its file is called: two omp sessions with a task of one name, a task's own task, a rollout
+/// with another time in its name, and files with names or in places that no agent gives them. Before #156 the rows of the last
+/// were of no session; then a row said their file was deleted.
+#[test]
+fn a_session_is_told_by_its_file_whatever_it_is_called() {
+    let h = crate::carry::tests::Home::new("names");
+    let id = |n: u32| format!("{n:08}-0000-4000-8000-000000000000");
+    let omp = |n: u32, rows: u32| {
+        let mut v = vec![format!(r#"{{"type":"session","version":3,"id":"{}","timestamp":"2026-12-01T01:00:00.000Z","cwd":"/w/{n}"}}"#, id(n)) + "\n"];
+        v.extend((0..rows).map(|i| format!(r#"{{"type":"message","timestamp":"2026-12-01T02:{i:02}:00.000Z","message":{{"role":"user","content":"{n} {i}"}}}}"#) + "\n"));
+        v
+    };
+    let claude = |n: u32, rows: u32| -> Vec<String> {
+        (0..rows).map(|i| format!(r#"{{"type":"user","sessionId":"{}","timestamp":"2026-12-02T02:{i:02}:00.000Z","cwd":"/w/{n}","message":{{"role":"user","content":"{n} {i}"}}}}"#, id(n)) + "\n").collect()
+    };
+    let codex = [format!(r#"{{"type":"session_meta","timestamp":"2026-12-03T02:00:00.000Z","payload":{{"id":"{}","cwd":"/w/9"}}}}"#, id(9)) + "\n",
+                 r#"{"type":"response_item","timestamp":"2026-12-03T02:00:00.000Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#.to_string() + "\n"];
+    let (top, rollout) = (".omp/agent/sessions/-w", |t: u32| format!(".codex/sessions/2026/12/03/rollout-2026-12-03T{t:02}-00-00-{}.jsonl", id(9)));
+    for n in [1, 2] {
+        h.write(&format!("{top}/2026-12-01T01-00-00-000Z_{}.jsonl", id(n)), &omp(n, 1));
+        h.write(&format!("{top}/2026-12-01T01-00-00-000Z_{}/Review.jsonl", id(n)), &omp(10 + n, 1 + n));
+    }
+    h.write(&format!("{top}/2026-12-01T01-00-00-000Z_{}/Review/Look.jsonl", id(1)), &omp(21, 4));
+    h.write(".claude/projects/-w/kept-by-hand.jsonl", &claude(5, 5));
+    h.write(".grokbot/sessions/a/chat.jsonl", &claude(6, 2));
+    h.write("mirror/.grokbot/sessions/a/chat.jsonl", &claude(6, 2)[..1]);
+    h.write(".grokbot/sessions/b/chat.jsonl", &claude(7, 1));
+    h.write(&rollout(9), &codex);
+    h.index("out", "t@x", &[], &[]);
+    fs::rename(h.path(&rollout(9)), h.path(&rollout(10))).unwrap();
+    let out = h.index("out", "t@x", &[], &[]);
+    let told = |out: &Path| {
+        let mut v = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &["sid", "tier", "parent_sid", "copies", "n_rows", "text_msgs", "cwd"]);
+        v.iter_mut().for_each(|s| *s = s.replace("-0000-4000-8000-000000000000", "").replace("000000", ""));
+        v.sort();
+        v
+    };
+    let mut want = vec!["01|main||1|1|1|/w/1", "02|main||1|1|1|/w/2", "05|main||1|5|5|/w/5", "06|main||2|2|2|/w/6", "07|main||1|1|1|/w/7", "09|main||1|1|1|/w/9",
+                        "11|subagent|01|1|2|2|/w/11", "12|subagent|02|1|3|3|/w/12", "21|subagent|01|1|4|4|/w/21"];
+    assert_eq!(told(&out), want);
+    // every row of the months is of one session
+    let rows = crate::parse::tests::month_rows(&out.join("2026-12.parquet")).len();
+    assert_eq!(rows, 20);
+
+    // a file that is gone keeps its place, and the number of omp's file format is no version
+    fs::remove_file(h.path(&format!("{top}/2026-12-01T01-00-00-000Z_{}/Review.jsonl", id(1)))).unwrap();
+    fs::remove_file(h.path(".claude/projects/-w/kept-by-hand.jsonl")).unwrap();
+    let mut st = crate::state::load(&out);
+    st.values_mut().for_each(|s| s.ctx.meta.version = "3".into());
+    crate::state::save(&out, &st);
+    h.index("out", "t@x", &[], &[]);
+    (want[2], want[6]) = ("05|main||0|5|5|/w/5", "11|subagent|01|0|2|2|/w/11");
+    assert_eq!(told(&out), want);
+    let versions = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &["version"]);
+    assert!(versions.iter().all(|v| v.is_empty()), "{versions:?}");
+
+    // a task's name used again: the rows of the first one are still a subagent's, not a session's of its own
+    let look: Vec<String> = omp(22, 1).iter().map(|l| l.replace("/w/22", "/w/21")).collect();
+    h.write(&format!("{top}/2026-12-01T01-00-00-000Z_{}/Review/Look.jsonl", id(1)), &look);
+    h.index("out", "t@x", &[], &[]);
+    want.splice(8.., ["21|subagent|01|0|0|0|/w/21", "22|subagent|01|1|5|5|/w/21"]);
+    assert_eq!(told(&out), want);
+}
+
 #[test]
 fn a_response_over_a_months_end_is_counted_once() {
     // what month_agg makes of one session: `rs` = (response id, tokens, model, is it on an edge day)

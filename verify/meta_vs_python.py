@@ -3,8 +3,8 @@ built by `relic4 truth import --from-scan OUT` + `relic4 meta --from-scan OUT --
 
   uv run --project <agent-relic-v4> python verify/meta_vs_python.py OUT META_DUCKDB
 
-Every column of every row is compared: files on path, sessions on (base, tier). Prints per-column mismatch
-counts with a few examples; exit 1 if anything differs.
+Every column of every row is compared: files on path, sessions on (base, tier), those with a file on disk (meta.py has
+no other). Prints per-column mismatch counts with a few examples; exit 1 if anything differs.
 """
 import sys
 
@@ -15,7 +15,8 @@ con = duckdb.connect()
 con.execute(f"ATTACH '{meta}' AS py (READ_ONLY)")
 bad = 0
 for table, key in (("files", ["path"]), ("sessions", ["base", "tier"])):
-    con.execute(f"CREATE TEMP VIEW rs AS SELECT * FROM read_parquet('{out}/meta/{table}.parquet')")
+    con.execute(f"CREATE TEMP VIEW rs AS SELECT * FROM read_parquet('{out}/meta/{table}.parquet')"
+                + (" WHERE copies > 0" if table == "sessions" else ""))
     rs_cols = [r[0] for r in con.execute("DESCRIBE rs").fetchall()]
     py_cols = [r[0] for r in con.execute(f"DESCRIBE py.{table}").fetchall()]
     print(f"{table}: rust {con.execute('SELECT count(*) FROM rs').fetchone()[0]:,} rows · "

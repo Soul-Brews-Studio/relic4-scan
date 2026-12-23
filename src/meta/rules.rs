@@ -40,8 +40,9 @@ pub(super) fn rx() -> &'static Rx {
             main_omp: r(r"/\.(omp|pi)/.*_[0-9a-f-]+\.jsonl$"),
             // omp keeps a subagent's transcript inside its parent session's folder, named for its task:
             //   sessions/<project>/<time>_<uuid>/<Task>.jsonl  (the parent is sessions/<project>/<time>_<uuid>.jsonl)
-            sub_omp: r(&format!(r"/\.(omp|pi)/.*_{UUID}/[^/]+\.jsonl$")),
-            parent_omp: r(&format!(r"/\.(?:omp|pi)/.*_({UUID})/[^/]+\.jsonl$")),
+            // and that of a task's own task one folder further down: <time>_<uuid>/<Task>/<Task of it>.jsonl
+            sub_omp: r(&format!(r"/\.(?:omp|pi)/(?:.*/)?([^/]*_{UUID}/.+\.jsonl)$")),
+            parent_omp: r(&format!(r"/\.(?:omp|pi)/.*_({UUID})/.+\.jsonl$")),
             main_other: r(r"/\.(omx|thclaws|gemini)/"),
             history: r(r"history\.jsonl$"),
             proj: r(&format!(r"/([^/]+)/(?:{UUID}\.jsonl|{UUID}/subagents/)")),
@@ -84,10 +85,28 @@ pub(super) fn base_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The file's name, the same for a rollout and its archive: Codex makes x.jsonl.zst of x.jsonl when it is done with it.
-pub(super) fn name_of(path: &str) -> &str {
-    let b = base_of(path);
-    b.strip_suffix(".zst").unwrap_or(b)
+/// What the files of one session have in common: their name, or as much of it as stays. Codex makes x.jsonl.zst of x.jsonl when
+/// it is done with it; a rollout and an omp session are told by the id at the end of the name, whatever comes before it. An
+/// omp subagent's file is named for its task, and two sessions can have a task of one name: its session's folder counts too.
+/// A path that is of no session (tier other) says nothing: there a file stands for itself.
+pub(super) fn name_of<'a>(path: &'a str, tier: &str) -> &'a str {
+    let p = path.strip_suffix(".zst").unwrap_or(path);
+    match tier {
+        "other" => p,
+        "main" => match crate::engine::session_in_name(p) {
+            "" => base_of(p),
+            id => &p[p.len() - id.len() - ".jsonl".len()..],
+        },
+        _ => rx().sub_omp.captures(p).and_then(|c| c.get(1)).map_or(base_of(p), |m| m.as_str()),
+    }
+}
+
+/// The id of a file's session. A Claude session file is named <session id>.jsonl; a resumed or forked one starts with lines of
+/// the session it came from, so the first id inside it is not its own: the name wins when it is a uuid. A Claude subagent is
+/// named agent-<id>.jsonl; an omp subagent is named for its task, so its id is the one written in the file, which its rows carry.
+pub(crate) fn sid_of(base: &str, tier: &str, file_sid: Option<&str>) -> Option<String> {
+    let rule = if matches!(tier, "main" | "other") { &rx().uuid_file } else { &rx().agent_sid };
+    Some(extract(rule, base, 1)).filter(|x| !x.is_empty()).or(file_sid.map(str::to_string))
 }
 
 pub(super) fn proj_of(path: &str) -> Option<String> {
