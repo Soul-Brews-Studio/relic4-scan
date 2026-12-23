@@ -1,8 +1,8 @@
 //! Record types the parser does not know, counted per agent, so an agent's format change shows on the first run after its
 //! update (#103). A type is known when we extract rows from it, or have looked at it in real files and decided that it
 //! holds no conversation of its own. One that holds conversation we drop stays out of the lists on purpose, so it keeps
-//! showing up: Codex response_item/agent_message (text between agents), Claude attachment/queued_command (what the user
-//! types while the agent works) and declined-call. docs/CONTRACTS.md says what to do when a type shows up.
+//! showing up: Codex response_item/agent_message (text between agents) and Claude declined-call. docs/CONTRACTS.md says what
+//! to do when a type shows up.
 //!
 //! The key is "<agent> <type>": Codex "type/payload.type" for response_item and event_msg; Claude and omp also
 //! "type/block type" for a content block. Nothing finer is looked at: not the other kinds of Claude attachment or
@@ -67,7 +67,10 @@ impl Drift {
                 (if t == "event_msg" { CODEX_EVENT } else { CODEX_ITEM }.contains(&p), Some(p))
             }
             ("codex" | "omx", _) => (CODEX.contains(&t), None),
-            ("claude", "attachment") if typ(r.get("attachment")) == "queued_command" => (false, Some("queued_command")),
+            // read since #117: unknown only when its prompt is not text or a list of blocks
+            ("claude", "attachment") if typ(r.get("attachment")) == "queued_command" => {
+                (r.get("attachment").and_then(|a| a.get("prompt")).is_some_and(|p| p.is_string() || p.is_array()), Some("queued_command"))
+            }
             ("claude", _) => (CLAUDE.contains(&t), None),
             ("omp" | "pi", _) => (OMP.contains(&t), None),
             _ => (HEADER.contains(&t), None), // thclaws, grokbot, gemini: only what extract() reads
@@ -139,7 +142,8 @@ mod tests {
              ("codex response_item/agent_message", 2), ("codex user", 1)].map(|(k, n)| (k.to_string(), n)));
         assert_eq!(count("claude", &[
             r#"{"type":"user","message":{"content":"plain"}}"#, r#"{"type":"assistant","message":{"content":[{"type":"text"},{"type":"song"}]}}"#,
-            r#"{"type":"attachment","attachment":{"type":"date"}}"#, r#"{"type":"attachment","attachment":{"type":"queued_command"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"date"}}"#, r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":7}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"hi"}}"#,
         ]), [("claude assistant/song", 1), ("claude attachment/queued_command", 1)].map(|(k, n)| (k.to_string(), n)));
         assert_eq!(count("omp", &[r#"{"type":"message","message":{"content":[{"type":"toolCall"},{"type":"song"}]}}"#, r#"{"type":"title"}"#]),
                    [("omp message/song".to_string(), 1)]);

@@ -75,6 +75,11 @@ even when the copies differ in metadata such as the recorded cwd; `sources` list
 5.35 M on one Mac). A Claude session's id is its file name; omp subagents (a task's transcript inside its parent session's
 folder) are sessions of tier `subagent` with `parent_sid` set.
 
+A message that reached Claude Code while it worked is `role = 'user'` like any other, with a `type` that says who sent it:
+`queued_command/human`, `/peer`, `/channel`, `/coordinator` or `/task-notification` (#117). What a person typed while the agent was
+idle, and notifications that came then, are `type = 'user'`. Files read before this version have no such rows until they are
+read again from the start.
+
 **Which model answered.** Assistant text, thinking and tool-call rows carry `model` (Claude `message.model`, omp
 `message.model`, Codex the model its last `turn_context` named). Claude and omp rows also carry `msg_id`, the API
 response they belong to (Claude `message.id`, omp `responseId`): one response is several rows, one per content block.

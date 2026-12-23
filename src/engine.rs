@@ -141,6 +141,19 @@ pub fn extract(r: &Map<String, Value>) -> Extract {
         let text = gstr(r.get("summary"));
         return Extract { typ, role: String::new(), sess, ts, text };
     }
+    // Claude Code: a message that came while the agent worked. The same message is a `user` line when the agent is idle, so
+    // it is user text here too, whoever sent it: the type says who ("queued_command/human", /peer, /channel,
+    // /coordinator, /task-notification) (#117)
+    let q = r.get("attachment").filter(|a| typ == "attachment" && gstr(a.get("type")) == "queued_command");
+    if let Some(q) = q {
+        let text = trim_go(&content_text(q.get("prompt"))).to_string();
+        let from = match gstr(get(q.get("origin"), "kind")) {
+            k if !k.is_empty() => k,
+            _ => gstr(q.get("commandMode")), // no origin: "prompt" or "task-notification"
+        };
+        let typ = if from.is_empty() { "queued_command".into() } else { format!("queued_command/{from}") };
+        return Extract { typ, role: "user".into(), sess, ts, text };
+    }
     let (mut role, mut c) = (String::new(), None);
     if let Some(Value::Object(m)) = r.get("message") {
         role = gstr(m.get("role"));
