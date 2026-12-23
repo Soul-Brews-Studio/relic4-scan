@@ -20,11 +20,12 @@
 //! last turn) is in the state that was left at it, or is read from the file again (`resume`).
 //! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
 //! ledger only the versions that begin with one of their first lines (#96: 713 MB on an M5 Mac, read whole every run).
-//! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only).
+//! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only). The state is
+//! written first: after a run that did not come to its end, the versions it has read and not written down are added (`complete`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
@@ -167,35 +168,49 @@ fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Versio
         }
         let Ok(line) = std::str::from_utf8(&buf) else { continue };
         let c: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
-        if c.len() < 9 {
-            continue; // a line torn by a crash: the rest of the ledger still holds
+        if c.len() != 9 {
+            continue; // torn by a crash, maybe with the next one behind it: the rest of the ledger still holds
         }
         let (Ok(lines), Ok(bytes), Some(chain)) = (c[1].parse(), c[2].parse(), unhex(c[3])) else { continue };
         version(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() });
     }
 }
 
-/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed.
-pub fn append(out: &Path, vs: &[(Version, &str)]) {
-    if vs.is_empty() {
-        return;
-    }
+/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed. False: they could not
+/// be written.
+pub fn append(out: &Path, vs: &[(Version, &str)]) -> bool {
     let p = path(out);
-    let fresh = !p.exists();
-    let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(&p) else { return };
-    let mut w = std::io::BufWriter::new(f);
-    if fresh {
-        let _ = writeln!(w, "{HEAD}");
-    }
+    let mut lines = if p.exists() { String::new() } else { format!("{HEAD}\n") };
     let at = chrono::Utc::now().timestamp();
-    for (v, how) in vs {
-        if v.lines == 0 || v.path.contains(['\t', '\n', '\r']) {
-            continue;
-        }
-        let _ = writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{at}\t{how}", v.first, v.lines, v.bytes, hex(&v.chain), v.session,
-                         v.last_ms.map(|x| x.to_string()).unwrap_or_default(), v.path);
+    for (v, how) in vs.iter().filter(|x| x.0.lines > 0 && !x.0.path.contains(['\t', '\n', '\r'])) {
+        let last_ms = v.last_ms.map(|x| x.to_string()).unwrap_or_default();
+        lines += &format!("{}\t{}\t{}\t{}\t{}\t{last_ms}\t{}\t{at}\t{how}\n", v.first, v.lines, v.bytes, hex(&v.chain), v.session, v.path);
     }
-    let _ = w.flush();
+    if vs.is_empty() {
+        return true;
+    }
+    let wrote = crate::append_to(&p, lines.as_bytes());
+    if let Err(e) = &wrote {
+        eprintln!("ledger: cannot write {}: {e} (the next run tries again)", p.display());
+    }
+    wrote.is_ok()
+}
+
+/// The versions of the state that the ledger lacks, added to it. How many.
+pub fn complete(out: &Path, st: &HashMap<String, crate::state::FileState>) -> usize {
+    let mut lacks: HashMap<(i64, Chain), Vec<(&String, &crate::state::FileState)>> = HashMap::new();
+    for (p, s) in st.iter().filter(|x| x.1.ctx.lines > 0 && x.1.ctx.chain != Chain::default()) {
+        lacks.entry((s.ctx.lines, s.ctx.chain)).or_default().push((p, s));
+    }
+    let firsts: HashSet<i64> = st.values().map(|s| s.ctx.first).collect();
+    read(out, |first| firsts.contains(&first), |v| {
+        if let Some(of) = lacks.get_mut(&(v.lines, v.chain)) {
+            of.retain(|x| !v.may_be(x.0));
+        }
+    });
+    let mut vs: Vec<(Version, &str)> = lacks.into_values().flatten().map(|(p, s)| (Version::of(p, &s.ctx), "read")).collect();
+    vs.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    if append(out, &vs) { vs.len() } else { 0 }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -356,119 +371,4 @@ pub fn answer_all(out: &Path, paths: &[String], threads: usize) -> Option<Vec<An
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-ledger-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-    fn line(i: usize, word: &str) -> String {
-        format!(r#"{{"type":"user","sessionId":"s1","timestamp":"2026-07-01T00:{:02}:00.000Z","message":{{"role":"user","content":"{word} {i}"}}}}"#, i % 60) + "\n"
-    }
-    fn body(n: usize, word: &str) -> String {
-        (0..n).map(|i| line(i, word)).collect()
-    }
-
-    #[test]
-    fn answers_same_update_past_changed_never() {
-        let d = tmp("answers");
-        let a = d.join("a.jsonl");
-        fs::write(&a, body(10, "hello")).unwrap();
-        let ap = a.to_str().unwrap();
-        // the chain the parser keeps is the chain the ledger computes from the bytes
-        let st = crate::parse::Stats::default();
-        let ctx = crate::parse::parse_file(ap, &crate::parse::Ctx::default(), false, &st, &mut |_| {}).unwrap();
-        assert_eq!(chain_upto(ap, ctx.offset, ctx.lines), Some((ctx.first, ctx.chain)));
-        let mut l = Ledger::default();
-        l.add(Version::of(ap, &ctx));
-        let w = |name: &str, s: String| { let p = d.join(name); fs::write(&p, s).unwrap(); p.to_str().unwrap().to_string() };
-        assert_eq!(answer(&l, &w("copy.jsonl", body(10, "hello"))), Answer::Same(Version::of(ap, &ctx)));
-        assert_eq!(answer(&l, &w("half-line.jsonl", body(10, "hello") + "{\"type\":")), Answer::Same(Version::of(ap, &ctx)),
-                   "a last line still being written is not part of the version");
-        assert_eq!(answer(&l, &w("grown.jsonl", body(12, "hello"))), Answer::Update(Version::of(ap, &ctx)));
-        let mut edited = body(10, "hello");
-        edited = edited.replacen("hello 3", "HELLO 3", 1);
-        assert_eq!(answer(&l, &w("edited.jsonl", edited)), Answer::PastChanged);
-        assert_eq!(answer(&l, &w("other.jsonl", body(10, "other"))), Answer::Never);
-        assert_eq!(answer(&l, &w("empty.jsonl", String::new())), Answer::Never);
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_run_skips_copies_reads_updates_from_the_known_version_and_keeps_the_rows() {
-        let d = tmp("run");
-        let (root, out) = (d.join("root"), d.join("out"));
-        let home = root.join(".claude/projects/-tmp-x");
-        fs::create_dir_all(&home).unwrap();
-        let name = "0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl";
-        fs::write(home.join(name), body(20, "hello")).unwrap();
-        let args = |dry_run| crate::RunArgs {
-            out: out.display().to_string(), roots: vec![root.display().to_string()], depth: 8, threads: 2, exclude: vec![], full: false,
-            agent: Some("t@x".into()), jt_compat: false, only: vec![], kind: vec![], month: None, day: None, from: None, to: None, dry_run,
-        };
-        let r1 = crate::run::run_inner(args(false), None, false);
-        assert_eq!((r1.new, r1.copies), (1, 0));
-        let rows = crate::parse::tests::month_rows(&out.join("2026-07.parquet"));
-        // a mirror of that home, and another machine's copy that has two lines more
-        let mirror = root.join(".relic-mirrors/mba/.claude/projects/-tmp-x");
-        let other = root.join(".relic-mirrors/white/.claude/projects/-tmp-x");
-        fs::create_dir_all(&mirror).unwrap();
-        fs::create_dir_all(&other).unwrap();
-        fs::write(mirror.join(name), body(20, "hello")).unwrap();
-        fs::write(other.join(name), body(22, "hello")).unwrap();
-        let r2 = crate::run::run_inner(args(false), None, false);
-        assert_eq!((r2.new, r2.copies, r2.resumed, r2.past_changed), (2, 1, 1, 0));
-        assert_eq!(r2.bytes, (line(20, "hello").len() + line(21, "hello").len()) as u64, "only the two new lines are read");
-        let after = crate::parse::tests::month_rows(&out.join("2026-07.parquet"));
-        assert_eq!(after.len(), rows.len() + 2, "the copy adds no row, the update adds its two");
-        let st = crate::state::load(&out);
-        let m = mirror.join(name).display().to_string();
-        assert_eq!(st[&m].copy_of.as_deref(), Some(home.join(name).display().to_string().as_str()));
-        assert_eq!(st[&m].ctx.lines, 20);
-        let led = load(&out, None).unwrap();
-        assert!(led.entries >= 3, "a read, a copy and an update are in the ledger");
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// The versions a run loads for its new files answer as the whole ledger does (#96).
-    #[test]
-    fn a_partial_load_answers_like_the_whole_ledger() {
-        let d = tmp("partial");
-        let w = |name: &str, s: String| { let p = d.join(name); fs::write(&p, s).unwrap(); p.to_str().unwrap().to_string() };
-        let version = |p: &str| {
-            let c = crate::parse::parse_file(p, &crate::parse::Ctx::default(), false, &crate::parse::Stats::default(), &mut |_| {}).unwrap();
-            Version::of(p, &c)
-        };
-        assert!(!exists(&d) && load(&d, None).is_none() && answer_all(&d, &[], 2).is_none());
-        // written longest first; two versions of 10 lines that differ in their last; many that nobody asks about
-        let fork = body(9, "hello") + &line(9, "fork");
-        let known = [w("v12.jsonl", body(12, "hello")), w("v10.jsonl", body(10, "hello")), w("fork.jsonl", fork.clone()), w("v5.jsonl", body(5, "hello"))];
-        append(&d, &known.iter().map(|p| (version(p), "read")).collect::<Vec<_>>());
-        append(&d, &(0..50).map(|i| (version(&w("x.jsonl", body(2, &format!("x{i}")))), "read")).collect::<Vec<_>>());
-        let mut f = fs::OpenOptions::new().append(true).open(path(&d)).unwrap();
-        f.write_all(b"123\t4\ttorn \xe0\xb8\n").unwrap(); // cut inside a Thai letter: the lines after it still count
-        append(&d, &[(version(&w("late.jsonl", body(3, "late"))), "read")]);
-
-        let ask = [w("a.jsonl", body(12, "hello")), w("b.jsonl", body(11, "hello")), w("c.jsonl", fork.clone()), w("d.jsonl", fork + &line(10, "more")),
-                   w("e.jsonl", line(0, "hello") + &line(1, "other")), w("f.jsonl", body(4, "new")), w("g.jsonl", String::new()),
-                   w("h.jsonl", body(3, "late")), d.join("gone.jsonl").display().to_string()];
-        let whole = load(&d, None).unwrap();
-        let got = answer_all(&d, &ask, 3).unwrap();
-        assert_eq!(got, ask.iter().map(|p| answer(&whole, p)).collect::<Vec<_>>());
-        assert_eq!(got.iter().map(Answer::name).collect::<Vec<_>>(),
-                   ["same", "update", "same", "update", "past-changed", "never", "never", "same", "never"]);
-        let Answer::Update(v) = &got[1] else { unreachable!() };
-        assert_eq!((v.lines, v.path.as_str()), (10, known[1].as_str()), "the longest version that is a prefix");
-
-        let hello = first_line(&known[0]).unwrap();
-        let some = load(&d, Some(&HashSet::from([hello]))).unwrap();
-        assert_eq!(some.by_first.keys().collect::<Vec<_>>(), [&hello]);
-        assert_eq!(some.by_first[&hello], whole.by_first[&hello]);
-        assert_eq!(whole.by_first[&hello].iter().map(|v| v.lines).collect::<Vec<_>>(), [5, 10, 10, 12]);
-        assert_eq!((some.entries, whole.entries), (56, 56));
-        let _ = fs::remove_dir_all(&d);
-    }
-}
+mod tests;

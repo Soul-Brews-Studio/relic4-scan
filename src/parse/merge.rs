@@ -152,9 +152,9 @@ pub(super) fn s_opt(a: &StringArray, i: usize) -> Option<String> {
     if a.is_null(i) { None } else { Some(a.value(i).to_string()) }
 }
 
-/// A month file that cannot be read stops the run, which says its name: until it is put back or moved away, every run does.
+/// A month file that cannot be read stops the run, which says its name and the way on: until then every run stops.
 pub(crate) fn unreadable(p: &Path, why: &dyn std::fmt::Display) -> ! {
-    panic!("{} cannot be read as a month: {why}", p.display())
+    panic!("{}", crate::manifest::way_on(p, why))
 }
 
 pub(crate) type Month = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder<fs::File>;
@@ -226,7 +226,8 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, out: &mut dyn FnMut(Cand, Tok
     let (model, msg_id) = (opt("model"), opt("msg_id"));
     let tok_col = |n: &str| b.column_by_name(n).map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap());
     let toks = [tok_col("out_tokens"), tok_col("in_tokens"), tok_col("cache_read"), tok_col("cache_write")];
-    let raw = b.column_by_name("file").map(|f| (f.as_any().downcast_ref::<StringArray>().unwrap(), tok_col("line").unwrap()));
+    // a row of a month has its copies in a list; a raw one is of one line. Another tool can add a column `file` to a month
+    let raw = b.column_by_name("sources").is_none().then(|| (col_str(b, "file"), tok_col("line").unwrap()));
     let copies = raw.is_none().then(|| Copies::new(b));
     for i in 0..b.num_rows() {
         let hv = h.value(i);
@@ -298,19 +299,41 @@ pub(crate) fn says(b: &RecordBatch) -> Vec<[u8; 16]> {
     keys
 }
 
-/// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts -> out/<month>.parquet.
-/// Returns (rows, new copies read).
-pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {
+/// A month that is merged, in a file beside the one it is to replace. `publish` puts it there; without that it is removed.
+pub(crate) struct Merged {
+    pub month: String,
+    pub rows: usize,
+    /// rows of this run that went in
+    pub copies: usize,
+    part: Scratch,
+}
+
+/// Put the merged months in their places. A run does this when all of them are written, so one that cannot be merged leaves
+/// every month as it was. What comes is said first, for a run that ends before the seals are renewed (see manifest.rs).
+pub(crate) fn publish(out: &Path, all: &[Merged]) {
+    if all.is_empty() {
+        return;
+    }
+    crate::manifest::announce(out, all.iter().map(|m| (m.month.as_str(), m.rows as u64, m.part.0.as_path())));
+    for m in all {
+        fs::rename(&m.part.0, out.join(format!("{}.parquet", m.month))).unwrap(); // atomic: readers see the old month or the new one, never half
+    }
+    crate::manifest::placed(out);
+}
+
+/// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts. Nothing is replaced yet.
+pub(crate) fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> Merged {
+    let as_left = crate::manifest::before_merge(out, month).unwrap_or_else(|why| panic!("{why}"));
     if !partial_merge() {
         return merge_month_in_groups(parts_dir, month, out, agent, group_bytes(), day_groups());
     }
-    // a group that is copied is not read: damage in the file of a sealed month would go along and be sealed again
-    let part = if crate::manifest::as_sealed(out, month) { merge_month_partial(parts_dir, month, out, agent, group_bytes()) } else { None };
+    // a group that is copied is not read: damage in the file of a sealed month would go along
+    let part = if as_left { merge_month_partial(parts_dir, month, out, agent, group_bytes()) } else { None };
     match part {
-        Some(p) => {
+        Some((m, p)) => {
             let again = if p.passes > 1 { format!(", decoded {} times", p.passes) } else { String::new() };
             eprintln!("  {month}: {} of {} row groups copied as they were{again}", p.copied, p.groups);
-            (p.rows, p.copies)
+            m
         }
         None => merge_month_in_groups(parts_dir, month, out, agent, group_bytes(), true),
     }
@@ -319,13 +342,14 @@ pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (u
 /// The part with rows that the month has already: as an older index read them, for what only it still knows (carry.rs).
 pub(crate) const LENT: &str = "lent.arrow";
 
-/// This run's raw rows of a month; with each batch, whether it is of the part LENT.
+/// This run's raw rows of a month; with each batch, whether it is of the part LENT. They are there, or something has taken them
+/// away: the state would say that they were read.
 fn read_parts(parts_dir: &Path, month: &str, mut each: impl FnMut(&RecordBatch, bool)) {
-    if let Ok(rd) = fs::read_dir(parts_dir.join(month)) {
-        for e in rd.flatten() {
-            for b in FileReader::try_new(fs::File::open(e.path()).unwrap(), None).unwrap() {
-                each(&b.unwrap(), e.file_name() == LENT);
-            }
+    let dir = parts_dir.join(month);
+    for e in fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}: what this run read is gone", dir.display())) {
+        let e = e.unwrap();
+        for b in FileReader::try_new(fs::File::open(e.path()).unwrap(), None).unwrap() {
+            each(&b.unwrap(), e.file_name() == LENT);
         }
     }
 }
@@ -539,7 +563,7 @@ impl<'a> Plan<'a> {
 
 /// merge_month with row groups of at most `group` text bytes, cut at each new day too if `by_day` (parameters, so tests
 /// need no environment variable).
-pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
+pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> Merged {
     let mut rows = Rows::default();
     let existing = out.join(format!("{month}.parquet"));
     if existing.exists() {
@@ -563,14 +587,11 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
         w.flush().unwrap(); // closes the row group
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    fs::rename(&tmp.0, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
-    (f.order.len(), copies)
+    Merged { month: month.into(), rows: f.order.len(), copies, part: tmp }
 }
 
 /// What a partial merge did.
 pub(super) struct Partial {
-    pub rows: usize,
-    pub copies: usize,
     /// row groups of the old file that went into the new one undecoded, and all row groups of the old file
     pub copied: usize,
     pub groups: usize,
@@ -624,7 +645,7 @@ fn scan_groups(file: &fs::File, hs: &std::collections::HashSet<i64>, ids: &std::
 ///       to move from a row there, or to it.
 /// None: the month cannot be merged this way (no file yet, an older schema, not written in day groups); the caller
 /// merges it whole, and nothing was written.
-pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<Partial> {
+pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<(Merged, Partial)> {
     use std::collections::{BTreeSet, HashSet};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::arrow_writer::compute_leaves;
@@ -737,6 +758,5 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         }
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    fs::rename(&tmp.0, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
-    Some(Partial { rows: n_rows, copies, copied, groups: of_group.len(), passes })
+    Some((Merged { month: month.into(), rows: n_rows, copies, part: tmp }, Partial { copied, groups: of_group.len(), passes }))
 }

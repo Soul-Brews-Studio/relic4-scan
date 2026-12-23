@@ -3,10 +3,13 @@ const when = at => { const d = new Date(at * 1000), p = x => String(x).padStart(
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 const zn = x => x ? x.toLocaleString() : `<span class="z">0</span>`;
 const files = n => `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
-// months whose file was gone, or had fewer rows than the last run left, when a run began
-const lostText = l => l.now ? `${l.month} had ${fmt(l.had)} rows and has ${fmt(l.now)}` : `the file of ${l.month} is gone, ${fmt(l.had)} row${l.had === 1 ? "" : "s"} with it`;
-const lostRows = e => (e.months_lost || []).map(lostText);
-const scanWhat = e => lostRows(e).length ? lostRows(e)[0] : e.files ? `${files(e.files)} · ${human(e.bytes)}` : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed";
+// months whose file was not the one that the last run left when a run began: gone, cut, or written by another program
+const rowsN = n => `${fmt(n)} row${n === 1 ? "" : "s"}`;
+const changedText = c => c.gone ? `the file of ${c.month} is gone, ${rowsN(c.had)} with it` : c.now < c.had ? `${c.month} had ${rowsN(c.had)} and has ${fmt(c.now)}`
+  : c.same_keys ? `another program wrote the file of ${c.month} again (the same ${rowsN(c.had)} by their keys; their text may differ)`
+  : `the file of ${c.month} is not the one that the run before left (${rowsN(c.had)} then, ${fmt(c.now)} now)`;
+const changedRows = e => (e.months_changed || []).map(changedText);
+const scanWhat = e => changedRows(e).length ? changedRows(e)[0] : e.files ? `${files(e.files)} · ${human(e.bytes)}` : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed";
 function dashScans() {
   return `<h1>Scan log${rangeChip()}</h1>
     <p class="sub">Every index and check, newest first. Open one to see its files.</p>${scopeLine()}
@@ -15,7 +18,9 @@ function dashScans() {
 let LOG = [];
 async function loadScans() {
   if (!SERVED) return;
-  LOG = (await (await fetch("/api/scans")).json()).entries;
+  const got = await (await fetch("/api/scans")).json();
+  LOG = got.entries;
+  if (got.error) { $("slog").innerHTML = `<div class="muted" style="padding:24px">${esc(got.error)}</div>`; return; }
   if (!LOG.length) { $("slog").innerHTML = `<div class="muted" style="padding:24px">No scans yet. Every Index now and every Check changes adds one.</div>`; return; }
   // rows added: an index's total minus the total of the index before it
   // what the ledger answered for new and rewritten paths: copies (not read), resumed from a known version, past changed
@@ -29,7 +34,7 @@ async function loadScans() {
         <span><span class="chip ${e.job}">${e.job}</span></span>
         <span class="r">${zn(e.new)}</span><span class="r">${zn(e.grown)}</span><span class="r">${zn(e.rewritten)}</span><span class="r">${zn(e.gone)}</span>
         <span class="r">${e.bytes ? human(e.bytes) : `<span class="z">—</span>`}</span><span class="r">${e.secs.toFixed(1)}s</span>
-        <span class="x muted">${e.job === "index" ? (d != null ? `${d >= 0 ? "+" : ""}${d.toLocaleString()} rows` : `${(e.rows || 0).toLocaleString()} rows`) : (e.files ? "would read " + files(e.files) : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed")}${led(e)}${lostRows(e).map(x => ` · <b style="color:var(--amber)">${esc(x)}</b>`).join("")}</span></div>`; }).join("");
+        <span class="x muted">${e.job === "index" ? (d != null ? `${d >= 0 ? "+" : ""}${d.toLocaleString()} rows` : `${(e.rows || 0).toLocaleString()} rows`) : (e.files ? "would read " + files(e.files) : e.gone ? `${e.gone.toLocaleString()} gone` : "nothing changed")}${led(e)}${changedRows(e).map(x => ` · <b style="color:var(--amber)">${esc(x)}</b>`).join("")}</span></div>`; }).join("");
   for (const r of $("slog").querySelectorAll(".lrow[data-i]")) {
     r.onclick = () => openScan(r);
     r.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openScan(r); } };

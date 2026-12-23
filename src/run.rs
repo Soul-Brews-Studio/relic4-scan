@@ -37,8 +37,8 @@ pub struct Report {
     pub bad_lines: u64,
     /// lines read whose record type the parser does not know, as "<agent> <type>" (drift.rs)
     pub unknown_types: std::collections::BTreeMap<String, u64>,
-    /// months whose file is gone, or was replaced by one with fewer rows, since the last run
-    pub months_lost: Vec<crate::manifest::Lost>,
+    /// months whose file is not the one that the last run left: gone, cut, or written by another program
+    pub months_changed: Vec<crate::manifest::Changed>,
 }
 
 
@@ -106,7 +106,6 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         eprintln!("run: only rows from {} (Bangkok days) -> {}", g.human(), tilde(&out));
     }
     PHASE.store(1, Relaxed);
-    CANCEL.store(false, Relaxed);
     for c in [&scan::WALKED, &scan::HOMES, &scan::LISTED, &parse::DONE, &parse::TOTAL] {
         c.store(0, Relaxed);
     }
@@ -120,10 +119,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     if !given && agent != default_agent() {
         eprintln!("run: the rows of this index are of {agent}, as this machine was called when it was made; new rows are too");
     }
-    let months_lost = crate::manifest::check(outp).unwrap_or_else(|e| fail(e));
-    for l in &months_lost {
-        eprintln!("run: {l}. A run reads a transcript again only when it changed, so they do not come back by themselves: put the file \
-                   back from a copy, or make a new index and `relic-scan carry` this one into it (AGENTS.md)");
+    let months_changed = crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e));
+    for c in &months_changed {
+        eprintln!("run: {c}. {}", c.advice());
+    }
+    if !dry_run {
+        crate::manifest::note(outp, &months_changed);
     }
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
@@ -148,6 +149,10 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let mut st = state::load(outp);
     if !dry_run {
         ask_once(&mut st, threads);
+        if crate::manifest::unended(outp) {
+            let n = ledger::complete(outp, &st);
+            eprintln!("run: the last run did not come to its end; this one goes on from what it wrote ({} versions were not in the ledger)", num(n as u64));
+        }
     }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
@@ -318,7 +323,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let report = Report {
         dry_run, new, grown, rewritten, unchanged, gone: gone as u64, before_range: early, files: jobs.len() as u64, bytes,
-        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed, months_lost,
+        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed, months_changed,
         scan_secs: t_scan, ..Default::default()
     };
     let range_label = range.as_ref().map(|g| g.label.clone());
@@ -404,7 +409,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     state::keep_gone(outp, left.into_iter().map(|(p, s)| (p, vec![s])).collect(), &st, state::then); // before the state forgets them
     state::save(outp, &st);
     // after the state: a version that is known while its file is new would keep the file from being read
-    ledger::append(outp, &read);
+    let told = ledger::append(outp, &read);
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();
     PHASE.store(4, Relaxed);
@@ -423,7 +428,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let m = meta::build(outp, &agent, &st, threads);
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
-    crate::manifest::build(outp);
+    let seals = crate::manifest::entries(outp);
     map::build(outp, &agent);
     let t_map = t2.elapsed().as_secs_f64();
     eprintln!("run: done in {:.1}s · state {} files -> {}/_state.tsv", t0.elapsed().as_secs_f64(), num(st.len() as u64), out);
@@ -438,7 +443,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         format!("{} {}{}", ui::dim("→"), tilde(&out), range.as_ref().map(|g| ui::dim(&format!(" · only {}", g.human()))).unwrap_or_default()),
         format!("{} relic-scan serve{kind_flag}   {} relic-scan tui{kind_flag}", ui::pink("▸"), ui::pink("▸")),
     ]));
-    finish(report, changes, Some((m.rows, m.sessions)))
+    let report = finish(report, changes, Some((m.rows, m.sessions)));
+    // last: until they are written, the next run finds and says again what this one found
+    if crate::manifest::write(outp, &seals) && told {
+        crate::manifest::settled(outp);
+    }
+    report
 }
 
 /// What the state of a file says of its session can be wrong when an older version left it: a file that was put back, moved or
@@ -504,7 +514,7 @@ mod tests {
         let r = run_inner(args(&root, &out, true), None, false);
         assert_eq!((r.grown, r.files, r.bytes), (1, 1, more.len() as u64), "a check sees exactly the appended bytes");
         // the log: the index and the two checks after it (the first check had no folder to write into)
-        let log = scanlog::read(&out);
+        let log = scanlog::read(&out).unwrap();
         assert_eq!(log.iter().map(|e| e["job"].as_str().unwrap()).collect::<Vec<_>>(), ["index", "check", "check"]);
         assert_eq!(log[0]["diff"][0][0], "new");
         assert_eq!(log[2]["diff"], serde_json::json!([["grown", f.display().to_string(), std::fs::metadata(&f).unwrap().len(),
@@ -530,7 +540,7 @@ mod tests {
         // the rows of the session table after a run, and the names in the months
         let run = |out: &std::path::Path, agent: Option<&str>| {
             run_inner(RunArgs { agent: agent.map(str::to_string), ..args(&root, out, false) }, None, false);
-            let rows = scanlog::read(out).last().unwrap()["rows"].as_i64().unwrap();
+            let rows = scanlog::read(out).unwrap().last().unwrap()["rows"].as_i64().unwrap();
             let names: Vec<Vec<String>> = ["2026-07", "2026-08"].iter().filter(|m| out.join(format!("{m}.parquet")).exists())
                 .map(|m| parse::tests::names(&out.join(format!("{m}.parquet")))).collect();
             (rows, names)

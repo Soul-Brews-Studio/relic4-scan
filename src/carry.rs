@@ -143,10 +143,10 @@ fn sid_today<'a>(had: &'a str, file: &'a str) -> &'a str {
 }
 
 /// The kinds OUT was indexed with; none when a run of it read every kind.
-fn kinds(out: &Path) -> Vec<String> {
-    let runs: Vec<Vec<String>> = scanlog::read(out).iter().filter(|e| e["job"] == "index")
+fn kinds(out: &Path) -> Result<Vec<String>, String> {
+    let runs: Vec<Vec<String>> = scanlog::read(out)?.iter().filter(|e| e["job"] == "index")
         .map(|e| serde_json::from_value(e["kind"].clone()).unwrap_or_default()).collect();
-    if runs.iter().any(|k| k.is_empty()) { vec![] } else { runs.concat() }
+    Ok(if runs.iter().any(|k| k.is_empty()) { vec![] } else { runs.concat() })
 }
 
 fn months(dir: &Path) -> BTreeSet<String> {
@@ -261,13 +261,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         by_ino.get(&ino).copied().filter(|x| x.1.is_start_of(p))
     });
     // a row that OUT lost with a month's file would pass for one that today's rules do not give
-    if let Some(l) = manifest::check(out)?.first() {
+    if let Some(l) = manifest::check(out, true)?.into_iter().chain(manifest::still_lost(out)).find(|c| c.lost()) {
         return Err(format!("{}: {l}. Make a new index and carry this one into it, and what else you have of it", out.display()));
     }
-    for l in manifest::check(old)? {
+    for l in manifest::check(old, false)?.iter().filter(|c| c.lost()) {
         eprintln!("carry: {}: {l}. What no transcript on disk gives any more cannot be carried over", old.display());
     }
-    let (kinds, days) = (kinds(out), range::Range::read(out));
+    let (kinds, days) = (kinds(out)?, range::Range::read(out));
     let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
     let mut r = Carried::default();
     let (mut lost, mut known): (Vec<Lost>, HashSet<String>) = Default::default();
@@ -438,7 +438,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }
     // an index that has no row yet takes the name of the one whose rows it gets
     let agent = [out, old].into_iter().find_map(|d| crate::agents_of(d).into_iter().next()).unwrap_or_else(crate::default_agent);
-    let parts = out.join("_parts");
+    let (parts, mut merged) = (out.join("_parts"), vec![]);
     let _ = fs::remove_dir_all(&parts);
     let scratch = parse::Scratch(parts.clone());
     for (m, (name, rows)) in all.iter().zip(&gone).enumerate() {
@@ -457,8 +457,9 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
                 only_response(b, |i| !lent[at + i].of.is_empty())
             });
         }
-        parse::merge_month(&parts, name, out, &agent);
+        merged.push(parse::merge_month(&parts, name, out, &agent));
     }
+    parse::publish(out, &merged);
     drop(scratch);
     state::keep_gone(out, left, &st, state::both);
     meta::build(out, &agent, &st, threads);

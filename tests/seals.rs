@@ -1,5 +1,5 @@
 //! `relic-scan seals` as a user runs it: it sees a sealed month that changed or is gone, and writes nothing (#149); and what a run
-//! does with a month that lost its file, or whose file is damaged.
+//! does with a month that lost its file, whose file is damaged, or that a run before it could not seal.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ fn verify_sees_a_changed_and_a_missing_month_and_writes_nothing() {
     say(&d.join("a"), 7, &["late"]);
     let lost = "the file of the month 2026-07 is gone, 3 rows with it";
     assert!(run(&d.join("a"), &a).contains(lost));
-    assert!(fs::read_to_string(a.join("_scans.jsonl")).unwrap().lines().last().unwrap().contains(r#""months_lost":[{"month":"2026-07","had":3,"now":0}]"#));
+    assert!(fs::read_to_string(a.join("_scans.jsonl")).unwrap().lines().last().unwrap().contains(r#""months_changed":[{"month":"2026-07","had":3,"now":0,"gone":true,"same_keys":false}]"#));
     let log = |more: &[&str]| String::from_utf8_lossy(&relic_scan(&[&["log", "--out", a.to_str().unwrap()], more].concat()).stdout).into_owned();
     assert!(log(&[]).contains(lost) && log(&["--diff", "1"]).contains(lost), "{}", log(&[]));
     assert!(!run(&d.join("a"), &a).contains(lost), "it is said once");
@@ -150,5 +150,91 @@ fn verify_waits_for_a_run_that_is_at_work() {
     lock.unlock().unwrap();
     let r = child.wait_with_output().unwrap();
     assert!(r.status.success() && String::from_utf8_lossy(&r.stdout).contains("sealed, matches"), "{}", String::from_utf8_lossy(&r.stdout));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A run that fails after its months are in place (here: OUT/meta takes no file) leaves them right and not sealed. `--verify` says so
+/// and sends nobody to a copy, and the next run finds no loss.
+#[test]
+fn a_run_that_failed_after_its_merge_is_no_damage() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unended");
+    let (root, out) = (d.join("a"), index(&d, "a", &["one", "two"]));
+    let mode = |m| fs::set_permissions(out.join("meta"), fs::Permissions::from_mode(m)).unwrap();
+    say(&root, 7, &["late"]);
+    mode(0o555);
+    let (ok, said) = try_run(&root, &out);
+    mode(0o755);
+    assert!(!ok, "{said}");
+    let r = relic_scan(&["seals", "--verify", "--out", out.to_str().unwrap()]);
+    let (list, why) = (String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+    assert!(r.status.success() && list.contains("not sealed yet: a run wrote it and did not come to its end, 3 rows now"), "{list}{why}");
+    assert!(why.contains("`relic-scan run` seals it") && !why.contains("copy"), "{why}");
+    let said = run(&root, &out);
+    assert!(said.contains("the last run did not come to its end") && !said.contains("the file of the month"), "{said}");
+    assert!(!out.join("_unsealed.tsv").exists() && seals(&out, &["--verify"]).1[1].ends_with("sealed, matches"));
+    assert!(!run(&root, &out).contains("did not come to its end"));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The month's file is lost, and a run went on without it. `carry` into that index would take its rows for some that today's rules do
+/// not give, until they are there again; and a copy that is put back is not the file that the run left.
+#[test]
+fn a_loss_is_not_forgotten_by_the_next_run() {
+    let d = dir("loss");
+    let (root, out) = (d.join("a"), index(&d, "a", &["one", "two", "three"]));
+    let (month, copy, old) = (out.join("2026-07.parquet"), d.join("copy"), d.join("old"));
+    fs::copy(&month, &copy).unwrap();
+    assert!(Command::new("cp").arg("-R").args([&out, &old]).status().unwrap().success());
+    fs::remove_file(&month).unwrap();
+    say(&root, 7, &["late"]);
+    assert!(run(&root, &out).contains("the file of the month 2026-07 is gone, 3 rows with it"));
+    let carry = || {
+        let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+        (r.status.code(), String::from_utf8_lossy(&r.stderr).into_owned())
+    };
+    let (code, said) = carry();
+    assert!(code == Some(1) && said.contains("2026-07 is gone") && said.contains("Make a new index"), "{said}");
+    put(&copy, &month);
+    let said = run(&root, &out);
+    assert!(said.contains("is not the one that the last run left: it had 1 row then, and has 3 rows now") && said.contains("came after the copy"), "{said}");
+    assert_eq!(carry().0, Some(0), "it has its rows again");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// `relic-scan run 2>&1 | head -1`: nobody reads what it says after that, and the run goes to its end (it ended in its middle).
+#[test]
+fn a_run_whose_reader_goes_away_comes_to_its_end() {
+    let d = dir("pipe");
+    let (root, out) = (d.join("a"), index(&d, "a", &["one"]));
+    say(&root, 7, &["late"]);
+    let mut run = Command::new(env!("CARGO_BIN_EXE_relic-scan")).args(["run", "--root", root.to_str().unwrap(), "--out", out.to_str().unwrap()])
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    drop(run.stderr.take());
+    assert!(run.wait().unwrap().success());
+    let (code, lines) = seals(&out, &["--verify"]);
+    assert!(code == Some(0) && lines[1].contains(" 2 ") && lines[1].ends_with("sealed, matches"), "{lines:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// `parse --out` writes the raw parts and months of a run: beside one it took that run's rows away. An index with no rows has a list
+/// of seals, and that is empty.
+#[test]
+fn parse_waits_for_no_run_and_an_empty_index_has_its_list() {
+    let d = dir("parse");
+    let out = index(&d, "a", &["one"]);
+    let list = d.join("index.tsv");
+    assert!(relic_scan(&["scan", "--root", d.join("a").to_str().unwrap(), "--index", list.to_str().unwrap()]).status.success());
+    let parse = || relic_scan(&["parse", "--index", list.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    let lock = fs::File::options().write(true).open(out.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let r = parse();
+    assert!(r.status.code() == Some(1) && String::from_utf8_lossy(&r.stderr).contains("another relic-scan is writing"));
+    lock.unlock().unwrap();
+    assert!(parse().status.success());
+    let (root, empty) = (d.join("empty"), d.join("empty-out"));
+    fs::create_dir_all(&root).unwrap();
+    run(&root, &empty);
+    assert_eq!([seals(&empty, &[]).0, seals(&empty, &["--verify"]).0], [Some(0); 2]);
     let _ = fs::remove_dir_all(&d);
 }

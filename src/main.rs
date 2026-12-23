@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::{Parser, Subcommand};
-use relic_scan::*;
+use relic_scan::{eprintln, *}; // its own eprintln: std's has the same name as what `*` brings
 
 #[derive(Parser)]
 #[command(version, about = "Find and index every AI-agent transcript on this machine")]
@@ -314,6 +314,7 @@ fn main() {
         }
         Cmd::Parse { index, out, agent, threads, jt_compat, only, keep_parts, all } => {
             let agent = agent_or_exit(&out, agent);
+            let _lock = lock_out(std::path::Path::new(&out)); // it writes the same raw parts and months as a run
             let mut jobs = parse::read_index(&index);
             if !only.is_empty() {
                 jobs.retain(|j| only.iter().any(|o| j.path.contains(o.as_str())));
@@ -392,7 +393,10 @@ fn main() {
 }
 
 fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
-    let all = scanlog::read(out);
+    let all = scanlog::read(out).unwrap_or_else(|e| {
+        eprintln!("log: {e}");
+        std::process::exit(1)
+    });
     if all.is_empty() {
         eprintln!("log: no {} yet (every `run` and `run --dry-run` adds a line)", scanlog::path(out).display());
         std::process::exit(1);
@@ -408,7 +412,7 @@ fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
         eprintln!("{} {} {} · {} files read · {} GB · ledger: {} copies, {} resumed, {} past changed", ui::bold(&format!("#{i}")), when(e),
                   e["job"].as_str().unwrap_or(""), num(u(e, "files")), gb(u(e, "bytes")), num(u(e, "copies")), num(u(e, "resumed")),
                   num(u(e, "past_changed")));
-        lost(e).iter().for_each(|l| println!("{l}"));
+        changed(e).iter().for_each(|l| println!("{l}"));
         for c in e["diff"].as_array().into_iter().flatten() {
             let (st, p, size, from) = (c[0].as_str().unwrap_or(""), c[1].as_str().unwrap_or(""), c[2].as_u64().unwrap_or(0), c[3].as_u64().unwrap_or(0));
             let what = match st {
@@ -433,14 +437,14 @@ fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
                  e["job"].as_str().unwrap_or(""), num(u(e, "new")), num(u(e, "grown")), num(u(e, "rewritten")), num(u(e, "gone")),
                  num(u(e, "unchanged")), num(u(e, "copies")), num(u(e, "resumed")), num(u(e, "past_changed")), human(u(e, "bytes")),
                  e["secs"].as_f64().unwrap_or(0.0), e["range"].as_str().unwrap_or(""));
-        lost(e).iter().for_each(|l| println!("       {l}"));
+        changed(e).iter().for_each(|l| println!("       {l}"));
     }
     eprintln!("{}", ui::dim("relic-scan log --diff N lists the files of entry N"));
 }
 
-/// The months that had lost rows when a run began, one line each.
-fn lost(e: &serde_json::Value) -> Vec<String> {
-    let all: Vec<relic_scan::manifest::Lost> = serde_json::from_value(e["months_lost"].clone()).unwrap_or_default();
+/// The months whose file was not the one that the last run left, one line each.
+fn changed(e: &serde_json::Value) -> Vec<String> {
+    let all: Vec<relic_scan::manifest::Changed> = serde_json::from_value(e["months_changed"].clone()).unwrap_or_default();
     all.iter().map(|l| ui::pink(&l.to_string())).collect()
 }
 
@@ -458,27 +462,27 @@ fn agent_or_exit(out: &str, asked: Option<String>) -> String {
 /// `relic-scan seals`: the months with their seals, as the last run left them. With --verify each is read again and compared with
 /// its entry. Nothing is written: a new seal for a month that is not as it was would hide it.
 fn seals_cmd(out: &std::path::Path, check: bool) {
-    use relic_scan::manifest::{list, verify, Entry, Now};
+    use relic_scan::manifest::{list, packed, path, rows, verify, Entry, Now};
     fn or_exit<T>(r: Result<T, String>) -> T {
         r.unwrap_or_else(|e| {
             eprintln!("seals: {e}");
             std::process::exit(1)
         })
     }
+    if !path(out).exists() {
+        eprintln!("seals: {} has no seals (no meta/months.json): `relic-scan run` makes them", out.display());
+        std::process::exit(1);
+    }
     let mut months: Vec<(Entry, Option<Now>)> = if check {
         let mut all = or_exit(verify(out));
         // a run writes a month before it renews its seal: what is not right is looked at once more when no run is at work
-        if all.iter().any(|x| x.1.is_bad()) && let Some(_no_run) = relic_scan::lock_after_a_run(out) {
+        if !all.iter().all(|x| x.1.is_right()) && let Some(_no_run) = relic_scan::lock_after_a_run(out) {
             all = or_exit(verify(out));
         }
         all.into_iter().map(|(e, now)| (e, Some(now))).collect()
     } else {
         or_exit(list(out)).into_iter().map(|e| (e, None)).collect()
     };
-    if months.is_empty() {
-        eprintln!("seals: {} has no seals (no meta/months.json): `relic-scan run` makes them", out.display());
-        std::process::exit(1);
-    }
     months.sort_by(|a, b| a.0.month.cmp(&b.0.month));
     println!("{:<9} {:>10}  {:<20} {:>8}  status", "month", "rows", "sealed at", "resealed");
     for (e, now) in &months {
@@ -487,22 +491,35 @@ fn seals_cmd(out: &std::path::Path, check: bool) {
             None | Some(Now::Open) => if open { "open".to_string() } else { "sealed".to_string() },
             Some(Now::Matches) => "sealed, matches".to_string(),
             Some(Now::Rows) => "sealed, its rows match (an older seal: it does not cover their text)".to_string(),
-            Some(Now::Changed(n)) => format!("CHANGED since the seal: {} now", relic_scan::manifest::rows(*n)),
+            Some(Now::Changed(n)) => format!("CHANGED since the {}: {} now", if open { "last run" } else { "seal" }, rows(*n)),
             Some(Now::Text) => "CHANGED since the seal: the same rows by their keys, in another file (their text may differ)".to_string(),
+            Some(Now::Damaged(why)) if packed(why) => format!("NOT READABLE for this program: {why}"),
             Some(Now::Damaged(why)) => format!("DAMAGED, cannot be read: {why}"),
             Some(Now::Gone) => "GONE: the file is not there".to_string(),
+            Some(Now::Unsealed(n)) => format!("not sealed yet: a run wrote it and did not come to its end, {} now", rows(*n)),
+            Some(Now::Unknown(n)) => format!("not sealed yet: no run knows it, {} now", rows(*n)),
         };
         println!("{:<9} {:>10}  {:<20} {:>8}  {}", e.month, e.rows, if open { "-" } else { &e.sealed_at }, e.resealed, status);
     }
     let count = |f: &dyn Fn(&Now) -> bool| months.iter().filter(|x| x.1.as_ref().is_some_and(f)).count();
-    let (bad, damaged) = (count(&Now::is_bad), count(&|n| matches!(n, Now::Damaged(_))));
+    let one = |n: usize| if n == 1 { ("month is", "it") } else { ("months are", "them") };
+    let (bad, damaged, foreign) = (count(&Now::is_bad), count(&|n| matches!(n, Now::Damaged(why) if !packed(why))), count(&|n| matches!(n, Now::Damaged(why) if packed(why))));
+    let new = count(&|n| !n.is_right() && !n.is_bad());
+    if new > 0 {
+        eprintln!("seals: {new} {} not sealed yet, and nothing is wrong with {}: `relic-scan run` seals {1}", one(new).0, one(new).1);
+    }
     if bad > 0 {
-        eprintln!("seals: {bad} {} not as the last run left {}. Put the right file back if you have it", if bad == 1 { "month is" } else { "months are" }, if bad == 1 { "it" } else { "them" });
-        if damaged < bad {
-            eprintln!("seals: the next run takes a CHANGED month as it is now and seals it anew, and forgets one that is GONE; it says how many rows are missing");
+        eprintln!("seals: {bad} {} not as the last run left {}", one(bad).0, one(bad).1);
+        if damaged + foreign < bad {
+            eprintln!("seals: put the right file back if you have it. If it is an older copy, the rows that came after it are not in it: make a new index \
+                       and `relic-scan carry` this one into it (AGENTS.md). The next run takes a CHANGED month as it is, and says so");
         }
         if damaged > 0 {
-            eprintln!("seals: a run that has to read a DAMAGED month stops, until its file is put back or moved away");
+            eprintln!("seals: a DAMAGED month stops every run that reads it. Put it back from a copy; without one, move it out of this folder, make a \
+                       new index and `relic-scan carry` this one into it (AGENTS.md)");
+        }
+        if foreign > 0 {
+            eprintln!("seals: what this program does not read is packed in another way: write it again with zstd (AGENTS.md)");
         }
         std::process::exit(1);
     }

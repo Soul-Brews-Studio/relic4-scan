@@ -249,10 +249,7 @@ fn paths(dir: &Path, rows_of: &HashMap<String, i64>) -> (usize, Value) {
         "home": std::env::var("HOME").unwrap_or_default(),
         "dirs": dirs.words, "verdicts": verdicts.words, "f": cols,
     });
-    let p = dir.join("paths.json");
-    let tmp = dir.join("paths.json.part");
-    fs::write(&tmp, serde_json::to_vec(&data).unwrap()).unwrap();
-    fs::rename(tmp, p).unwrap();
+    crate::vault::write_atomic(&dir.join("paths.json"), &serde_json::to_vec(&data).unwrap()).unwrap();
     let sum = json!({"discovered": n, "indexed": c[0], "skipped": c[1], "vault": c[2], "loose": c[3], "loose_transcripts": c[4],
                      "unknown": c[5], "empty": c[6], "before_range": c[7], "bytes": bytes, "newest": newest});
     (n, sum)

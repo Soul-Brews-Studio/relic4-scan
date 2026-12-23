@@ -8,6 +8,23 @@ pub fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// As a run does with one month: it is merged, then put in its place. Its rows, and the new ones that went in.
+fn place(out: &Path, m: merge::Merged) -> (usize, usize) {
+    let n = (m.rows, m.copies);
+    publish(out, &[m]);
+    n
+}
+pub fn merge_month(parts: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {
+    place(out, super::merge_month(parts, month, out, agent))
+}
+pub fn merge_month_in_groups(parts: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
+    place(out, merge::merge_month_in_groups(parts, month, out, agent, group, by_day))
+}
+pub(super) fn merge_month_partial(parts: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<(usize, merge::Partial)> {
+    let (m, p) = merge::merge_month_partial(parts, month, out, agent, group)?;
+    Some((place(out, m).0, p))
+}
+
 /// Claude-shaped lines: user text, assistant text + thinking + a tool call, a tool result, a line with no
 /// time, a broken line, CRLF and a lone CR ending.
 pub fn lines(day: u32, n: usize) -> String {
@@ -154,8 +171,14 @@ fn a_failed_run_takes_its_own_files_away() {
     fs::create_dir_all(out.join("2026-07.parquet.part/x")).unwrap(); // a folder where the merge makes its file
     assert!(std::panic::catch_unwind(run).is_err());
     assert_eq!(files(), Vec::<String>::new());
+    // one that was killed could not: the part that it was writing is not read, and its month goes when the next one begins
+    fs::create_dir_all(out.join("_parts/2026-07")).unwrap();
+    fs::write(out.join("_parts/2026-07/t07-00000.arrow"), "ARROW1").unwrap();
+    fs::write(out.join("2026-05.parquet.part"), "PAR1").unwrap();
+    drop(crate::try_lock_out(&out).unwrap());
+    fs::remove_file(out.join(".lock")).unwrap();
     run();
-    assert_eq!(files(), ["2026-07.parquet"]);
+    assert_eq!(files(), ["2026-07.parquet", "_unsealed.tsv"], "and that its month is not sealed yet");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -421,7 +444,6 @@ fn groups_of(p: &Path) -> Vec<(i64, i64, i64)> {
 #[test]
 fn a_month_is_cut_into_row_groups_by_bytes() {
     // one row group per month made a `body` chunk over 2 GiB, which DuckDB cannot read on macOS (#89)
-    use super::merge::merge_month_in_groups;
     let d = tmp("groups");
     let src = d.join("s.jsonl");
     // text zstd cannot shrink, of uneven size (0 to 6 KB, small ones first), and one row far above the cap
@@ -465,7 +487,6 @@ fn a_month_is_cut_into_row_groups_by_bytes() {
 
 #[test]
 fn a_row_group_holds_one_day_when_asked() {
-    use super::merge::merge_month_in_groups;
     let d = tmp("day-groups");
     let src = d.join("s.jsonl");
     // 17:00 UTC is midnight in Bangkok: the 4th there begins on the 3rd here
@@ -524,7 +545,7 @@ fn the_sources_list_counts_towards_a_row_group() {
     let j = Job { path: src.to_str().unwrap().into(), size: fs::metadata(&src).unwrap().len(), verdict: String::new(), ctx: Ctx::default() };
     run(vec![j], &d.join("out"), "t@x", 2, false, true, None);
     let cap = 32 << 10;
-    super::merge::merge_month_in_groups(&d.join("out/_parts"), "2026-07", &d.join("cut"), "t@x", cap, false);
+    merge_month_in_groups(&d.join("out/_parts"), "2026-07", &d.join("cut"), "t@x", cap, false);
     let g = groups_of(&d.join("cut/2026-07.parquet"));
     assert!(g.len() > 1 && g.iter().all(|x| x.1 <= cap as i64), "a chunk above the cap: {g:?}");
     let _ = fs::remove_dir_all(&d);

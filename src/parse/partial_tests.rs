@@ -1,7 +1,6 @@
 //! The partial merge (#99) against the whole one: the same rows after every run, whatever the runs bring.
 
-use super::merge::{merge_month_in_groups, merge_month_partial};
-use super::tests::{month_rows, tmp};
+use super::tests::{merge_month_in_groups, merge_month_partial, month_rows, tmp};
 use super::*;
 
 /// Made-up Claude lines of one week in July. `n` makes each line its own; `id`: an assistant line of that response.
@@ -87,10 +86,10 @@ fn random_runs_give_the_rows_of_a_whole_merge() {
             merge_month_in_groups(&parts.join("_parts"), "2026-07", &whole, "t@x", cap, true);
             let had = part.join("2026-07.parquet").exists();
             match merge_month_partial(&parts.join("_parts"), "2026-07", &part, "t@x", cap) {
-                Some(p) => {
+                Some((rows, p)) => {
                     (partials, copied) = (partials + 1, copied + p.copied);
                     again += (p.passes > 1) as usize;
-                    assert_eq!(p.rows, month_rows(&part.join("2026-07.parquet")).len());
+                    assert_eq!(rows, month_rows(&part.join("2026-07.parquet")).len());
                 }
                 None => {
                     assert!(!had, "round {round}, step {step}: only a month that does not exist yet is merged whole");
@@ -152,7 +151,7 @@ fn a_response_on_two_days_keeps_its_tokens_once() {
                     merge_month_in_groups(&parts.join("_parts"), "2026-07", &part, "t@x", usize::MAX, true);
                 }
                 // the 5th is copied; the 2nd and the 3rd are both decoded, one of them only for the response's tokens
-                Some(p) => assert_eq!((p.copied, p.groups, p.passes), (1, 3, passes), "{name}"),
+                Some((_, p)) => assert_eq!((p.copied, p.groups, p.passes), (1, 3, passes), "{name}"),
             }
         }
         let rows = month_rows(&whole.join("2026-07.parquet"));
@@ -190,7 +189,7 @@ fn a_row_that_moves_before_its_response_takes_the_tokens() {
                 assert_eq!(step, 0);
                 merge_month_in_groups(&parts.join("_parts"), "2026-07", &part, "t@x", usize::MAX, true);
             }
-            Some(p) => assert_eq!((p.copied, p.groups, p.passes), (0, 2, 2)),
+            Some((_, p)) => assert_eq!((p.copied, p.groups, p.passes), (0, 2, 2)),
         }
     }
     let rows = month_rows(&whole.join("2026-07.parquet"));

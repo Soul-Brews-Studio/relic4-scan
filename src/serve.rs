@@ -245,6 +245,7 @@ fn start(c: &Arc<Ctx>, dry: bool, only: Option<String>) -> Result<(), String> {
     }
     // a check takes no lock: it only reads, so it may run beside a `relic-scan run` in another shell
     let lock = if dry { None } else { Some(crate::try_lock_out(&c.out)?) };
+    crate::CANCEL.store(false, Relaxed); // here and not in the run: a Stop can come before its thread begins
     j.running = true;
     j.job = if dry { "check" } else { "run" };
     j.started = Some(Instant::now());
@@ -369,15 +370,15 @@ fn handle(s: TcpStream, c: &Arc<Ctx>) {
                 Err(e) => json(s, "500 Internal Server Error", serde_json::json!({"error": e})),
             }
         }
-        ("GET", "/api/scans") => {
-            let mut all = crate::scanlog::read(&c.out);
-            all.reverse();
-            all.truncate(500);
-            json(s, "200 OK", serde_json::json!({"entries": all.iter().map(crate::scanlog::summary).collect::<Vec<_>>()}))
-        }
+        // the newest 500; the months that a run found changed come from the whole log: a check every 15 minutes fills 500 in five days
+        ("GET", "/api/scans") => match crate::scanlog::read(&c.out) {
+            Ok(all) => json(s, "200 OK", serde_json::json!({"changed": crate::scanlog::changed(&all, 30.0),
+                                                            "entries": all.iter().rev().take(500).map(crate::scanlog::summary).collect::<Vec<_>>()})),
+            Err(e) => json(s, "200 OK", serde_json::json!({"entries": [], "changed": [], "error": e})),
+        },
         ("GET", p) if p.starts_with("/api/scans/") => {
             let i: Option<u64> = p["/api/scans/".len()..].parse().ok();
-            match crate::scanlog::read(&c.out).into_iter().find(|e| e["i"].as_u64() == i && i.is_some()) {
+            match crate::scanlog::read(&c.out).unwrap_or_default().into_iter().find(|e| e["i"].as_u64() == i && i.is_some()) {
                 Some(e) => json(s, "200 OK", e),
                 None => json(s, "404 Not Found", serde_json::json!({"error": "no such scan"})),
             }
@@ -415,11 +416,12 @@ fn handle(s: TcpStream, c: &Arc<Ctx>) {
         ("POST", "/api/stop") if !relic_header => json(s, "403 Forbidden", serde_json::json!({"error": "needs the X-Relic header"})),
         ("POST", "/api/stop") => {
             // Stop: honoured during the walk and the parse; once the merge has started the run finishes
-            let running = c.job.lock().unwrap().running;
-            let merging = crate::PHASE.load(Relaxed) >= 3;
+            let j = c.job.lock().unwrap();
+            let (running, merging) = (j.running, crate::PHASE.load(Relaxed) >= 3);
             if running && !merging {
                 crate::CANCEL.store(true, Relaxed);
             }
+            drop(j);
             json(s, if running && !merging { "202 Accepted" } else { "409 Conflict" }, status(c))
         }
         ("POST", "/api/reveal") if !relic_header => json(s, "403 Forbidden", serde_json::json!({"error": "needs the X-Relic header"})),

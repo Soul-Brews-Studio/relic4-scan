@@ -442,7 +442,7 @@ mod room;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use merge::merge_month;
+pub(crate) use merge::{merge_month, publish};
 use parts::*;
 use room::Room;
 
@@ -502,7 +502,7 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     jobs.sort_by(|a, b| (b.size.saturating_sub(b.ctx.offset)).cmp(&(a.size.saturating_sub(a.ctx.offset))));
     let new_ctx: Mutex<HashMap<String, Ctx>> = Mutex::default();
     let parts = out.join("_parts");
-    let _ = fs::remove_dir_all(&parts);
+    let _ = fs::remove_dir_all(&parts); // of a run that was killed: a part it was writing cannot be read
     let _gone = (!keep_parts).then(|| Scratch(parts.clone()));
     fs::create_dir_all(&parts).unwrap();
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
@@ -579,14 +579,18 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     std::thread::scope(|sc| {
         for _ in 0..side_by_side {
             sc.spawn(|| room.work(|m| {
-                let (rows, copies) = merge_month(&parts, m, out, agent);
-                done.lock().unwrap().push((m.to_string(), rows, copies));
+                let merged = merge_month(&parts, m, out, agent);
+                if !keep_parts {
+                    let _ = fs::remove_dir_all(parts.join(m)); // its rows are twice on the disk now
+                }
+                done.lock().unwrap().push(merged);
             }));
         }
     });
     let mut done = done.into_inner().unwrap();
-    done.sort();
-    for (m, rows, copies) in &done {
+    done.sort_by(|a, b| a.month.cmp(&b.month));
+    publish(out, &done);
+    for merge::Merged { month: m, rows, copies, .. } in &done {
         eprintln!("  {m}: {rows} rows ({copies} new copies merged) -> {}/{m}.parquet", out.display());
     }
     eprintln!("merge: {} months in {:.1}s · total {:.1}s", done.len(), t1.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());

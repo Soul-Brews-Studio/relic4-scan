@@ -71,23 +71,25 @@ function dashBanks() {
     <div class="card" style="margin-top:22px"><h3 class="c">Repository index · ${fmt(repos.length)}</h3>${list}
       ${repos.length > repoCap ? `<div class="note"><a href="#" id="rmore" style="color:var(--cyan)">show ${fmt(Math.min(100, repos.length - repoCap))} more</a></div>` : ""}</div>`;
 }
-// months that lost rows, as the runs of the last 30 days found them (the scan log); not those that have them again
-let LOSSES = null;
-async function loadLosses() {
-  if (!SERVED || LOSSES) return;
-  LOSSES = [];
+// months whose file was not the one that the run before left, as the runs of the last 30 days found them (the scan log). One that
+// lost rows is a warning as long as it has fewer; a server of an older version gives no `changed`, and says nothing here
+let CHANGED = null;
+async function loadChanged() {
+  if (!SERVED || CHANGED) return;
+  CHANGED = [];
   const get = (u, k, none) => fetch(u).then(r => r.json()).then(j => j[k] || none).catch(() => none);
-  const [es, rows] = await Promise.all([get("/api/scans", "entries", []), get("/api/months", "rows", {})]);
-  LOSSES = es.filter(e => e.job === "index" && Date.now() / 1000 - e.at < 30 * 86400)
-    .flatMap(e => (e.months_lost || []).filter(l => (rows[l.month] || 0) < l.had).map(l => [e, lostText(l)]));
-  if (LOSSES.length && VIEW === "health") renderDash();
+  const [all, rows] = await Promise.all([get("/api/scans", "changed", []), get("/api/months", "rows", {})]);
+  CHANGED = all.filter(c => c.now >= c.had || (rows[c.month] || 0) < c.had);
+  if (CHANGED.length && VIEW === "health") renderDash();
 }
 function dashHealth() {
   const T = totals(), errPct = T.ty[4] ? 100 * T.ty[5] / T.ty[4] : 0, age = D.last_run ? Date.now() / 1000 - D.last_run : Infinity;
   const mirrors = D.homes.filter(h => h.origin !== "own").length;
   const UR = D.unreadable || { count: 0, folders: [] };
   const checks = [
-    ...(LOSSES || []).map(([e, t]) => ["warn", `The run of ${when(e.at)} found that ${esc(t)}. They do not come back by themselves: put the file back from a copy, or make a new index and carry this one into it.`, [`/scans#${e.i}`, "the run"]]),
+    ...(CHANGED || []).map(c => [c.now < c.had ? "warn" : "info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.now < c.had
+      ? "The rows do not come back by themselves: put the file back from a copy, then make a new index and carry this one into it. Without a copy, only the second step."
+      : c.same_keys ? "It was taken as it is." : "It was taken as it is. If you put it back from a copy, the rows that came after the copy are not in it: make a new index and carry this one into it."}`, [`/scans#${c.i}`, "the run"]]),
     [UR.count ? "warn" : "ok", UR.count ? `${fmt(UR.count)} folders could not be read (no permission), so a transcript inside them is never seen. On macOS, give the terminal or ARRA Relic Scan Full Disk Access to include them.`
       : "Every folder under the roots could be read.", UR.count ? ["#unreadable", "see them"] : null],
     [age > 86400 ? "warn" : "ok", age === Infinity ? "Never indexed." : `Last run ${agoText(age)}${age > 86400 ? ": transcripts written since then are not in the index yet" : ""}.`, age > 86400 ? ["/scan", "index"] : null],
@@ -118,7 +120,7 @@ function dashHealth() {
 function renderDash() {
   $("dash").innerHTML = VIEW === "scan" ? dashScan() : VIEW === "scans" ? dashScans() : VIEW === "disk" ? dashDisk() : VIEW === "settings" ? dashSettings() : VIEW === "banks" ? dashBanks() : VIEW === "vaults" ? dashVaults() : VIEW === "export" ? dashExport() : VIEW === "ops" ? dashOps() : dashHealth();
   if (VIEW === "scans") loadScans();
-  if (VIEW === "health") loadLosses();
+  if (VIEW === "health") loadChanged();
   if (VIEW === "disk") diskLoad();
   if (VIEW === "vaults") vaultsLoad();
   if (VIEW === "export") exportLoad();

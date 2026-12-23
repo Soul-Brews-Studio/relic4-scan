@@ -425,7 +425,7 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
         };
         let month = month_of(&t.key);
         // only the file that was sealed goes: another one must not replace a good copy, nor pass for one
-        let action = if action != "same" && month.as_ref().is_some_and(|m| !crate::manifest::as_sealed(&o.out, m)) { "changed" } else { action };
+        let action = if action != "same" && month.as_ref().is_some_and(|m| crate::manifest::as_sealed(&o.out, m).is_err()) { "changed" } else { action };
         match action {
             "same" => s.same += 1,
             "refused" => s.refused += 1,
