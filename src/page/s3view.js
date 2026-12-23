@@ -16,7 +16,7 @@ function s3Words(j) {
   const bad = m.differs + m.refused, gone = m.missing;
   if (j.job === "send") return `<div class="note">Sent ${fmt(m.uploaded)} ${m.uploaded === 1 ? "file" : "files"} (${human(m.bytes)}); ${fmt(m.same)} already there${m.refused ? `; <b>${fmt(m.refused)} differ and were not replaced</b> (sealed again after a late row)` : ""}.</div>`;
   return bad || gone ? `<div class="note bad">${fmt(bad)} differ, ${fmt(gone)} not in S3, ${fmt(m.same)} identical (${fmt(n)} files).</div>`
-    : `<div class="note">All ${fmt(m.same)} sealed months are identical in S3.${m.outdated ? " The seals file there is older than this index: Send updates it." : ""}</div>`;
+    : `<div class="note">All ${fmt((j.items || []).filter(i => i.key.endsWith(".parquet")).length || m.same)} sealed months are identical in S3.${m.outdated ? " The seals file there is older than this index: Send updates it." : ""}</div>`;
 }
 function s3Draw(j) {
   const ok = j.configured && j.creds.ok, off = !ok || j.running, items = j.items || [];

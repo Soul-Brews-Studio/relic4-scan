@@ -74,7 +74,7 @@ enum Cmd {
         endpoint: Option<String>,
         #[arg(long)]
         region: Option<String>,
-        /// only look (HEAD): say what would be sent, send nothing
+        /// only look (HEAD, and GET for the two lists): say what would be sent, send nothing
         #[arg(long)]
         dry_run: bool,
         /// replace a sealed month that differs in the store (it was sealed again after a late row)
@@ -235,6 +235,9 @@ fn main() {
                 Ok(s) => {
                     eprintln!("export: {} sent ({:.1} MB) · {} same · {} refused · {} differ · {} missing{}", s.uploaded, s.bytes as f64 / 1e6, s.same, s.refused, s.differs, s.missing,
                         if s.outdated > 0 { format!(" · {} older in the store", s.outdated) } else { String::new() });
+                    if s.closed {
+                        eprintln!("export: the store does not let this key read its lists (GET is refused): a month whose file is gone here leaves them");
+                    }
                     if s.refused + s.differs + s.missing > 0 {
                         std::process::exit(1);
                     }

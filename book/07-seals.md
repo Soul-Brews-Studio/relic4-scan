@@ -116,7 +116,7 @@ relic-scan export --help
 
 ### ขั้นที่ 2 — ลองก่อนด้วย --dry-run
 
-คำสั่งแรกที่ควรรันคือ `--dry-run` มัน**ส่งแค่คำขอ HEAD ไปถาม store** แล้วบอกว่าจะส่งอะไร ไม่เขียนอะไรลง store
+คำสั่งแรกที่ควรรันคือ `--dry-run` มัน**ส่งแค่คำขอ HEAD กับ GET ไปถาม store** แล้วบอกว่าจะส่งอะไร ไม่เขียนอะไรลง store
 
 ```
 relic-scan export --to s3://bucket/relic --dry-run

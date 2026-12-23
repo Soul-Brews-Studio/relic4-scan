@@ -4,11 +4,12 @@
 //! themselves), then `export-manifest.json` (what the store holds: key, size, sha256). Months go first, so the store never
 //! holds a seal whose month is missing. The open month, the state and the logs are not sent: they change every run.
 //! Both lists say what the store holds, not what is here: a month it keeps as it was (refused, or its file is gone here)
-//! keeps its seal and its size and hash there (#152).
+//! stays in them, with the size and hash HEAD gives and the store's own seal, if that is of a file of this size (#152).
 //!
 //! Safe to re-run: every object carries its sha256 in `x-amz-meta-sha256`. A HEAD says "same" and nothing is sent. A sealed
 //! month that differs in the store (it was sealed again after a late row) is refused unless --overwrite is given, so a
-//! sealed copy is never replaced by accident. `--dry-run` only reads (HEAD); `--verify` compares the store with the files.
+//! sealed copy is never replaced by accident. `--dry-run` only reads; `--verify` compares the store with the files. Requests: HEAD
+//! for each object, GET for the two lists, PUT for what is sent. Never a listing, never a delete.
 //!
 //! The endpoint and keys come from the environment, never the command line or the output:
 //!   RELIC_S3_ENDPOINT (or AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL)   unset = AWS S3 (https, virtual-hosted)
@@ -49,6 +50,8 @@ pub struct Summary {
     /// meta/months.json differs: it changes with every scan, so the copy in the store is older, not wrong
     pub outdated: usize,
     pub bytes: u64,
+    /// the store did not give its lists to this key: a month that is gone here leaves them
+    pub closed: bool,
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -221,8 +224,8 @@ impl Client {
 
 fn plan(o: &Opts, prefix: &str) -> Result<Vec<Target>, String> {
     let file = o.out.join("meta").join("months.json");
-    let months: serde_json::Value = serde_json::from_slice(&fs::read(&file).map_err(|e| format!("{}: {e} (run relic-scan run first)", file.display()))?)
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let list = fs::read(&file).map_err(|e| format!("{}: {e} (run relic-scan run first)", file.display()))?;
+    let months: serde_json::Value = serde_json::from_slice(&list).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut t = vec![];
     for m in months["months"].as_array().into_iter().flatten() {
         let (name, sealed) = (m["month"].as_str().unwrap_or(""), m["sealed_at"].as_str().unwrap_or(""));
@@ -231,7 +234,7 @@ fn plan(o: &Opts, prefix: &str) -> Result<Vec<Target>, String> {
             t.push(Target { key: format!("{prefix}{name}.parquet"), path: Some(p), body: None, month: true });
         }
     }
-    t.push(Target { key: format!("{prefix}meta/months.json"), path: Some(file), body: None, month: false });
+    t.push(Target { key: format!("{prefix}meta/months.json"), path: None, body: Some(list), month: false });
     Ok(t)
 }
 
@@ -276,26 +279,44 @@ pub fn creds_status() -> (&'static str, String) {
     }
 }
 
-/// meta/months.json as the store has it, or export-manifest.json. Null when it is not there or cannot be read as JSON.
-fn stored_list(client: &Client, key: &str) -> Result<serde_json::Value, String> {
+/// One of the two lists, as the store has it. Null when it is not there or is no JSON; None when the store does not give it
+/// to this key: a key may be allowed to send files and ask for them, and not to read them.
+fn stored_list(client: &Client, key: &str) -> Result<Option<serde_json::Value>, String> {
     match client.get(key)? {
-        (200, b) => Ok(serde_json::from_str(&b).unwrap_or_default()),
-        (404, _) => Ok(serde_json::Value::Null),
-        (c, _) => Err(format!("GET {key}: HTTP {c} (wrong keys, bucket or endpoint?)")),
+        (200, b) => Ok(Some(serde_json::from_slice(&b).unwrap_or_default())),
+        (404, _) => Ok(Some(serde_json::Value::Null)),
+        (401 | 403, _) => Ok(None),
+        (c, _) => Err(bad_answer("GET", key, c)),
     }
 }
 
-/// The seals here, with the store's own for the months it keeps as they were.
-fn seals_of_store(here: &[u8], store: &serde_json::Value, kept: &BTreeSet<String>) -> Vec<u8> {
-    let (Ok(mut all), Some(theirs)) = (serde_json::from_slice::<serde_json::Value>(here), store["months"].as_array()) else { return here.to_vec() };
-    let theirs: Vec<_> = theirs.iter().filter(|m| m["month"].as_str().is_some_and(|m| kept.contains(m))).cloned().collect();
-    if let Some(months) = all["months"].as_array_mut().filter(|_| !theirs.is_empty()) {
-        months.retain(|m| theirs.iter().all(|t| t["month"] != m["month"]));
-        months.extend(theirs);
-        months.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
-        return serde_json::to_vec_pretty(&all).unwrap();
-    }
-    here.to_vec()
+fn bad_answer(method: &str, key: &str, status: u16) -> String {
+    format!("{method} {key}: HTTP {status} ({})", if status == 429 || status >= 500 { "the store is busy or has an error: try again" } else { "wrong keys, bucket or endpoint?" })
+}
+
+/// An object as its HEAD describes it. What HEAD does not say (a bucket copied without its metadata has no hashes) comes from
+/// the last manifest, if that is about the same object.
+fn object(sha: Option<String>, size: Option<u64>, old: &serde_json::Value) -> serde_json::Value {
+    let same = sha.as_deref().is_none_or(|h| old["sha256"].as_str() == Some(h)) && size.is_none_or(|n| old["size"].as_u64() == Some(n));
+    let or_old = |v: serde_json::Value, k: &str| if v.is_null() && same { old[k].clone() } else { v };
+    serde_json::json!({"size": or_old(size.into(), "size"), "sha256": or_old(sha.into(), "sha256")})
+}
+
+/// The seals for the store: those here, but of a month in `kept`, whose object there (this big) is not the file here, only the
+/// store's own seal. A seal is of the file whose size it names: when the store's own names another, the month has none.
+fn seals_of_store(here: &[u8], theirs: &serde_json::Value, kept: &BTreeMap<String, Option<u64>>) -> Vec<u8> {
+    let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(here) else { return here.to_vec() };
+    let Some(months) = all["months"].as_array_mut().filter(|_| !kept.is_empty()) else { return here.to_vec() };
+    let object = |m: &serde_json::Value| kept.get(m["month"].as_str().unwrap_or(""));
+    months.retain(|m| object(m).is_none());
+    months.extend(theirs["months"].as_array().into_iter().flatten().filter(|m| object(m).is_some_and(|&size| fits(m, size))).cloned());
+    months.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
+    serde_json::to_vec_pretty(&all).unwrap()
+}
+
+/// Is this seal of a file of that size? One of the two may not say.
+fn fits(seal: &serde_json::Value, size: Option<u64>) -> bool {
+    size.is_none() || seal["bytes"].as_u64().is_none_or(|b| Some(b) == size)
 }
 
 pub fn run(o: &Opts) -> Result<Summary, String> {
@@ -312,25 +333,38 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let client = Client::new(o, bucket)?;
     let mut targets = plan(o, &prefix)?;
     let mut s = Summary::default();
+    let (seals, manifest) = (format!("{prefix}meta/months.json"), format!("{prefix}export-manifest.json"));
+    let month_of = |key: &str| key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")).map(str::to_string);
+    // what the store says it holds
+    let (old, theirs) = (stored_list(&client, &manifest)?, stored_list(&client, &seals)?);
+    s.closed = old.is_none() || theirs.is_none();
+    let (old, theirs) = (old.unwrap_or_default(), theirs.unwrap_or_default());
     let mut holds: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let mut kept: BTreeSet<String> = BTreeSet::new(); // the months the store keeps as they were
-    let seals = format!("{prefix}meta/months.json");
-    if !o.verify {
-        // sent once, and not here any more
-        let old = stored_list(&client, &format!("{prefix}export-manifest.json"))?;
-        for (key, v) in old["objects"].as_object().into_iter().flatten() {
-            let Some(month) = key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")) else { continue };
-            if !targets.iter().any(|t| t.key == *key) && client.head(key)?.0 == 200 {
-                kept.insert(month.to_string());
-                holds.insert(key.clone(), v.clone());
+    // the months whose object there is not the file here, with its size
+    let mut kept: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    // sent once, and not here any more: one of the lists names it, and the object says whether it is still there
+    let sent: BTreeSet<String> = old["objects"].as_object().into_iter().flatten().filter_map(|(k, _)| month_of(k))
+        .chain(theirs["months"].as_array().into_iter().flatten().filter(|m| m["sealed_at"].as_str().is_some_and(|t| !t.is_empty()))
+            .filter_map(|m| m["month"].as_str().map(str::to_string))).collect();
+    for month in sent {
+        let key = format!("{prefix}{month}.parquet");
+        if targets.iter().any(|t| t.key == key) {
+            continue;
+        }
+        match client.head(&key)? {
+            (200, sha, size) => {
+                holds.insert(key.clone(), object(sha, size, &old["objects"][&key]));
+                kept.insert(month, size);
             }
+            (404, ..) => {}
+            (c, ..) => return Err(bad_answer("HEAD", &key, c)),
         }
     }
+    let here: serde_json::Value = targets.iter().find(|t| t.key == seals).and_then(|t| serde_json::from_slice(t.body.as_deref()?).ok()).unwrap_or_default();
     let mut i = 0;
     while i < targets.len() {
-        if targets[i].key == seals && !kept.is_empty() {
-            let here = targets[i].path.take().map(|p| fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))).transpose()?.unwrap_or_default();
-            targets[i].body = Some(seals_of_store(&here, &stored_list(&client, &seals)?, &kept));
+        if targets[i].key == seals {
+            targets[i].body = targets[i].body.take().map(|b| seals_of_store(&b, &theirs, &kept));
         }
         let t = &targets[i];
         let (sha, size) = match (&t.path, &t.body) {
@@ -345,7 +379,7 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             (200, _) if o.verify => if t.month { "differs" } else { "outdated" },
             (404, _) if o.verify => "missing",
             (200, _) | (404, _) => "upload",
-            (c, _) => return Err(format!("HEAD {}: HTTP {c} (wrong keys, bucket or endpoint?)", t.key)),
+            (c, _) => return Err(bad_answer("HEAD", &t.key, c)),
         };
         match action {
             "same" => s.same += 1,
@@ -361,19 +395,24 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             }
         }
         on(&Item { key: t.key.clone(), size, action: if o.dry_run && action == "upload" { "would send" } else { action } });
-        if action == "refused" {
-            kept.extend(t.key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")).map(str::to_string));
-            holds.insert(t.key.clone(), serde_json::json!({"size": there, "sha256": remote}));
-        } else {
-            holds.insert(t.key.clone(), serde_json::json!({"size": size, "sha256": sha}));
+        let other = matches!(action, "refused" | "differs");
+        if let Some(month) = month_of(&t.key) {
+            // a run that ends while this export goes can seal a month again: then the seal here is not of the file that was sent
+            let seal = here["months"].as_array().into_iter().flatten().find(|m| m["month"] == *month);
+            if other {
+                kept.insert(month, there);
+            } else if seal.is_some_and(|m| !fits(m, Some(size))) {
+                kept.insert(month, Some(size));
+            }
         }
+        holds.insert(t.key.clone(), if other { object(remote, there, &old["objects"][&t.key]) } else { serde_json::json!({"size": size, "sha256": sha}) });
         i += 1;
         // the manifest of what the store now holds goes last, built from the objects just handled
-        if i == targets.len() && !o.verify && !holds.contains_key(&format!("{prefix}export-manifest.json")) {
+        if i == targets.len() && !o.verify && !holds.contains_key(&manifest) {
             let body = serde_json::to_vec_pretty(&serde_json::json!({
                 "version": 1, "objects": holds,
             })).unwrap();
-            targets.push(Target { key: format!("{prefix}export-manifest.json"), path: None, body: Some(body), month: false });
+            targets.push(Target { key: manifest.clone(), path: None, body: Some(body), month: false });
         }
     }
     Ok(s)
