@@ -587,6 +587,42 @@ fn a_line_that_stands_twice_in_a_file_is_one_source_there() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// Two lines can say the same in one of their rows and differ in another. The files of both are on the row that says the same,
+/// and on no other, also when the month is merged again.
+#[test]
+fn a_row_names_only_the_files_that_hold_it() {
+    let d = tmp("holds");
+    let out = d.join("out");
+    let row = |s, text: &str, line: i64, file: &str| Raw { s, h: line, kind: None, body: None, text: Some(text.into()), file: file.into(), line, ..row(0, "2026-07", 0) };
+    let line = |line, text, file| [row("thinking", "", line, file), row("text", text, line, file)];
+    // /a and /b begin their lines with the same empty thinking block; then nothing of them is new; then /c has a copy of a's line
+    for run in [[line(1, "first", "/a"), line(2, "second", "/b")], [line(3, "x", "/x"), line(4, "y", "/x")], [line(1, "first", "/c"), line(5, "z", "/x")]] {
+        let mut sp = Spiller::new(&d.join("parts"), 0);
+        run.into_iter().flatten().for_each(|r| sp.push(r));
+        sp.flush();
+        merge_month(&d.join("parts"), "2026-07", &out, "t@x");
+        fs::remove_dir_all(d.join("parts")).unwrap();
+    }
+    let rows = table(&out.join("2026-07.parquet"), &["s", "text", "sources"]);
+    assert_eq!(rows, ["text|first|[t@x:/a:1, t@x:/c:1]", "text|second|[t@x:/b:2]", "text|x|[t@x:/x:3]", "text|y|[t@x:/x:4]", "text|z|[t@x:/x:5]",
+                      "thinking||[t@x:/a:1, t@x:/b:2, t@x:/c:1, t@x:/x:3]"]);
+    // a row that comes from another index with a list, as `carry` brings it: both lists are on it
+    let mut sp = Spiller::new(&d.join("parts"), 0);
+    line(2, "second", "/old").into_iter().for_each(|r| sp.push(r));
+    sp.flush();
+    merge_month(&d.join("parts"), "2026-07", &d.join("other"), "t@x");
+    fs::remove_dir_all(d.join("parts").join("2026-07")).unwrap();
+    fs::create_dir_all(d.join("parts").join("2026-07")).unwrap();
+    let b = merge::month_reader(&d.join("other/2026-07.parquet")).build().unwrap().next().unwrap().unwrap();
+    let mut w = arrow::ipc::writer::FileWriter::try_new(fs::File::create(d.join("parts/2026-07/0.arrow")).unwrap(), &b.schema()).unwrap();
+    w.write(&b).unwrap();
+    w.finish().unwrap();
+    merge_month(&d.join("parts"), "2026-07", &out, "t@x");
+    let rows = table(&out.join("2026-07.parquet"), &["text", "sources"]);
+    assert!(rows.contains(&"second|[t@x:/b:2, t@x:/old:2]".into()) && rows.contains(&"first|[t@x:/a:1, t@x:/c:1]".into()), "{rows:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// A thread holds rows until there are many or they are big, and the merge gets each of them once either way.
 #[test]
 fn big_rows_are_written_out_before_there_are_many() {
