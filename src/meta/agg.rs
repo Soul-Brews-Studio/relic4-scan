@@ -100,9 +100,35 @@ pub(super) struct Edge {
     pub(super) model: Option<String>,
 }
 
+/// What the rows with one session id say of it: when they are, and a file they stand in.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(super) struct Named {
+    pub(super) first_ts: Option<String>,
+    pub(super) last_ts: Option<String>,
+    pub(super) path: String,
+}
+
+impl Named {
+    /// The file that says most is one whose path names the session: its own, or a subagent's in its folder.
+    pub(super) fn add(&mut self, id: &str, path: &str, first: Option<&str>, last: Option<&str>) {
+        let rank = |p: &'_ str| (!p.contains(id), p.to_string());
+        if self.path != path && (self.path.is_empty() || rank(path) < rank(&self.path)) {
+            self.path = path.to_string();
+        }
+        if let Some(t) = first && self.first_ts.as_deref().is_none_or(|f| t < f) {
+            self.first_ts = Some(t.to_string());
+        }
+        if let Some(t) = last && self.last_ts.as_deref().is_none_or(|l| t > l) {
+            self.last_ts = Some(t.to_string());
+        }
+    }
+}
+
 /// One month's aggregates: per file path, and per session (base, tier).
 #[derive(Default)]
 pub(super) struct MonthAgg {
+    /// by the session id in the rows: a subagent's rows carry the id of the session it works for (#156)
+    pub(super) sids: HashMap<String, Named>,
     /// (base, tier) -> response id -> its tokens, for the responses of the month's first and last Bangkok day only. Each
     /// month file keeps a response's tokens on one of its rows, so a response with rows on both sides of a month's end
     /// is in two of them: Usages::add counts it once (#119). A response that ran longer than a day is not caught.
@@ -225,7 +251,13 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                     *a += b;
                 }
                 fa.ts(t);
-                fa.says(opt(sid, i).unwrap_or(""), p);
+                let id = opt(sid, i).unwrap_or("");
+                fa.says(id, p);
+                match out.sids.get_mut(id) {
+                    Some(n) => n.add(id, p, t, t),
+                    None if !id.is_empty() => out.sids.entry(id.to_string()).or_default().add(id, p, t, t),
+                    None => {}
+                }
                 let k = class.entry(p.to_string()).or_insert_with(|| {
                     let tier = tier_of(p);
                     (tier != "other").then(|| (name_of(p).to_string(), tier.to_string()))
@@ -297,8 +329,8 @@ pub(super) fn agg_from(c: &[&str]) -> Agg {
 }
 
 /// The cache format and the rules it was counted with: bump it when a path rule changes what a session is (#4: omp
-/// subagents are sessions; #6: E lines; #7: a file's session id, and one session of a rollout and its archive), so every month
-/// is counted again once.
+/// subagents are sessions; #6: E lines; #7: I lines, a file's session id, and one session of a rollout and its archive), so
+/// every month is counted again once.
 const CACHE_V: &str = "#7";
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
@@ -320,6 +352,9 @@ pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
             let j = serde_json::json!([id, e.tok, e.model]);
             writeln!(w, "E\t{base}\t{tier}\t{j}").unwrap();
         }
+    }
+    for (id, n) in &m.sids {
+        writeln!(w, "I\t{}\t{}", n.path, serde_json::json!([id, n.first_ts, n.last_ts])).unwrap();
     }
     w.flush().unwrap();
     drop(w);
@@ -350,6 +385,10 @@ pub(super) fn load_cache(p: &Path, stamp: &str, agent: &str) -> Option<MonthAgg>
             "E" if c.len() == 4 => {
                 let (id, tok, model) = serde_json::from_str(c[3]).ok()?;
                 m.edges.entry((c[1].to_string(), c[2].to_string())).or_default().insert(id, Edge { tok, model });
+            }
+            "I" if c.len() == 3 => {
+                let (id, first_ts, last_ts) = serde_json::from_str(c[2]).ok()?;
+                m.sids.insert(id, Named { first_ts, last_ts, path: c[1].to_string() });
             }
             _ => return None,
         }

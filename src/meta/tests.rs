@@ -89,11 +89,74 @@ fn usage_adds_ranks_and_survives_the_cache() {
     let mut m = MonthAgg::default();
     m.usage.insert(("b".into(), "main".into()), a.clone());
     m.files.insert("/p".into(), Agg { n_rows: 1, sid: "a\tb\n\"".into(), ..Agg::default() });
+    m.sids.insert("a\tb\n\"".into(), Named { first_ts: Some("2026".into()), last_ts: None, path: "/p".into() });
     let p = d.join("2026-07.tsv");
     save_cache(&p, "1\t2.3", "t@x", &m);
     let back = load_cache(&p, "1\t2.3", "t@x").expect("cache reads back");
     assert_eq!(back.usage[&("b".to_string(), "main".to_string())], a);
     assert_eq!((back.files["/p"].n_rows, back.files["/p"].sid.as_str()), (1, "a\tb\n\""), "an id is text from a transcript");
+    assert_eq!(back.sids, m.sids);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Claude Code deletes the file of an old session, but not the folder beside it with its subagents. Their rows carry the id of
+/// the session, so it is a session here too (#156). The same goes for any id that only rows of another session's file carry.
+#[test]
+fn a_session_that_only_other_files_name_has_its_row() {
+    let d = std::env::temp_dir().join(format!("relic-scan-test-{}-lone", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    let id = |n: u32| format!("{n:08}-0000-4000-8000-000000000000");
+    let line = |n: u32, day: &str, more: &str| {
+        format!(r#"{{"type":"assistant","sessionId":"{}","timestamp":"2026-{day}T02:00:00.000Z","cwd":"/w","gitBranch":"fix","version":"2.1.9"{more},"message":{{"role":"assistant","content":"{day}"}}}}"#, id(n)) + "\n"
+    };
+    let put = |file: String, lines: &[String]| {
+        let p = d.join("root/.claude/projects/-w-github-com-nazt-shop").join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, lines.concat()).unwrap();
+    };
+    // 1: only its subagents are left, in two months; 2: a session with a subagent; 3: a line of it stands in the file of 2
+    put(format!("{}/subagents/agent-a1.jsonl", id(1)), &[line(1, "07-05", r#","agentId":"a1""#)]);
+    put(format!("{}/subagents/agent-a2.jsonl", id(1)), &[line(1, "08-02", r#","agentId":"a2""#)]);
+    put(format!("{}.jsonl", id(2)), &[line(3, "07-01", ""), line(2, "07-02", "")]);
+    put(format!("{}/subagents/agent-a3.jsonl", id(2)), &[line(2, "07-03", r#","agentId":"a3""#)]);
+    // 4: a Codex session, whose file is not named for its id alone
+    let codex = d.join(format!("root/.codex/sessions/2026/07/06/rollout-2026-07-06T09-00-00-{}.jsonl", id(4)));
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(codex, [
+        format!(r#"{{"type":"session_meta","timestamp":"2026-07-06T02:00:00.000Z","payload":{{"id":"{}","cwd":"/w"}}}}"#, id(4)),
+        r#"{"type":"response_item","timestamp":"2026-07-06T02:00:00.000Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#.into(),
+    ].map(|l| l + "\n").concat()).unwrap();
+    let out = d.join("out");
+    let run = || {
+        crate::run_inner(crate::RunArgs {
+            out: out.display().to_string(), roots: vec![d.join("root").display().to_string()], depth: 8, threads: 2, exclude: vec![], full: false,
+            agent: Some("t@x".into()), jt_compat: false, only: vec![], kind: vec![], month: None, day: None, from: None, to: None, dry_run: false,
+        }, None, false);
+        let cols = ["sid", "tier", "copies", "n_rows", "cat", "first_ts", "last_ts", "months", "cwd", "branch", "version", "title"];
+        let mut v = crate::parse::tests::table(&out.join("meta/sessions.parquet"), &cols);
+        v.sort();
+        v
+    };
+    let row = |sid: String, tier: &str, own: &str, from: &str, to: &str, months: &str| {
+        format!("{sid}|{tier}|{own}|shop|2026-{from}T02:00:00.000Z|2026-{to}T02:00:00.000Z|[{months}]|/w|fix|2.1.9|")
+    };
+    let mut want = vec![
+        row(id(1), "main", "0|0", "07-05", "08-02", "2026-07, 2026-08"),
+        row("a1".into(), "subagent", "1|1", "07-05", "07-05", "2026-07"),
+        row("a2".into(), "subagent", "1|1", "08-02", "08-02", "2026-08"),
+        row(id(2), "main", "1|2", "07-01", "07-02", "2026-07"),
+        row("a3".into(), "subagent", "1|1", "07-03", "07-03", "2026-07"),
+        row(id(3), "main", "0|0", "07-01", "07-01", "2026-07"),
+        row(id(4), "main", "1|1", "07-06", "07-06", "2026-07").replace("|shop|", "|codex (no cwd in path)|").replace("|fix|2.1.9|", "|||"),
+    ];
+    want.sort();
+    assert_eq!(run(), want);
+    assert_eq!(run(), want, "from the caches");
+    // its own file turns up: one row, the file's
+    put(format!("{}.jsonl", id(1)), &[line(1, "07-04", "")]);
+    let at = want.iter().position(|r| r.starts_with(&id(1))).unwrap();
+    want[at] = row(id(1), "main", "1|1", "07-04", "07-04", "2026-07");
+    assert_eq!(run(), want);
     let _ = fs::remove_dir_all(&d);
 }
 

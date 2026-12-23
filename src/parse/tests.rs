@@ -83,6 +83,15 @@ pub fn month_rows(p: &Path) -> Vec<String> {
     out
 }
 
+/// These columns of a parquet file, a line of text per row.
+pub fn table(p: &Path, cols: &[&str]) -> Vec<String> {
+    let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p).unwrap()).unwrap();
+    b.build().unwrap().map(|b| b.unwrap()).flat_map(|b| {
+        let show = |c: &str, i| arrow::util::display::ArrayFormatter::try_new(b.column_by_name(c).unwrap().as_ref(), &Default::default()).unwrap().value(i).to_string();
+        (0..b.num_rows()).map(|i| cols.iter().map(|c| show(c, i)).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+    }).collect()
+}
+
 /// The machine names in a month file: in `machines`, and before the path in `sources`.
 pub fn names(p: &Path) -> Vec<String> {
     let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(p).unwrap()).unwrap().build().unwrap();

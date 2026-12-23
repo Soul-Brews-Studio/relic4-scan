@@ -75,6 +75,8 @@ even when the copies differ in metadata such as the recorded cwd; `sources` list
 5.35 M on one Mac). A Claude session's id is its file name; omp subagents (a task's transcript inside its parent session's
 folder) are sessions of tier `subagent` with `parent_sid` set. A session whose file was deleted keeps its row, with `copies`
 and `size` 0: its messages are still in the months, and `_gone.tsv` keeps what only the file said (cwd, title, branch, version).
+The rows of a Claude subagent carry the `sid` of the session it works for. When that session's own file was never seen, its row
+comes from theirs: `copies`, `size` and `n_rows` 0, their project, cwd, branch and version, and no title (#156).
 
 A message that reached Claude Code while it worked is `role = 'user'` like any other. Some versions also write it as a user
 row (`api-request-blob`: "… while you were working: <message>", or a plain `user` line); then that row is the message. If no
