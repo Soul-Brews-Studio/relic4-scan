@@ -157,7 +157,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The current Bangkok month, "YYYY-MM".
-fn bangkok_month() -> String {
+pub(crate) fn bangkok_month() -> String {
     (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m").to_string()
 }
 
@@ -259,10 +259,11 @@ impl Now {
     }
 }
 
-/// Is the month's file, if it has a seal with a hash, still the one that the last run left?
+/// Is the month's file, if it has a seal, still the one that the last run left? A seal without a hash (the last run was of an
+/// older version, or found the file damaged) says no more than that the file could be read.
 pub(crate) fn as_sealed(out: &Path, month: &str) -> bool {
-    let sealed = list(out).ok().and_then(|l| l.into_iter().find(|e| e.month == month && !e.file_hash.is_empty()));
-    sealed.is_none_or(|e| hash_of(&e.file(out)).is_ok_and(|h| h == e.file_hash))
+    let sealed = list(out).ok().and_then(|l| l.into_iter().find(|e| e.month == month && !e.sealed_at.is_empty()));
+    sealed.is_none_or(|e| if e.file_hash.is_empty() { read_whole(&e.file(out)).is_ok() } else { hash_of(&e.file(out)).is_ok_and(|h| h == e.file_hash) })
 }
 
 /// Read every month again and compare it with its entry as the last run recorded it. Writes nothing. A run that is at work

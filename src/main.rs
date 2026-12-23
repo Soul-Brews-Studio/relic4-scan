@@ -233,12 +233,16 @@ fn main() {
             }
             match relic_scan::export_s3::run(&o) {
                 Ok(s) => {
-                    eprintln!("export: {} sent ({:.1} MB) · {} same · {} refused · {} differ · {} missing{}", s.uploaded, s.bytes as f64 / 1e6, s.same, s.refused, s.differs, s.missing,
-                        if s.outdated > 0 { format!(" · {} older in the store", s.outdated) } else { String::new() });
-                    if s.closed {
-                        eprintln!("export: the store does not let this key read its lists (GET is refused): a month whose file is gone here leaves them");
+                    let some = |n: usize, what: &str| if n > 0 { format!(" · {n} {what}") } else { String::new() };
+                    eprintln!("export: {} sent ({:.1} MB) · {} same · {} refused · {} differ · {} missing{}{}", s.uploaded, s.bytes as f64 / 1e6, s.same, s.refused, s.differs, s.missing,
+                        some(s.changed, "changed here"), some(s.outdated, "older in the store"));
+                    if s.changed > 0 {
+                        eprintln!("export: a month that is changed here is not the file that was sealed, so it was not sent, and what the store has stays: `relic-scan seals --verify` says what is wrong with it");
                     }
-                    if s.refused + s.differs + s.missing > 0 {
+                    if s.closed {
+                        eprintln!("export: the store does not let this key read its lists (GET is refused): the seal of a month whose file is gone here, or was refused, is lost there");
+                    }
+                    if s.refused + s.changed + s.differs + s.missing > 0 {
                         std::process::exit(1);
                     }
                 }

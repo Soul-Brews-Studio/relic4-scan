@@ -8,8 +8,10 @@
 //!
 //! Safe to re-run: every object carries its sha256 in `x-amz-meta-sha256`. A HEAD says "same" and nothing is sent. A sealed
 //! month that differs in the store (it was sealed again after a late row) is refused unless --overwrite is given, so a
-//! sealed copy is never replaced by accident. `--dry-run` only reads; `--verify` compares the store with the files. Requests: HEAD
-//! for each object, GET for the two lists, PUT for what is sent. Never a listing, never a delete.
+//! sealed copy is never replaced by accident. A file that is not the one that was sealed (damaged, or changed by hand) is not
+//! sent at all: the copy there may be the last good one. `--dry-run` only reads; `--verify` compares the store with the files
+//! and its manifest with what it holds. Requests: HEAD for each object and for the months of three years that no list names,
+//! GET for the two lists, PUT for what is sent. Never a listing, never a delete.
 //!
 //! The endpoint and keys come from the environment, never the command line or the output:
 //!   RELIC_S3_ENDPOINT (or AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL)   unset = AWS S3 (https, virtual-hosted)
@@ -47,10 +49,12 @@ pub struct Summary {
     pub refused: usize,
     pub missing: usize,
     pub differs: usize,
-    /// meta/months.json differs: it changes with every scan, so the copy in the store is older, not wrong
+    /// months whose file here is not the one that was sealed: not sent
+    pub changed: usize,
+    /// lists that differ: meta/months.json changes with every scan, so the copy in the store is older, not wrong
     pub outdated: usize,
     pub bytes: u64,
-    /// the store did not give its lists to this key: a month that is gone here leaves them
+    /// the store did not give its lists to this key: the seal of a month that is gone here, or refused, is lost there
     pub closed: bool,
 }
 
@@ -243,7 +247,7 @@ fn plan(o: &Opts, prefix: &str) -> Result<Vec<Target>, String> {
 pub struct Item {
     pub key: String,
     pub size: u64,
-    /// same | upload | would send | refused | differs | missing
+    /// same | upload | would send | refused | changed | differs | outdated | missing
     pub action: &'static str,
 }
 
@@ -291,7 +295,27 @@ fn stored_list(client: &Client, key: &str) -> Result<Option<serde_json::Value>, 
 }
 
 fn bad_answer(method: &str, key: &str, status: u16) -> String {
-    format!("{method} {key}: HTTP {status} ({})", if status == 429 || status >= 500 { "the store is busy or has an error: try again" } else { "wrong keys, bucket or endpoint?" })
+    format!("{method} {key}: HTTP {status} ({})", match status {
+        429 | 500.. => "the store is busy or has an error: try again",
+        403 if method == "HEAD" => "wrong keys, bucket or endpoint? AWS also answers so for an object that is not there, to a key without s3:ListBucket",
+        _ => "wrong keys, bucket or endpoint?",
+    })
+}
+
+/// The month of an object, by its file name: a copy that was moved has a manifest with the prefix it had before.
+fn month_of(key: &str) -> Option<String> {
+    key.rsplit('/').next()?.strip_suffix(".parquet").map(str::to_string)
+}
+
+/// The months a manifest names, with its entries.
+fn months_of(manifest: &serde_json::Value) -> BTreeMap<String, &serde_json::Value> {
+    manifest["objects"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((month_of(k)?, v))).collect()
+}
+
+/// The last three years up to `now` ("YYYY-MM"), month by month.
+fn three_years(now: &str) -> Vec<String> {
+    let n = now.split_once('-').and_then(|(y, m)| Some(y.parse::<u32>().ok()? * 12 + m.parse::<u32>().ok()? - 1)).unwrap_or(0);
+    (n.saturating_sub(35)..=n).map(|n| format!("{:04}-{:02}", n / 12, n % 12 + 1)).collect()
 }
 
 /// An object as its HEAD describes it. What HEAD does not say (a bucket copied without its metadata has no hashes) comes from
@@ -302,21 +326,31 @@ fn object(sha: Option<String>, size: Option<u64>, old: &serde_json::Value) -> se
     serde_json::json!({"size": or_old(size.into(), "size"), "sha256": or_old(sha.into(), "sha256")})
 }
 
-/// The seals for the store: those here, but of a month in `kept`, whose object there (this big) is not the file here, only the
-/// store's own seal. A seal is of the file whose size it names: when the store's own names another, the month has none.
-fn seals_of_store(here: &[u8], theirs: &serde_json::Value, kept: &BTreeMap<String, Option<u64>>) -> Vec<u8> {
+/// The seals for the store: the list from here, but of each month that the store holds (`there`) the seal of its object, if one is
+/// known. A sealed month that it does not hold is not in it.
+fn seals_of_store(here: &[u8], there: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<u8> {
     let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(here) else { return here.to_vec() };
-    let Some(months) = all["months"].as_array_mut().filter(|_| !kept.is_empty()) else { return here.to_vec() };
-    let object = |m: &serde_json::Value| kept.get(m["month"].as_str().unwrap_or(""));
-    months.retain(|m| object(m).is_none());
-    months.extend(theirs["months"].as_array().into_iter().flatten().filter(|m| object(m).is_some_and(|&size| fits(m, size))).cloned());
-    months.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
+    let Some(months) = all["months"].as_array_mut() else { return here.to_vec() };
+    let open = months.iter().filter(|m| !is_seal(m) && !there.contains_key(m["month"].as_str().unwrap_or("")));
+    let mut v: Vec<serde_json::Value> = open.chain(there.values().flatten()).cloned().collect();
+    v.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
+    if v == *months {
+        return here.to_vec();
+    }
+    *months = v;
     serde_json::to_vec_pretty(&all).unwrap()
 }
 
-/// Is this seal of a file of that size? One of the two may not say.
-fn fits(seal: &serde_json::Value, size: Option<u64>) -> bool {
-    size.is_none() || seal["bytes"].as_u64().is_none_or(|b| Some(b) == size)
+/// The month's seal in a list of seals, if it is of a file of this size: a seal is of the file whose size it names. One of the
+/// two may not say.
+fn seal_of(list: &serde_json::Value, month: &str, size: Option<u64>) -> Option<serde_json::Value> {
+    let m = list["months"].as_array().into_iter().flatten().find(|m| m["month"] == *month && is_seal(m))?;
+    (size.is_none() || m["bytes"].as_u64().is_none_or(|b| Some(b) == size)).then(|| m.clone())
+}
+
+/// An entry of months.json with a seal; that of an open month has none.
+fn is_seal(m: &serde_json::Value) -> bool {
+    m["sealed_at"].as_str().is_some_and(|t| !t.is_empty())
 }
 
 pub fn run(o: &Opts) -> Result<Summary, String> {
@@ -334,45 +368,53 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let mut targets = plan(o, &prefix)?;
     let mut s = Summary::default();
     let (seals, manifest) = (format!("{prefix}meta/months.json"), format!("{prefix}export-manifest.json"));
-    let month_of = |key: &str| key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".parquet")).map(str::to_string);
     // what the store says it holds
     let (old, theirs) = (stored_list(&client, &manifest)?, stored_list(&client, &seals)?);
     s.closed = old.is_none() || theirs.is_none();
     let (old, theirs) = (old.unwrap_or_default(), theirs.unwrap_or_default());
+    let named = months_of(&old);
+    let before = |key: &str| month_of(key).and_then(|m| named.get(&m).copied()).unwrap_or(&old["objects"][key]);
     let mut holds: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    // the months whose object there is not the file here, with its size
-    let mut kept: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    // the months it holds, with the seal of each object
+    let mut there: BTreeMap<String, Option<serde_json::Value>> = BTreeMap::new();
     // sent once, and not here any more: one of the lists names it, and the object says whether it is still there
-    let sent: BTreeSet<String> = old["objects"].as_object().into_iter().flatten().filter_map(|(k, _)| month_of(k))
-        .chain(theirs["months"].as_array().into_iter().flatten().filter(|m| m["sealed_at"].as_str().is_some_and(|t| !t.is_empty()))
-            .filter_map(|m| m["month"].as_str().map(str::to_string))).collect();
-    for month in sent {
-        let key = format!("{prefix}{month}.parquet");
-        if targets.iter().any(|t| t.key == key) {
-            continue;
-        }
-        match client.head(&key)? {
+    let sent: BTreeSet<String> = named.keys().cloned()
+        .chain(theirs["months"].as_array().into_iter().flatten().filter(|m| is_seal(m)).filter_map(|m| m["month"].as_str().map(str::to_string))).collect();
+    // and one that no list names can be there all the same: the export that sent it was cut off before the lists, another one
+    // wrote them at the same time, or a version before #152 left it out
+    let mut ask: BTreeSet<String> = three_years(&crate::manifest::bangkok_month()).into_iter().chain(sent.iter().cloned()).collect();
+    targets.iter().filter_map(|t| month_of(&t.key)).for_each(|m| { ask.remove(&m); });
+    let ask: Vec<String> = ask.into_iter().collect();
+    let key_of = |month: &str| format!("{prefix}{month}.parquet");
+    let answers = crate::ledger::each_path(&ask, 8, |_, m| client.head(&key_of(m)));
+    for (month, answer) in ask.into_iter().zip(answers) {
+        let key = key_of(&month);
+        match answer? {
             (200, sha, size) => {
-                holds.insert(key.clone(), object(sha, size, &old["objects"][&key]));
-                kept.insert(month, size);
+                holds.insert(key.clone(), object(sha, size, before(&key)));
+                there.insert(month.clone(), seal_of(&theirs, &month, size));
             }
             (404, ..) => {}
-            (c, ..) => return Err(bad_answer("HEAD", &key, c)),
+            (c, ..) if sent.contains(&month) => return Err(bad_answer("HEAD", &key, c)),
+            _ => {}
         }
     }
-    let here: serde_json::Value = targets.iter().find(|t| t.key == seals).and_then(|t| serde_json::from_slice(t.body.as_deref()?).ok()).unwrap_or_default();
+    let list = o.out.join("meta").join("months.json");
+    let seals_here = || fs::read(&list).map_err(|e| format!("{}: {e}", list.display()));
     let mut i = 0;
     while i < targets.len() {
         if targets[i].key == seals {
-            targets[i].body = targets[i].body.take().map(|b| seals_of_store(&b, &theirs, &kept));
+            targets[i].body = Some(seals_of_store(&seals_here()?, &there));
         }
         let t = &targets[i];
+        // read for each month, before its file: a run that ends while this export goes can seal a month again
+        let ours: serde_json::Value = if t.month { serde_json::from_slice(&seals_here()?).unwrap_or_default() } else { Default::default() };
         let (sha, size) = match (&t.path, &t.body) {
             (Some(p), _) => sha256_file(p).map_err(|e| format!("{}: {e}", p.display()))?,
             (None, Some(b)) => (sha256_hex(b), b.len() as u64),
             _ => unreachable!(),
         };
-        let (status, remote, there) = client.head(&t.key)?;
+        let (status, remote, held) = client.head(&t.key)?;
         let action = match (status, remote.as_deref()) {
             (200, Some(r)) if r == sha => "same",
             (200, _) if t.month && !o.overwrite && !o.verify => "refused",
@@ -381,9 +423,13 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             (200, _) | (404, _) => "upload",
             (c, _) => return Err(bad_answer("HEAD", &t.key, c)),
         };
+        let month = month_of(&t.key);
+        // only the file that was sealed goes: another one must not replace a good copy, nor pass for one
+        let action = if action != "same" && month.as_ref().is_some_and(|m| !crate::manifest::as_sealed(&o.out, m)) { "changed" } else { action };
         match action {
             "same" => s.same += 1,
             "refused" => s.refused += 1,
+            "changed" => s.changed += 1,
             "differs" => s.differs += 1,
             "outdated" => s.outdated += 1,
             "missing" => s.missing += 1,
@@ -395,20 +441,21 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             }
         }
         on(&Item { key: t.key.clone(), size, action: if o.dry_run && action == "upload" { "would send" } else { action } });
-        let other = matches!(action, "refused" | "differs");
-        if let Some(month) = month_of(&t.key) {
-            // a run that ends while this export goes can seal a month again: then the seal here is not of the file that was sent
-            let seal = here["months"].as_array().into_iter().flatten().find(|m| m["month"] == *month);
-            if other {
-                kept.insert(month, there);
-            } else if seal.is_some_and(|m| !fits(m, Some(size))) {
-                kept.insert(month, Some(size));
-            }
+        let as_here = matches!(action, "same" | "upload");
+        if as_here {
+            holds.insert(t.key.clone(), serde_json::json!({"size": size, "sha256": sha}));
+        } else if status == 200 {
+            holds.insert(t.key.clone(), object(remote, held, before(&t.key)));
         }
-        holds.insert(t.key.clone(), if other { object(remote, there, &old["objects"][&t.key]) } else { serde_json::json!({"size": size, "sha256": sha}) });
+        if let Some(month) = month.filter(|_| holds.contains_key(&t.key)) {
+            let ours = seal_of(&ours, &month, Some(size)).filter(|_| as_here);
+            let seal = ours.or_else(|| seal_of(&theirs, &month, if as_here { Some(size) } else { held }));
+            there.insert(month, seal);
+        }
+        let last = t.key == seals;
         i += 1;
         // the manifest of what the store now holds goes last, built from the objects just handled
-        if i == targets.len() && !o.verify && !holds.contains_key(&manifest) {
+        if last {
             let body = serde_json::to_vec_pretty(&serde_json::json!({
                 "version": 1, "objects": holds,
             })).unwrap();
