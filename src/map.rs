@@ -180,9 +180,12 @@ pub fn build(out: &Path, agent: &str) {
     let js = serde_json::to_string(&data).unwrap().replace("</", "<\\/");
     let page = page().replace("/*DATA*/null", &js);
     let p = dir.join("map.html");
-    crate::vault::write_atomic(&p, page.as_bytes());
+    if let Err(e) = crate::vault::write_atomic(&p, page.as_bytes()) {
+        eprintln!("map: cannot write {}: {e} (the page shows what the last run wrote)", p.display());
+        return;
+    }
     eprintln!("map: {} sessions · {} repos · {} homes · {:.1} MB · {} paths in {:.1}s -> {}", n, cats.words.len(), homes.len(),
-              fs::metadata(&p).unwrap().len() as f64 / 1e6, np, t0.elapsed().as_secs_f64(), p.display());
+              page.len() as f64 / 1e6, np, t0.elapsed().as_secs_f64(), p.display());
 }
 
 /// OUT/meta/paths.json for the /paths view: every .jsonl the scan saw (meta/jsonl.parquet), grouped by folder, with

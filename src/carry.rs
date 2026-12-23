@@ -295,13 +295,14 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     let agent = crate::agent_for(out, None)?;
     let parts = out.join("_parts");
     let _ = fs::remove_dir_all(&parts);
+    let scratch = parse::Scratch(parts.clone());
     for (name, rows) in all.iter().zip(&gone).filter(|x| !x.1.is_empty()) {
         let (file, part) = (format!("{name}.parquet"), parts.join(name));
         fs::create_dir_all(&part).unwrap();
         write_part(&old.join(&file), rows, &agent, &part.join("carry.arrow"));
         parse::merge_month(&parts, name, out, &agent);
     }
-    let _ = fs::remove_dir_all(&parts);
+    drop(scratch);
     state::keep_gone(out, left, &st, state::both);
     meta::build(out, &agent, &st, threads);
     manifest::build(out);

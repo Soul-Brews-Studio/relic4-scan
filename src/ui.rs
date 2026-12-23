@@ -3,6 +3,8 @@
 
 use std::io::IsTerminal;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 pub fn color() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
@@ -44,6 +46,35 @@ pub fn live(head: &str, head_cols: usize, rest: &str) {
     eprint!("\r{clear}{head}{cut}");
 }
 
+/// Runs `f`, and beside it `tick` every `every` until `f` is done. It ends with `f`, however that ends: a tick that waited for
+/// something the work never reached kept a stopped or failed run going for ever. A short run does not wait for the first one.
+pub fn ticking<T>(every: Duration, tick: impl Fn() + Send, f: impl FnOnce() -> T) -> T {
+    struct End<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+            self.1.unpark();
+        }
+    }
+    let done = &AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let ticker = sc.spawn(move || {
+            let mut next = Instant::now() + every;
+            while !done.load(Relaxed) {
+                match next.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => std::thread::park_timeout(left),
+                    _ => {
+                        tick();
+                        next = Instant::now() + every;
+                    }
+                }
+            }
+        });
+        let _end = End(done, ticker.thread().clone()); // also when `f` panics
+        f()
+    })
+}
+
 /// ━━━━━━━━╸──────── for `frac` of `w` cells
 pub fn bar(frac: f64, w: usize) -> String {
     let done = (frac.clamp(0.0, 1.0) * w as f64) as usize;
@@ -78,4 +109,20 @@ pub fn card(title: &str, lines: &[String]) -> String {
         out += &format!("{} {l}{} {}\n", dim("│"), " ".repeat(w - vis(l)), dim("│"));
     }
     out + &dim(&format!("╰{}╯", "─".repeat(w + 2)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn ticks_end_with_the_work_also_when_it_fails() {
+        let (t0, n) = (Instant::now(), AtomicU32::new(0));
+        assert_eq!(ticking(Duration::from_secs(3600), || panic!("too early"), || 7), 7);
+        ticking(Duration::from_millis(5), || { n.fetch_add(1, Relaxed); }, || while n.load(Relaxed) < 3 { std::thread::yield_now() });
+        let failed = std::panic::catch_unwind(|| ticking(Duration::from_secs(3600), || (), || panic!("the disk is full")));
+        assert_eq!(failed.unwrap_err().downcast_ref::<&str>(), Some(&"the disk is full"));
+        assert!(t0.elapsed() < Duration::from_secs(60));
+    }
 }

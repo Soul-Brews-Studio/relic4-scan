@@ -321,10 +321,16 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
         };
         (v, Some(body))
     });
-    for (v, body) in &made {
-        if let Some(b) = body {
-            write_atomic(&vd.join(format!("{}.json", v.id)), b);
-        }
+    // first the notes, then the list that names them, and only then goes what no list names any more: a run that ends in
+    // between, or a disk that is full, leaves the notes the last list names
+    let vaults = serde_json::json!(made.iter().map(|x| &x.0).collect::<Vec<_>>());
+    let wrote = made.iter().filter_map(|(v, body)| Some((v.id, body.as_ref()?))).try_for_each(|(id, b)| write_atomic(&vd.join(format!("{id}.json")), b));
+    if let Err(e) = wrote.and_then(|_| if last["vaults"] == vaults { Ok(()) } else {
+        let body = serde_json::json!({ "built_ms": chrono::Utc::now().timestamp_millis(), "vaults": vaults }); // when they last changed
+        write_atomic(&dir.join("vaults.json"), body.to_string().as_bytes())
+    }) {
+        eprintln!("vaults: cannot write their notes: {e} (the list stays as it was; the next run tries again)");
+        return s;
     }
     let files: HashSet<String> = made.iter().map(|(v, _)| format!("{}.json", v.id)).collect();
     for e in std::fs::read_dir(&vd).into_iter().flatten().flatten() {
@@ -332,22 +338,19 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let vaults = serde_json::json!(made.iter().map(|x| &x.0).collect::<Vec<_>>());
-    if last["vaults"] != vaults {
-        let body = serde_json::json!({ "built_ms": chrono::Utc::now().timestamp_millis(), "vaults": vaults }); // when they last changed
-        write_atomic(&dir.join("vaults.json"), body.to_string().as_bytes());
-    }
     s
 }
 
 /// Write a file so a reader sees the old one or the new one, never half: a temp file beside it, then `rename`.
-pub fn write_atomic(p: &Path, body: &[u8]) {
+pub fn write_atomic(p: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut tmp = p.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = std::path::PathBuf::from(tmp);
-    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, p).is_err() {
+    let r = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, p));
+    if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    r
 }
 
 /// The vaults in OUT/meta/vaults.json: their paths and links (what /api/reveal may open).
@@ -406,8 +409,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("vaults.json");
-        write_atomic(&p, b"old");
-        write_atomic(&p, b"new and longer");
+        write_atomic(&p, b"old").unwrap();
+        write_atomic(&p, b"new and longer").unwrap();
+        assert!(write_atomic(&d.join("no/such/folder.json"), b"x").is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new and longer");
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec!["vaults.json".to_string()]);
@@ -554,6 +558,13 @@ mod tests {
             v["id"] = i.into();
         }
         std::fs::write(&list, j.to_string()).unwrap();
+        // the new files cannot be written: the list and the notes it names stay
+        use std::os::unix::fs::PermissionsExt;
+        let (before, mode) = (files(&out), |m| std::fs::set_permissions(out.join("meta/vaults"), std::fs::Permissions::from_mode(m)).unwrap());
+        mode(0o555);
+        index(found(), &out, 3);
+        assert_eq!(files(&out), before);
+        mode(0o755);
         index(found(), &out, 3);
         assert_eq!(files(&out).keys().map(|k| k.trim_start_matches("meta/").to_string()).collect::<Vec<_>>(), list_and(&["a", "c", "w", "empty"]));
         assert!(std::fs::read_to_string(out.join("meta").join(file("a"))).unwrap().contains("kept title"));

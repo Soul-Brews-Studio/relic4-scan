@@ -502,8 +502,8 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     let f = rows.fold();
     let schema = month_schema();
     fs::create_dir_all(out).unwrap();
-    let tmp = out.join(format!("{month}.parquet.part"));
-    let mut w = month_writer(&tmp);
+    let tmp = Scratch(out.join(format!("{month}.parquet.part")));
+    let mut w = month_writer(&tmp.0);
     let plan = Plan::new(&rows, &f, agent);
     for batches in plan.groups(0..f.order.len(), group, by_day) {
         for r in batches {
@@ -512,7 +512,7 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
         w.flush().unwrap(); // closes the row group
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    fs::rename(&tmp, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
+    fs::rename(&tmp.0, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
     (f.order.len(), copies)
 }
 
@@ -637,11 +637,9 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         fresh_days.push((d, start..start + rows.len()));
     }
     fs::create_dir_all(out).unwrap();
-    let tmp = out.join(format!("{month}.parquet.part"));
-    let (mut w, factory) = month_writer(&tmp).into_serialized_writer().unwrap();
+    let tmp = Scratch(out.join(format!("{month}.parquet.part")));
+    let (mut w, factory) = month_writer(&tmp.0).into_serialized_writer().unwrap();
     if w.schema_descr().root_schema() != old.file_metadata().schema() {
-        drop(w);
-        let _ = fs::remove_file(&tmp);
         return None;
     }
     let plan = Plan::new(&rows, &f, agent);
@@ -688,6 +686,6 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         }
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    fs::rename(&tmp, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
+    fs::rename(&tmp.0, &existing).unwrap(); // atomic: readers see the old month or the new one, never half
     Some(Partial { rows: n_rows, copies, copied, groups: of_group.len(), passes })
 }
