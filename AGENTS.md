@@ -188,7 +188,7 @@ export RELIC_S3_ENDPOINT=http://odin.follow-rankine.ts.net:3920   # unset = AWS 
 export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…                 # never on the command line; RELIC_S3_REGION (default us-east-1)
 relic-scan export --to s3://bucket/relic --dry-run                 # only asks: says what would be sent
 relic-scan export --to s3://bucket/relic                           # sealed months, meta/months.json, export-manifest.json
-relic-scan export --to s3://bucket/relic --verify                  # compare the store with the files; exit 1 if they differ
+relic-scan export --to s3://bucket/relic --verify                  # compare the store with the files, and its two lists with what it holds; exit 1 if they differ
 relic-scan export --to s3://bucket/relic --list                    # what the store holds: one line per month (rows, dates, size, sha256, seal); reads two small files, lists nothing
 ```
 
@@ -200,13 +200,24 @@ mode 600; a file others can read is refused), which is what an app started from 
 
 Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-manifest.json`. Each object stores its sha256 in
 `x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store is refused unless `--overwrite`; both lists then keep what the store has for that month.
-A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`: its
-line says `changed`, the exit code is 1, and `relic-scan seals --verify` says what is wrong. The copy there is then the one to put back.
+A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`, nor is a
+month that lost rows here: its line says `changed`, the exit code is 1, and a line at the end says why. The copy there is then the one to
+put back; `no copy` says that the store does not have the month either.
 It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another
 copy of a transcript, or a newer version packs the rows otherwise. Plain http is allowed only to this machine or the tailnet
 (`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store. Give each machine a prefix of its own: two exports to one
 prefix at the same moment can replace each other's month. On AWS the key needs `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`:
 without the last one AWS answers 403, not 404, for a month that is not there yet, and the export stops.
+
+Four more words at the start of a line: `no hash`, the copy there has none in its metadata and cannot be compared (it counts as refused,
+or as differing with `--verify`; `--overwrite` sends the month again); `gone`, the lists there name a month that the store no longer has
+and that is not here either (exit code 1; an export takes it out of the lists, so it says so once); `cut`, the object there has the hash of the
+file that was sent and another size, and no whole file is here (it counts as `no hash` does, and is said every time, until a whole file is back
+there or here, or the object is deleted there); `part`, this folder was made with a range (`run --day`) that does not cover the whole month, so it
+is not sent. With `--verify` a list there is `outdated` when it is only older, and
+`differs` when it cannot be read, or when the manifest says another thing of a month than its object. The lines that begin with `export:` give the reasons,
+also when the store did not answer for a month that no list names; the last one has the counts. `--list` works with one of the two lists
+when the other is missing or damaged, and says so.
 
 ## The ledger: what has been read, from anywhere
 

@@ -39,9 +39,17 @@ pub fn status(out: &Path) -> serde_json::Value {
         "creds": {"source": src, "ok": src != "missing", "detail": detail},
         "running": s.is_some_and(|s| s.running), "job": s.map(|s| s.job), "done": s.map(|s| s.done), "total": s.map(|s| s.total), "at": s.map(|s| s.at.clone()),
         "items": s.map(|s| s.items.iter().map(|i| serde_json::json!({"key": i.key, "size": i.size, "action": i.action})).collect::<Vec<_>>()),
-        "summary": s.and_then(|s| s.summary.as_ref()).map(|m| serde_json::json!({"uploaded": m.uploaded, "same": m.same, "refused": m.refused, "differs": m.differs, "changed": m.changed, "outdated": m.outdated, "missing": m.missing, "bytes": m.bytes})),
+        "summary": s.and_then(|s| s.summary.as_ref().map(|m| summary(s.job, m))),
         "error": s.and_then(|s| s.error.clone()),
     })
+}
+
+/// The counts for the page. A month that is changed here is counted as refused (send) or differing (check) as well: the page of
+/// an older version does not know `changed`, and must not call such a month well.
+pub(crate) fn summary(job: &str, m: &Summary) -> serde_json::Value {
+    let (sent, checked) = if job == "send" { (m.changed, 0) } else { (0, m.changed) };
+    serde_json::json!({"uploaded": m.uploaded, "same": m.same, "refused": m.refused + sent, "differs": m.differs + checked, "changed": m.changed,
+                       "outdated": m.outdated, "missing": m.missing, "bytes": m.bytes, "closed": m.closed, "unasked": m.unasked, "notes": m.notes})
 }
 
 /// Start Check (verify = true) or Send. Err when one is running, or the destination or keys are not set.
@@ -65,6 +73,7 @@ pub fn start(out: &Path, verify: bool) -> Result<(), String> {
             let mut g = STATE.lock().unwrap();
             if let Some(s) = g.as_mut() {
                 s.done += 1;
+                s.total = s.total.max(s.done); // a month that only the lists in the store name was not counted
                 s.items.push(i.clone());
             }
         });
