@@ -148,7 +148,7 @@ enum Cmd {
         /// the directory `run` wrote
         #[arg(long, default_value = DEFAULT_OUT)]
         out: String,
-        /// the --agent `run` used (default: user@host)
+        /// the --agent `run` used (default: the name in the index)
         #[arg(long)]
         agent: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -192,7 +192,7 @@ enum Cmd {
         /// output directory: YYYY-MM.parquet per month
         #[arg(long)]
         out: String,
-        /// the label written into machines/sources (default: user@host)
+        /// the label written into machines/sources (default: the name in OUT, user@host for a new one)
         #[arg(long)]
         agent: Option<String>,
         /// worker threads (0 = one per core)
@@ -280,7 +280,7 @@ fn main() {
         Cmd::Map { out, agent, kind } => {
             let out = out_dir(&out, &kind);
             let _lock = lock_out(std::path::Path::new(&out));
-            map::build(std::path::Path::new(&out), &agent.unwrap_or_else(default_agent));
+            map::build(std::path::Path::new(&out), &agent_or_exit(&out, agent));
         }
         Cmd::Meta { out, agent, threads, kind } => {
             let out = out_dir(&out, &kind);
@@ -291,7 +291,7 @@ fn main() {
                 eprintln!("meta: no {out}/_state.tsv (run `relic-scan run --out {out}` first)");
                 std::process::exit(1);
             }
-            let _ = meta::build(outp, &agent.unwrap_or_else(default_agent), &st, threads);
+            let _ = meta::build(outp, &agent_or_exit(&out, agent), &st, threads);
         }
         Cmd::Carry { old, out, threads, kind, dry_run } => {
             let (old, out) = (relic_scan::expand(&old), out_dir(&out, &kind));
@@ -306,7 +306,7 @@ fn main() {
             }
         }
         Cmd::Parse { index, out, agent, threads, jt_compat, only, keep_parts, all } => {
-            let agent = agent.unwrap_or_else(default_agent);
+            let agent = agent_or_exit(&out, agent);
             let mut jobs = parse::read_index(&index);
             if !only.is_empty() {
                 jobs.retain(|j| only.iter().any(|o| j.path.contains(o.as_str())));
@@ -431,6 +431,13 @@ fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
 
 fn human(b: u64) -> String {
     if b >= 1_000_000_000 { format!("{:.2} GB", b as f64 / 1e9) } else if b >= 1_000_000 { format!("{:.1} MB", b as f64 / 1e6) } else { format!("{:.0} KB", b as f64 / 1e3) }
+}
+
+fn agent_or_exit(out: &str, asked: Option<String>) -> String {
+    agent_for(std::path::Path::new(out), asked).unwrap_or_else(|e| {
+        eprintln!("relic-scan: {e}");
+        std::process::exit(1);
+    })
 }
 
 /// `relic-scan seals`: the closed months with their seals; with --verify each is read again and checked.

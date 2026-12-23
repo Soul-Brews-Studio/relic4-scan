@@ -217,8 +217,7 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
             let ty = types_of(s.value(i), opt(role, i), opt(kind, i), !err.is_null(i) && err.value(i));
             touched.clear();
             for j in offs[i] as usize..offs[i + 1] as usize {
-                let Some(rest) = vals.value(j).strip_prefix(&prefix) else { continue };
-                let Some((p, _line)) = rest.rsplit_once(':') else { continue };
+                let Some((p, _line)) = crate::parse::merge::file_of(vals.value(j), &prefix) else { continue };
                 let fa = out.files.entry(p.to_string()).or_default();
                 fa.n_rows += 1;
                 fa.text_rows += is_text as i64;

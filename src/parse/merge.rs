@@ -75,6 +75,12 @@ pub(super) fn s_opt(a: &StringArray, i: usize) -> Option<String> {
     if a.is_null(i) { None } else { Some(a.value(i).to_string()) }
 }
 
+/// (file, line) of a source, "agent:path:line". `mine` is "agent:" with the name of this index; a month can have rows under
+/// another one, from a time when a run took the machine's name of the day (#148).
+pub(crate) fn file_of<'a>(source: &'a str, mine: &str) -> Option<(&'a str, &'a str)> {
+    source.strip_prefix(mine).or_else(|| source.find(":/").map(|i| &source[i + 1..]))?.rsplit_once(':')
+}
+
 pub(super) fn cands_from(b: &RecordBatch, srcs: &mut HashMap<i64, BTreeMap<String, i64>>, agent: &str, out: &mut Vec<Cand>) {
     let (h, idx) = (b.column_by_name("h").unwrap().as_any().downcast_ref::<Int64Array>().unwrap(),
                     b.column_by_name("idx").unwrap().as_any().downcast_ref::<Int64Array>().unwrap());
@@ -104,12 +110,11 @@ pub(super) fn cands_from(b: &RecordBatch, srcs: &mut HashMap<i64, BTreeMap<Strin
             let list = b.column_by_name("sources").unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap().value(i);
             let list = list.as_any().downcast_ref::<StringArray>().unwrap();
             let mut best: Option<(String, i64)> = None;
+            let of_line = srcs.entry(hv).or_default();
             for j in 0..list.len() {
-                let v = list.value(j);
-                let Some(rest) = v.strip_prefix(&prefix) else { continue };
-                let Some((f, l)) = rest.rsplit_once(':') else { continue };
+                let Some((f, l)) = file_of(list.value(j), &prefix) else { continue };
                 let l: i64 = l.parse().unwrap_or(i64::MAX);
-                let e = srcs.entry(hv).or_default().entry(f.to_string()).or_insert(l);
+                let e = of_line.entry(f.to_string()).or_insert(l);
                 if l < *e {
                     *e = l;
                 }
