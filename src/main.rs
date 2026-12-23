@@ -31,7 +31,8 @@ enum Cmd {
         /// also write the file index (one line per file) for phase 2
         #[arg(long)]
         index: Option<String>,
-        /// skip any path containing this text; repeatable (e.g. --exclude fixture-home)
+        /// skip paths holding this text while looking for agent homes; repeatable (e.g. --exclude fixture-home). A home that is
+        /// found is read whole, so this leaves out no single project
         #[arg(long)]
         exclude: Vec<String>,
         /// full scan: read each file's first complete lines and prove it is a transcript (slower, exact).
