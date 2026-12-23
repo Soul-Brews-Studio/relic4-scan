@@ -299,3 +299,17 @@ fn fewer_rows_by_the_hand_of_a_run_are_no_loss() {
     assert_eq!((begin(&out), lacks(&out), verify(&out).unwrap()[0].1.clone()), (vec![], vec![], Now::Matches));
     let _ = fs::remove_dir_all(&d);
 }
+
+/// The command that is said to end a loss can be copied into a shell as it is, whatever the folder is called.
+#[test]
+fn the_folder_in_a_command_is_one_word_for_a_shell() {
+    let home = std::env::var("HOME").unwrap();
+    let flag = |p: &str| crate::out_flag(Path::new(p));
+    assert_eq!([&format!("{home}/.relic-scan"), &format!("{home}/.relic-scan/")].map(|p| flag(p)), ["", ""], "the default one needs none");
+    assert_eq!(flag(&format!("{home}/.relic-scan/claude@w-2026")), " --out ~/.relic-scan/claude@w-2026");
+    assert_eq!(flag(&format!("{home}/my index")), " --out ~/'my index'");
+    for p in ["/tmp/it's $HOME; `x`", "/tmp/a*b", "/tmp/ดัชนี ใหม่"] {
+        let said = std::process::Command::new("sh").args(["-c", &format!("printf %s\\\\n{}", flag(p))]).output().unwrap();
+        assert_eq!(String::from_utf8(said.stdout).unwrap(), format!("--out\n{p}\n"));
+    }
+}

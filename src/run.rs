@@ -125,7 +125,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let (again, mut months_changed) = (crate::manifest::anew(outp), crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e)));
     crate::manifest::say("run", &months_changed, again);
     for l in crate::manifest::still_lack(outp, &months_changed) {
-        eprintln!("run: {l}; `relic-scan seals --verify` says what to do");
+        eprintln!("run: {l}; `relic-scan seals --verify{}` says what to do", crate::out_flag(outp));
     }
     if dry_run {
         crate::manifest::say_unread("run", outp);

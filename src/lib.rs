@@ -178,6 +178,19 @@ pub fn num(n: u64) -> String {
     out
 }
 
+/// What names this index in a command that somebody is to copy: nothing for the default one. A shell reads `~` only outside of quotes.
+pub fn out_flag(out: &std::path::Path) -> String {
+    let p = tilde(&out.to_string_lossy());
+    let p = p.trim_end_matches('/');
+    if p == DEFAULT_OUT {
+        return String::new();
+    }
+    let (home, rest) = if p.starts_with("~/") { p.split_at(2) } else { ("", p) };
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@%:,=".contains(c);
+    let rest = if !rest.is_empty() && rest.chars().all(plain) { rest.to_string() } else { format!("'{}'", rest.replace('\'', r"'\''")) };
+    format!(" --out {home}{rest}")
+}
+
 /// The home folder, or a path in it, with `~`. /Users/nat2 is not in /Users/nat.
 pub fn tilde(p: &str) -> String {
     tilde_of(&std::env::var("HOME").unwrap_or_default(), p)

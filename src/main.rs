@@ -308,7 +308,7 @@ fn main() {
             let out = std::path::Path::new(&out);
             let _lock = (!dry_run && out.exists()).then(|| lock_out(out));
             match relic_scan::carry::carry(std::path::Path::new(&old), out, threads, dry_run) {
-                Ok(r) => relic_scan::carry::say(&r, &old, &out.display().to_string(), dry_run).iter().for_each(|l| eprintln!("carry: {l}")),
+                Ok(r) => relic_scan::carry::say(&r, &old, dry_run).iter().for_each(|l| eprintln!("carry: {l}")),
                 Err(e) => {
                     eprintln!("carry: {e}");
                     std::process::exit(1);
@@ -559,7 +559,7 @@ fn seals_cmd(out: &std::path::Path, check: bool, accept: &[String]) {
         }
     }
     let lost = lost(out);
-    lost.iter().map(|l| l.to_string()).chain(advice(&out.display().to_string(), &lost)).for_each(|l| eprintln!("seals: {l}"));
+    lost.iter().map(|l| l.to_string()).chain(advice(&lost).map(str::to_string)).chain(give_up(out, &lost)).for_each(|l| eprintln!("seals: {l}"));
     if check && bad + lost.len() > 0 {
         std::process::exit(1);
     }

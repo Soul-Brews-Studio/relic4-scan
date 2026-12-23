@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::atomic::AtomicU64;
 
@@ -25,4 +25,21 @@ pub(super) fn look(path: &str, want: &HashSet<i64>, end: u64) -> Look {
         read.len() < want.len() && unread.len() < want.len()
     });
     Look::Holds(read, unread)
+}
+
+/// The folder in which most of some files are.
+#[derive(Default)]
+pub(super) struct Folders(HashMap<String, u64>);
+
+impl Folders {
+    pub(super) fn add(&mut self, file: &str) {
+        let dir = file.rsplit_once('/').map_or("", |x| x.0);
+        match self.0.get_mut(dir) {
+            Some(n) => *n += 1,
+            None => { self.0.insert(dir.into(), 1); }
+        }
+    }
+    pub(super) fn most(self) -> Option<String> {
+        self.0.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0)
+    }
 }

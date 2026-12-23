@@ -48,13 +48,13 @@ fn what_the_older_index_had_lost_stays_known() {
     assert_eq!(lacks(&new), []);
     let dry = carry(&old, &new, 2, true).unwrap();
     assert_eq!((dry.lacks.iter().map(|l| (l.rows, l.older)).collect::<Vec<_>>(), lacks(&new)), (vec![(3, 3)], vec![]), "a dry run writes nothing");
-    let said = |r: &Carried, dry_run| say(r, "OLD", &new.display().to_string(), dry_run).join("\n");
-    assert!(said(&dry, true).contains(&format!("the month {MONTH} would lack 3 rows that an older index had lost")), "{}", said(&dry, true));
+    let said = |r: &Carried, dry_run| say(r, "OLD", dry_run).join("\n");
+    assert!(said(&dry, true).contains(&format!("the month {MONTH} would lack up to 3 rows that an older index had lost")), "{}", said(&dry, true));
     // session 1 came back from its file. However often it is given, and after more runs
     for _ in 0..2 {
         let r = carry(&old, &new, 2, false).unwrap();
-        assert!(said(&r, false).contains(&format!("the month {MONTH} lacks 3 rows that an older index had lost")), "{}", said(&r, false));
-        assert!(said(&r, false).contains(&format!("`relic-scan seals --accept {MONTH} --out {}`", new.display())), "{}", said(&r, false));
+        assert!(said(&r, false).contains(&format!("the month {MONTH} lacks up to 3 rows that an older index had lost")), "{}", said(&r, false));
+        assert!(said(&r, false).contains("No transcript that this index has read has them") && !said(&r, false).contains("--accept"), "{}", said(&r, false));
         assert_eq!((h.index("new", "t@x", &[], &[]), lacks(&new)), (new.clone(), vec![(3, 3)]));
         h.write(&format!("{P}/{}.jsonl", uuid(5)), &[line(5, 1, "more")]);
     }
@@ -67,6 +67,9 @@ fn what_the_older_index_had_lost_stays_known() {
     let kept = alone(&h, "kept", &new);
     fs::remove_file(month(&new)).unwrap();
     assert_eq!(lacks(&new), [(3 + had, 3)]);
+    let says = crate::meta::months(&new)["lost"][0]["says"].to_string();
+    assert!(says.contains(&format!("the month {MONTH} lacks {had} rows that it had, and up to 3 rows that an older index had lost (found on ")), "{says}");
+    assert!(says.contains(&format!("`relic-scan seals --accept {MONTH} --out {}` takes", new.display())), "{says}");
     assert!(carry(&old, &new, 2, false).unwrap_err().contains("Make a new index"));
     fs::copy(month(&kept), month(&new)).unwrap();
     assert_eq!((lacks(&new), carry(&old, &new, 2, false).is_ok()), (vec![(3, 3)], true));
@@ -203,6 +206,85 @@ fn an_index_of_some_days_knows_what_its_months_lack() {
         carry(&old, &new, 2, false).unwrap();
         assert_eq!(lacks(&new), vec![(3, 3); n], "{name}");
     }
+}
+
+/// The month's row of `text` once more, as a row that only an older rule gave.
+fn with_another(out: &Path, text: &str) {
+    edit(out, |b| {
+        let i = col::<StringArray>(&b, "text").iter().position(|t| t == Some(text)).unwrap();
+        let one = b.slice(i, 1);
+        let one = put(one, "idx", Int64Array::from(vec![70]));
+        arrow::compute::concat_batches(&b.schema(), &[b, put(one, "text", StringArray::from(vec!["by an older rule"]))]).unwrap()
+    });
+    manifest::build_at(out, &manifest::bangkok_month());
+}
+
+/// Every transcript that the older index had read is there: what is not here is what today's rules do not give, and nobody misses it.
+/// One row that an index before it had brought is of no transcript that it knew.
+#[test]
+fn only_rows_that_no_transcript_gives_are_missed() {
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    for brought in [false, true] {
+        let h = Home::new(if brought { "brought" } else { "older-rules" });
+        november(&h);
+        h.write(&f(1), &[line(1, 1, "stays")]);
+        h.write(&f(2), &[line(2, 1, "goes first")]);
+        let before = h.index("before", "t@x", &[], &[]);
+        fs::remove_file(h.path(&f(2))).unwrap();
+        let old = h.index("old", "t@x", &[], &[]);
+        if brought {
+            assert_eq!(carry(&before, &old, 2, false).unwrap().gone, 1);
+        } else {
+            with_another(&old, "stays");
+        }
+        fs::remove_file(month(&old)).unwrap();
+        h.index("old", "t@x", &[], &[]);
+        assert_eq!(lacks(&old), [(2, 0)]);
+        let new = h.index("new", "t@x", &[], &[]);
+        let missed = if brought { vec![(1, 1)] } else { vec![] };
+        assert_eq!((carry(&old, &new, 2, false).unwrap().lacks.len(), lacks(&new)), (missed.len(), missed.clone()));
+        // the index before it has the very rows that went away
+        carry(&before, &new, 2, false).unwrap();
+        assert_eq!(lacks(&new), []);
+    }
+}
+
+/// What nobody misses any more stays so when the same index is given again; and a copy that came first has what it had lost.
+#[test]
+fn a_loss_that_is_settled_does_not_come_back() {
+    let (h, old, _, whole) = lossy("settled");
+    let new = h.index("accepted", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!((manifest::accept(&new, MONTH), lacks(&new)), (Ok(3), vec![]));
+    assert_eq!((carry(&old, &new, 2, false).unwrap().lacks, lacks(&new)), (vec![], vec![]));
+    let new = h.index("copy-first", "t@x", &[], &[]);
+    assert_eq!(carry(&whole, &new, 2, false).unwrap().gone, 3);
+    assert_eq!((carry(&old, &new, 2, false).unwrap().lacks, lacks(&new)), (vec![], vec![]));
+}
+
+/// Somebody deletes a month while a carry works on another one: what it says at its end has that too.
+#[test]
+fn what_went_away_during_a_carry_is_in_what_it_says() {
+    use std::io::Write;
+    let (h, old, ..) = lossy("during");
+    november(&h);
+    let new = h.index("new", "t@x", &[], &[]);
+    // the older ledger is asked twice: can it be opened, and what does it say. The second answer waits until the month is gone
+    let ledger = old.join("_ledger.tsv");
+    let had = fs::read(&ledger).unwrap();
+    fs::remove_file(&ledger).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&ledger).status().unwrap().success());
+    let gone = new.join("2026-11.parquet");
+    let other = std::thread::spawn(move || {
+        drop(fs::OpenOptions::new().write(true).open(&ledger).unwrap());
+        let mut second = fs::OpenOptions::new().write(true).open(&ledger).unwrap();
+        fs::remove_file(gone).unwrap();
+        second.write_all(&had).unwrap();
+    });
+    let r = carry(&old, &new, 2, false).unwrap();
+    other.join().unwrap();
+    assert_eq!(r.lacks, manifest::lost(&new));
+    assert_eq!(r.lacks.iter().map(|l| (l.month.as_str(), l.rows, l.older)).collect::<Vec<_>>(), [("2026-11", 1, 0), (MONTH, 3, 3)]);
 }
 
 /// Nothing is missed when every transcript of the month is still there, nor in an index that is only of a part of it.

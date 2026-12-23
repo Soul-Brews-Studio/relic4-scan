@@ -117,27 +117,67 @@ pub(super) fn count(mut lost: All, found: &[Changed], (before, now): (&[Entry], 
     lost
 }
 
-/// What the months lack after a carry from the index `old`: what they lacked before it (`lost`, all of it by an earlier carry), and what
-/// OLD had lost (`theirs`). `of`: how many rows of a month are here that OLD must have lost, and how many came over from it now that this
-/// index must have missed.
-pub(crate) fn after_carry(mut lost: All, theirs: All, old: &Path, of: &dyn Fn(&str) -> (u64, u64)) -> All {
+/// What a carry has seen of a month that lacks rows.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// rows that are here and not in OLD, though it had read their lines: it had them, and lost them
+    pub here: u64,
+    /// rows that came over from OLD now, of lines that this index had read: it lacked them
+    pub came: u64,
+    /// each transcript that OLD had read and that can have rows of the month is still there, as far as it had read it
+    pub whole: bool,
+}
+
+/// What the list of an older index says to one that it is carried into.
+pub(crate) struct Older {
+    /// its month files, by their keys
+    files: BTreeMap<String, String>,
+    /// the months with rows that came from an index before it: they can be of transcripts that it has never read
+    brought: BTreeSet<String>,
+}
+
+impl Older {
+    pub(crate) fn of(old: &Path) -> Older {
+        let all = load(old).unwrap_or_default();
+        let is = |e: &&Entry| !e.keys.is_empty() && stamp(&file(old, &e.month)).is_ok_and(|now| now == (e.bytes, e.mtime_ms));
+        let keys = |m: &str| match all.months.iter().find(|e| e.month == m).filter(is) {
+            Some(e) => Some(e.keys.clone()),
+            None => read_month(&file(old, m), m, None).ok().map(|e| e.keys),
+        };
+        let files = months_in(old).into_iter().filter_map(|m| keys(&m).map(|k| (m, k))).collect();
+        Older { files, brought: all.carried.into_iter().filter(|(_, b)| b.rows > 0).map(|(m, _)| m).collect() }
+    }
+}
+
+/// What the months lack after a carry: what they lacked before it (`lost`, all of it by an earlier carry), and what the older index had
+/// lost (`theirs`). As many rows as were lost can still be others: only the files say that nothing is missing, or the transcripts, if
+/// the rows were of these.
+pub(crate) fn after_carry(out: &Path, mut lost: All, theirs: All, old: &Older, of: &dyn Fn(&str) -> Seen) -> All {
     for (m, l) in &mut lost {
-        let is = read_month(&file(old, m), m, None).map_or(String::new(), |e| e.keys);
-        l.rows = if l.back(&is) { 0 } else { l.rows.saturating_sub(of(m).1) };
+        let all = old.files.get(m).is_some_and(|f| l.back(f));
+        l.rows = if all { 0 } else { l.rows.saturating_sub(of(m).came).max(1) };
     }
     settle(&mut lost);
-    for (m, t) in theirs {
-        let rows = t.rows.saturating_sub(of(&m).0);
-        if rows == 0 {
+    let here = known(out).unwrap_or_default().carried;
+    let all_in = |a: &[String], b: &[String]| a.iter().all(|f| b.contains(f));
+    for (m, mut t) in theirs {
+        let seen = of(&m);
+        let whole = seen.whole && t.older == 0 && !old.brought.contains(&m);
+        if whole && lost.get(&m).is_some_and(|l| all_in(&l.files, &t.files)) {
+            lost.remove(&m);
+        }
+        t.files.retain(|f| !here.get(&m).is_some_and(|h| h.files.contains(f)));
+        if whole || t.files.is_empty() {
             continue;
         }
-        let l = lost.entry(m).or_insert_with(|| Lost { at: t.at, ..Default::default() });
-        let all_in = |a: &[String], b: &[String]| a.iter().all(|f| b.contains(f));
-        if all_in(&t.files, &l.files) || all_in(&l.files, &t.files) {
-            l.rows = l.rows.max(rows); // the same loss, given once more
-        } else {
-            (l.rows, l.at) = (l.rows + rows, l.at.max(t.at));
-        }
+        let rows = t.rows.saturating_sub(seen.here).max(1);
+        let l = lost.entry(m).or_default();
+        (l.rows, l.at) = match (all_in(&l.files, &t.files), all_in(&t.files, &l.files)) {
+            (true, true) => (l.rows.min(rows), l.at), // the same loss, given once more
+            (true, false) => (rows, t.at),
+            (false, true) => (l.rows, l.at),
+            _ => (l.rows + rows, l.at.max(t.at)),
+        };
         t.files.into_iter().for_each(|f| l.went(f));
     }
     lost.values_mut().for_each(|l| (l.more, l.older) = (true, l.rows));
@@ -163,17 +203,24 @@ impl Lacks {
 impl std::fmt::Display for Lacks {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let day = chrono::DateTime::from_timestamp(self.at, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string());
-        let whose = if self.had() { "it had" } else { "an older index had lost" };
-        write!(f, "the month {} lacks {} that {whose} (found on {})", self.month, rows(self.rows), day.unwrap_or_default())
+        let what = match (self.rows - self.older, self.older) {
+            (_, 0) => format!("{} that it had", rows(self.rows)),
+            (0, n) => format!("up to {} that an older index had lost", rows(n)),
+            (had, n) => format!("{} that it had, and up to {} that an older index had lost", rows(had), rows(n)),
+        };
+        write!(f, "the month {} lacks {what} (found on {})", self.month, day.unwrap_or_default())
     }
 }
 
 /// What to do about them.
-pub fn advice(out: &str, lost: &[Lacks]) -> Vec<String> {
-    let ways = [(true, check::WAY_BACK), (false, check::NOT_ON_DISK)].into_iter().filter(|(had, _)| lost.iter().any(|l| l.had() == *had));
-    let at = Some(crate::tilde(out)).filter(|o| o.trim_end_matches('/') != crate::DEFAULT_OUT).map(|o| format!(" --out {o}")).unwrap_or_default();
-    let end = lost.first().map(|l| format!("if they are gone for good, `relic-scan seals --accept {}{at}` takes the month as it is", l.month));
-    ways.map(|w| w.1.to_string()).chain(end).collect()
+pub fn advice(lost: &[Lacks]) -> impl Iterator<Item = &'static str> {
+    [(true, check::WAY_BACK), (false, check::NOT_ON_DISK)].into_iter().filter(|(had, _)| lost.iter().any(|l| l.had() == *had)).map(|w| w.1)
+}
+
+/// And when nothing brings them back.
+pub fn give_up(out: &Path, lost: &[Lacks]) -> Option<String> {
+    let l = lost.first()?;
+    Some(format!("If they are gone for good, `relic-scan seals --accept {}{}` takes the month as it is", l.month, crate::out_flag(out)))
 }
 
 pub(crate) fn as_list(lost: All) -> Vec<Lacks> {
@@ -212,11 +259,14 @@ pub fn still_lack(out: &Path, found: &[Changed]) -> Vec<Lacks> {
     all
 }
 
-/// Write down what the months lack after a carry.
-pub(crate) fn keep(out: &Path, lost: All) -> Result<(), String> {
+/// Write down what the months lack after a carry, and what it has brought: the files of the older index, and `rows` into each month.
+pub(crate) fn keep(out: &Path, lost: All, old: Older, rows: &dyn Fn(&str) -> u64) -> Result<(), String> {
     let mut all = load(out)?;
-    if all.lost.as_ref() == Some(&lost) {
-        return Ok(());
+    for (m, keys) in old.files {
+        let n = rows(&m);
+        let b = all.carried.entry(m).or_default();
+        b.files.insert(keys);
+        b.rows += n;
     }
     all.lacks(lost);
     write(out, &all, &|| Ok(()))
@@ -227,5 +277,6 @@ pub fn accept(out: &Path, month: &str) -> Result<u64, String> {
     let mut all = load(out)?;
     let l = all.lost.as_mut().and_then(|l| l.remove(month)).ok_or(format!("the month {month} is not one that lacks rows"))?;
     all.months.iter_mut().filter(|e| e.month == month).for_each(|e| e.lacks = None);
+    all.carried.entry(month.into()).or_default().files.extend(l.files.iter().cloned());
     write(out, &all, &|| Ok(())).map(|_| l.rows)
 }

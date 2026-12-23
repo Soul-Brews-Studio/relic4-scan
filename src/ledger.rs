@@ -137,6 +137,11 @@ const HEAD: &str = "first\tlines\tbytes\tchain\tsession\tlast_ms\tpath\tat\thow"
 /// No file is a copy of it: such a file is read, by today's rules.
 pub const KNEW: &str = "knew";
 
+/// The ledger, when it is there and cannot be opened, and why.
+pub fn unreadable(out: &Path) -> Option<(PathBuf, std::io::Error)> {
+    fs::File::open(path(out)).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound).map(|e| (path(out), e))
+}
+
 /// Whether this index has a ledger (one that can be read).
 pub fn exists(out: &Path) -> bool {
     fs::File::open(path(out)).is_ok()
@@ -151,10 +156,10 @@ pub fn load(out: &Path, only: Option<&HashSet<i64>>) -> Option<Ledger> {
     Some(l)
 }
 
-/// All versions that the files at these paths have had.
-pub fn load_of(out: &Path, paths: &HashSet<&str>) -> Ledger {
+/// All of these versions that its files have had, KNEW too.
+pub fn load_of(out: &Path, these: impl Fn(&Version) -> bool) -> Ledger {
     let mut l = Ledger::default();
-    let all = |v: Version, _: &str| if paths.contains(v.path.as_str()) { l.by_first.entry(v.first).or_default().push(v) };
+    let all = |v: Version, _: &str| if these(&v) { l.by_first.entry(v.first).or_default().push(v) };
     l.entries = read(out, |_| true, all).unwrap_or(0);
     l.sort();
     l

@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::ledger::{self, Chain, Ledger};
 use crate::state::{self, FileState};
 
 /// How many lines of each file an index has read, also of those that are gone. A row of another line is none that it can have lost.
@@ -29,4 +30,25 @@ impl Knew {
         let read = self.lines.get(path).or_else(|| self.first.get(&now?.ctx.first));
         read.zip(line.parse().ok()).is_some_and(|(n, line): (_, i64)| line <= *n)
     }
+}
+
+/// Which of these versions the files of an index (`st`) begin with now, whatever they are called: how many lines, and their chain.
+pub(super) fn still(versions: &Ledger, st: &HashMap<String, FileState>, threads: usize) -> HashSet<(i64, Chain)> {
+    let files: Vec<String> = st.iter().filter(|(_, s)| versions.by_first.contains_key(&s.ctx.first)).map(|(p, _)| p.clone()).collect();
+    ledger::each_path(&files, threads, |_, p| {
+        let mut v = vec![];
+        ledger::begins_with(versions, p, &mut |x, _| v.push((x.lines, x.chain)));
+        v
+    }).into_iter().flatten().collect()
+}
+
+/// Until when the last of the transcripts goes that OLD had read, of those with a line at `since` or later, and that no file of this
+/// index (`st`) begins with: deleted, cut back, or not one that it reads. None when there is no such one.
+pub(super) fn no_more(old: &Path, st: &HashMap<String, FileState>, since: i64, threads: usize) -> Option<i64> {
+    if !ledger::exists(old) {
+        return Some(i64::MAX); // nobody knows
+    }
+    let versions = ledger::load_of(old, |v| v.last_ms.is_none_or(|t| t >= since));
+    let still = still(&versions, st, threads);
+    versions.by_first.values().flatten().filter(|v| !still.contains(&(v.lines, v.chain))).map(|v| v.last_ms.unwrap_or(i64::MAX)).max()
 }

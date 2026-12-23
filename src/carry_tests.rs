@@ -272,7 +272,7 @@ fn an_old_month_another_tool_wrote_is_carried_over_too() {
     assert_eq!(h.rows(&new), [format!("claude gone t@x:{}:1", f(2)), format!("claude stays t@x:{}:1", f(1))]);
 }
 
-fn put(b: RecordBatch, name: &str, c: StringArray) -> RecordBatch {
+fn put(b: RecordBatch, name: &str, c: impl Array + 'static) -> RecordBatch {
     let at = b.schema().index_of(name).unwrap();
     let mut cols = b.columns().to_vec();
     cols[at] = Arc::new(c);
@@ -403,6 +403,7 @@ fn a_row_without_a_session_is_of_the_one_its_file_is_named_for() {
         RecordBatch::try_new(b.schema(), cols).unwrap()
     });
     without_a_session(&old);
+    manifest::build_at(&old, &manifest::bangkok_month());
     fs::remove_file(h.path(&f(2))).unwrap();
     let new = h.index("new2", "t@x", &[], &["/mirror"]);
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
