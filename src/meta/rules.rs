@@ -78,25 +78,7 @@ pub fn tier_of(path: &str) -> &'static str {
     }
 }
 
-pub fn engine_of(path: &str) -> &'static str {
-    if path.contains("rollout-") || path.contains("/.codex") {
-        "codex"
-    } else if path.contains("/.omp/") {
-        "omp"
-    } else if path.contains("/.omx/") {
-        "omx"
-    } else if path.contains("/.grokbot/") {
-        "grokbot"
-    } else if path.contains("/.thclaws/") {
-        "thclaws"
-    } else if path.contains("/.gemini/") {
-        "gemini"
-    } else if path.contains("/.pi/") {
-        "pi"
-    } else {
-        "claude"
-    }
-}
+pub use crate::engine::engine_of;
 
 pub(super) fn base_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)

@@ -138,7 +138,7 @@ pub fn sniff(path: &str) -> Sniff {
 }
 
 /// Raise it when `sniff` or `signature` can answer differently for the same bytes: every loose file is then read again.
-const RULES: u32 = 1;
+const RULES: u32 = 2;
 
 /// OUT/meta/sniff.tsv: the verdict of every loose file (a .jsonl outside the homes), kept while its path, inode, size and
 /// mtime stay the same, so a run does not read thousands of unchanged files again (#98). st_dev is not compared: it
@@ -261,7 +261,7 @@ mod grokbot_tests {
 
         // another version's file, a broken one, and one with torn lines: read as nothing, or as the lines that hold
         let good = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, good.replacen("rules 1", "rules 0", 1)).unwrap();
+        std::fs::write(&file, good.replacen(&format!("rules {RULES}"), "rules 0", 1)).unwrap();
         assert!(Known::load(&out).by_path.is_empty());
         std::fs::write(&file, b"\xff\xfe not a table").unwrap();
         assert!(Known::load(&out).by_path.is_empty());

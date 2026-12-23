@@ -434,22 +434,16 @@ pub fn parse(line: &[u8]) -> Option<Value> {
 mod redact;
 pub use redact::redact;
 
-/// store.engine_of: the engine from the file path.
+/// The agent a transcript belongs to, from its path: the innermost agent home in it. The one rule for the month rows, the
+/// session table and the format of the lines. A name anywhere else in the path says nothing: a Claude project about codex
+/// is Claude (#118). A copy in a folder whose name says nothing was found by its file name (scan.rs shape_root): rollout-*
+/// is Codex, also in a claude-backup folder, the rest is Claude.
 pub fn engine_of(path: &str) -> &'static str {
-    let p = path.to_lowercase();
-    if p.contains(".grokbot") {
-        "grokbot"
-    } else if p.contains(".thclaws") {
-        "thclaws"
-    } else if p.contains(".omx") {
-        "omx"
-    } else if p.contains("/.pi/") {
-        "pi"
-    } else if p.contains(".omp") {
-        "omp"
-    } else if p.contains("codex") || p.contains("rollout-") {
-        "codex"
-    } else {
-        "claude"
+    let mut parts = path.rsplit('/');
+    let rollout = parts.next().is_some_and(|name| name.starts_with("rollout-"));
+    match parts.find_map(crate::scan::agent_kind) {
+        None | Some("claude") => if rollout { "codex" } else { "claude" },
+        Some("omx-ops") => "omx",
+        Some(k) => k,
     }
 }

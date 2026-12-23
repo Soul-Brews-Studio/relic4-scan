@@ -71,9 +71,8 @@ impl Case {
     fn new(agent: &'static str) -> Case {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(agent);
         let want = serde_json::from_slice(&fs::read(src.join("expected.json")).unwrap()).unwrap();
-        // the folder's name must not name an agent: the engine is read from the path
-        let n = agent.bytes().map(u32::from).sum::<u32>();
-        let dir = std::env::temp_dir().join(format!("relic-scan-contract-{}-{n}", std::process::id()));
+        // the folder's name holds the names of other agents: only an agent home in the path decides the engine (#118)
+        let dir = std::env::temp_dir().join(format!("codex-rollout-x.omp.omx.grokbot-contract-{}-{agent}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Case { agent, want, dir }
     }
