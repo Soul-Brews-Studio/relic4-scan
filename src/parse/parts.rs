@@ -87,7 +87,7 @@ impl Spiller {
     }
     fn write(&mut self, month: &str, rows: &[Raw]) {
         let d = self.dir.join(month);
-        fs::create_dir_all(&d).unwrap();
+        crate::make_dir(&self.dir, month).unwrap_or_else(|e| panic!("cannot make {}: {e}", d.display()));
         let p = d.join(format!("t{:02}-{:05}.arrow", self.tid, self.n));
         self.n += 1;
         let f = fs::File::create(&p).unwrap();

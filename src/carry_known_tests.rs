@@ -130,7 +130,7 @@ fn the_tokens_of_a_response_come_along() {
         cols[at] = Arc::new(StringArray::from(vec![None::<&str>; b.num_rows()]));
         RecordBatch::try_new(b.schema(), cols).unwrap()
     });
-    manifest::build(&new);
+    manifest::take(&new, "test", &[], None, &|| Ok(())).unwrap();
     let mine = carry(&old, &new, 2, true).unwrap();
     assert_eq!(mine.lent, 3, "those of the deleted file and of the two that were cut back, not that of the packed one");
 }

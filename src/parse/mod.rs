@@ -468,10 +468,11 @@ pub fn read_index(p: &str) -> Vec<Job> {
     }).collect()
 }
 
-/// Parse the jobs (each from its own ctx) and merge every touched month into out/<month>.parquet.
-/// Returns each job's new ctx (by path) for the state file. With a range, rows outside it are read and dropped.
+/// `run_counted` for the tests, into a folder that need not be there. A run has made and locked its own by then.
+#[cfg(test)]
 pub fn run(jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, jt_compat: bool, keep_parts: bool,
            range: Option<&crate::range::Range>) -> HashMap<String, Ctx> {
+    fs::create_dir_all(out).unwrap();
     run_counted(jobs, out, agent, threads, jt_compat, keep_parts, range).ctx
 }
 
@@ -504,7 +505,7 @@ pub fn run_counted(mut jobs: Vec<Job>, out: &Path, agent: &str, threads: usize, 
     let parts = out.join("_parts");
     let _ = fs::remove_dir_all(&parts); // of a run that was killed: a part it was writing cannot be read
     let _gone = (!keep_parts).then(|| Scratch(parts.clone()));
-    fs::create_dir_all(&parts).unwrap();
+    crate::make_dir(out, "_parts").unwrap_or_else(|e| panic!("cannot make {}: {e}", parts.display()));
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = AtomicUsize::new(0);
     let st = Stats::default();

@@ -87,11 +87,11 @@ fn a_partial_load_answers_like_the_whole_ledger() {
     // written longest first; two versions of 10 lines that differ in their last; many that nobody asks about
     let fork = body(9, "hello") + &line(9, "fork");
     let known = [w("v12.jsonl", body(12, "hello")), w("v10.jsonl", body(10, "hello")), w("fork.jsonl", fork.clone()), w("v5.jsonl", body(5, "hello"))];
-    append(&d, &known.iter().map(|p| (version(p), "read")).collect::<Vec<_>>());
-    append(&d, &(0..50).map(|i| (version(&w("x.jsonl", body(2, &format!("x{i}")))), "read")).collect::<Vec<_>>());
+    append(&d, &known.iter().map(|p| (version(p), "read")).collect::<Vec<_>>()).unwrap();
+    append(&d, &(0..50).map(|i| (version(&w("x.jsonl", body(2, &format!("x{i}")))), "read")).collect::<Vec<_>>()).unwrap();
     let mut f = fs::OpenOptions::new().append(true).open(path(&d)).unwrap();
     std::io::Write::write_all(&mut f, b"123\t4\ttorn \xe0\xb8\n").unwrap(); // cut inside a Thai letter: the lines after it still count
-    append(&d, &[(version(&w("late.jsonl", body(3, "late"))), "read")]);
+    append(&d, &[(version(&w("late.jsonl", body(3, "late"))), "read")]).unwrap();
 
     let ask = [w("a.jsonl", body(12, "hello")), w("b.jsonl", body(11, "hello")), w("c.jsonl", fork.clone()), w("d.jsonl", fork + &line(10, "more")),
                w("e.jsonl", line(0, "hello") + &line(1, "other")), w("f.jsonl", body(4, "new")), w("g.jsonl", String::new()),
@@ -113,29 +113,29 @@ fn a_partial_load_answers_like_the_whole_ledger() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// The state is written first: a run that dies while it writes the ledger leaves a torn line, and versions that only the state has.
+/// A run that dies while it writes the ledger leaves a torn line: the lines before it hold, and the next one does not go on from it.
 #[test]
-fn what_a_run_could_not_write_down_is_added() {
-    let d = tmp("complete");
+fn a_torn_line_hides_no_other_version() {
+    let d = tmp("torn");
     let files: Vec<String> = (0..4).map(|i| { let p = d.join(format!("s{i}.jsonl")); fs::write(&p, body(3 + i, "hello")).unwrap(); p.display().to_string() }).collect();
-    let st: HashMap<String, crate::state::FileState> = files.iter().map(|p| {
-        let c = crate::parse::parse_file(p, &crate::parse::Ctx::default(), false, &crate::parse::Stats::default(), &mut |_| {}).unwrap();
-        (p.clone(), crate::state::FileState::of(p, (1, 1, c.offset), c, None))
-    }).collect();
-    let version = |i: usize| (Version::of(&files[i], &st[&files[i]].ctx), "read");
-    assert!(append(&d, &[version(0), version(1)]));
-    // the second line is torn inside its session, and the next one must not go on from it
+    let version = |i: usize| {
+        let c = crate::parse::parse_file(&files[i], &crate::parse::Ctx::default(), false, &crate::parse::Stats::default(), &mut |_| {}).unwrap();
+        (Version::of(&files[i], &c), "read")
+    };
+    append(&d, &[version(0), version(1)]).unwrap();
+    // the second line is torn inside its session
     let whole = fs::read(path(&d)).unwrap();
     let second = whole.iter().enumerate().filter(|x| *x.1 == b'\n').nth(1).unwrap().0 + 1;
     let cut = second + whole[second..].iter().enumerate().filter(|x| *x.1 == b'\t').nth(3).unwrap().0 + 1;
     fs::write(path(&d), &whole[..cut]).unwrap();
-    assert_eq!(complete(&d, &st), 3, "all but the first");
-    assert_eq!((complete(&d, &st), load(&d, None).unwrap().by_first.values().flatten().count()), (0, 4));
+    append(&d, &[version(1), version(2), version(3)]).unwrap();
+    assert_eq!(load(&d, None).unwrap().by_first.values().flatten().count(), 4);
     assert!(files.iter().all(|p| answer(&load(&d, None).unwrap(), p).name() == "same"));
     // a line that an older version wrote behind a torn one is of no session
     fs::write(path(&d), [&whole[..cut], &whole[second..]].concat()).unwrap();
     assert_eq!(load(&d, None).unwrap().by_first.values().flatten().count(), 1);
     fs::remove_file(path(&d)).unwrap();
-    assert_eq!((complete(&d, &st), load(&d, None).unwrap().entries), (4, 4), "a first run that wrote none");
+    fs::create_dir(path(&d)).unwrap();
+    assert!(append(&d, &[version(0)]).unwrap_err().contains("_ledger.tsv"));
     let _ = fs::remove_dir_all(&d);
 }

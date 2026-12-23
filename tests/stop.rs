@@ -19,6 +19,7 @@ fn a_stop_during_the_parse_ends_the_run_with_files_left() {
         Job { path: p.display().to_string(), size: line.len() as u64, verdict: String::new(), ctx: Ctx::default() }
     }).collect();
     let out = d.join("out");
+    std::fs::create_dir(&out).unwrap(); // a run has made and locked it by then
     relic_scan::CANCEL.store(true, Relaxed);
     let (said, end) = std::sync::mpsc::channel();
     let to = out.clone();

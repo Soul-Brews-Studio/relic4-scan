@@ -10,15 +10,23 @@
 //!   sealed_at, sealed_rows,  the seal: when a closed month was first seen, with its rows and key hash then. The month file
 //!   sealed_keys, resealed    is made read-only. If it changes later (a late row), it is sealed again and `resealed` counts it.
 //!                            `relic-scan seals --verify` reads each month again and checks it against its seal. It writes
-//!                            nothing and must not `build` first: that gives a changed month a new seal (#149).
+//!                            nothing and must not `take` first: that gives a changed month a new seal (#149).
 //!   file_hash                of a sealed month: blake2b-16 of the file as the last run left it. The keys do not cover what the
 //!                            rows say: a text that was replaced, or that a bad disk spoiled, shows only here.
 //!
-//! A month is read again only when its file changed (size or mtime); the other entries are copied over. Only a run changes one,
-//! so before a run writes anything it looks at the months as the last one left them (`check`): one that is gone, has fewer rows
-//! now or is another file is said and goes into the scan log, and one that cannot be read stops the run. The entries are the last
-//! that a run writes: one that dies before finds all of this again.
+//! A month is read again only when its file changed (size or mtime); the other entries are copied over. Only a run, a carry and a
+//! parse change one, so before one of them writes anything it looks at the months as the last one left them (`check`): one that is
+//! gone, has fewer rows now or is another file is said, a run has it in its line of the scan log, and one that cannot be read stops
+//! it. Then the list is made of the files that are there (`take`), and once more when the new months are in their places (`placed`).
+//! Each time it is written in one step, and before the state says that the rows were read: whenever a run is killed, the list has all
+//! the rows that no run will read again, and the next one sees by it what is missing.
+//!
+//! Beside the entries, `lost`: the months that lack rows they had, how many, and when a run found that (loss.rs). No run brings such
+//! rows back, and the rows that come later say nothing about them. Only the file that went away does, put back. The entry of such a
+//! month has the same as `lacks`: it goes to a store with a copy of the file, and tells there which rows that copy lacks.
+//! `relic-scan seals --accept 2026-07` takes such a month as it is.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,8 +38,11 @@ use serde::{Deserialize, Serialize};
 use crate::parse::merge::{open_month, unreadable};
 
 mod check;
-pub use check::{check, packed, still_lost, verify, Changed, Now};
-pub(crate) use check::{announce, as_sealed, before_merge, note, placed, settled, unended, way_on};
+mod loss;
+pub use check::{check, packed, placed, say, say_unread, settled, take, verify, Changed, Now};
+pub use loss::{accept, lost, still_lack, Lacks, Lost};
+use loss::{copy_of, kept};
+pub(crate) use check::{announce, as_sealed, before_merge, begin_carry, end_carry, meanwhile, way_on};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,7 +63,12 @@ pub struct Entry {
     pub resealed: u64,
     pub file_hash: String,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lacks: Option<Lost>,
 }
+
+/// Is OUT still the folder that this program has locked? Err: no, and nothing may be written there.
+pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,20 +76,66 @@ struct File {
     version: u32,
     out: String,
     months: Vec<Entry>,
+    /// always written, so that a list without it is one of an older version
+    lost: Option<loss::All>,
 }
 
 pub fn path(out: &Path) -> PathBuf {
     out.join("meta").join("months.json")
 }
 
+fn load(out: &Path) -> Result<File, String> {
+    let p = path(out);
+    let bad = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", p.display());
+    let mut f: File = match fs::read(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(File { lost: Some(kept(out)), ..Default::default() }),
+        Err(e) => return Err(bad(&e)),
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| bad(&e))?,
+    };
+    if f.lost.is_none() {
+        f.lost = Some(loss::unsaid(out, &f.months));
+    }
+    Ok(f)
+}
+
+/// Has this index read nothing, or does nothing say what it has read? Then a run reads every transcript there is, and the rows of those
+/// that are on disk come back.
+pub fn anew(out: &Path) -> bool {
+    !out.join("_state.tsv").exists() && crate::ledger::is_empty(out)
+}
+
+/// The list that a run goes on from. One without its months, its state and its ledger is of an index that is gone, and this one
+/// begins anew: `rm OUT/*` leaves the folder `meta`.
+fn known(out: &Path) -> Result<File, String> {
+    if anew(out) && months_in(out).is_empty() { Ok(File::default()) } else { load(out) }
+}
+
+/// In one step. `still`: asked last, as reading the months took a while; when another folder is at the path after that, the file that
+/// is to be renamed is not in it.
+fn write(out: &Path, all: &File, still: Still) -> Result<(), String> {
+    let (p, copy) = (path(out), copy_of(out));
+    let (body, lost) = (serde_json::to_vec_pretty(all).unwrap(), serde_json::to_vec(&all.lost).unwrap());
+    let same = fs::read(&copy).is_ok_and(|had| had == lost);
+    if !fs::read(&p).is_ok_and(|had| had == body) {
+        let failed = |e: std::io::Error| still().err().unwrap_or_else(|| format!("cannot write {}: {e}", p.display()));
+        let _ = crate::make_dir(out, "meta");
+        let tmp = crate::parse::Scratch(p.with_extension("json.part"));
+        fs::File::create(&tmp.0).and_then(|mut f| f.write_all(&body).and_then(|_| f.sync_all())).map_err(failed)?;
+        still()?;
+        if !same {
+            let _ = fs::remove_file(&copy); // it says what the list says or is not there, whenever this is killed
+        }
+        fs::rename(&tmp.0, &p).map_err(failed)?;
+    }
+    if !same && all.lost.as_ref().is_some_and(|l| !l.is_empty()) {
+        let _ = crate::vault::write_atomic(&copy, &lost);
+    }
+    Ok(())
+}
+
 /// The months with their seals, as the last run left them; none before the first run. Err: the file is there and cannot be read.
 pub fn list(out: &Path) -> Result<Vec<Entry>, String> {
-    let p = path(out);
-    match fs::read(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(format!("{} cannot be read: {e}", p.display())),
-        Ok(b) => serde_json::from_slice::<File>(&b).map(|f| f.months).map_err(|e| format!("{} cannot be read: {e}", p.display())),
-    }
+    load(out).map(|f| f.months)
 }
 
 fn why(e: impl std::fmt::Display) -> String {
@@ -100,7 +162,9 @@ fn hash_of(path: &Path) -> Result<String, String> {
 }
 
 /// Size and time of a file, as its entry has them.
-fn stamp(path: &Path) -> std::io::Result<(u64, i64)> {
+pub(crate) type Stamp = (u64, i64);
+
+pub(crate) fn stamp(path: &Path) -> std::io::Result<Stamp> {
     let md = fs::metadata(path)?;
     let ms = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
     Ok((md.len(), ms))
@@ -151,7 +215,7 @@ fn read_month(path: &Path, month: &str, prev: Option<&Entry>) -> Result<Entry, S
         month: month.to_string(), rows, first_ts: first, max_ts: max, keys: hex(&st.finalize().as_bytes()[..16]),
         bytes, mtime_ms, late_rows: late, late_total: prev.map(|p| p.late_total).unwrap_or(0) + late,
         sealed: false, sealed_at: String::new(), sealed_rows: 0, sealed_keys: String::new(), resealed: 0, file_hash: String::new(),
-        updated_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        updated_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), lacks: None,
     })
 }
 
@@ -169,26 +233,21 @@ fn file(out: &Path, month: &str) -> PathBuf {
 }
 
 /// The month files in OUT, by month.
-pub(crate) fn months_in(out: &Path) -> Vec<String> {
+pub fn months_in(out: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(out).into_iter().flatten().flatten().filter(|e| e.path().is_file())
         .filter_map(|e| crate::meta::month_of(&e.file_name().to_string_lossy()).map(str::to_string)).collect();
     names.sort();
     names
 }
 
-/// An entry for every month file in OUT, and a seal for each that is closed. `now`: the current Bangkok month.
-fn entries_at(out: &Path, now: &str) -> Vec<Entry> {
-    let path = path(out);
-    let old = list(out).unwrap_or_else(|e| {
-        let bad = path.with_extension("json.bad");
-        eprintln!("seals: {e}. Every seal is made anew, and a month that was gone is not known; the old list is now {}", bad.display());
-        let _ = fs::rename(&path, bad);
-        vec![]
-    });
-    crate::ledger::each_path(&months_in(out), 0, |_, m| {
+/// An entry for every month file in OUT, and a seal for each that is closed. `now`: the current Bangkok month; `old`: the entries before.
+/// Err: somebody changed a file while it was read, and its rows, its time and its hash would not be of one file.
+fn entries(out: &Path, now: &str, old: &[Entry]) -> Result<Vec<Entry>, String> {
+    let all = crate::ledger::each_path(&months_in(out), 0, |_, m| {
         let f = file(out, m);
+        let is = stamp(&f).ok();
         let prev = old.iter().find(|e| e.month == m);
-        let same = prev.filter(|p| stamp(&f).is_ok_and(|s| s == (p.bytes, p.mtime_ms)));
+        let same = prev.filter(|p| is == Some((p.bytes, p.mtime_ms)));
         let mut e = match same {
             Some(p) => Entry { late_rows: 0, ..p.clone() },
             None => read_month(&f, m, prev).unwrap_or_else(|e| unreadable(&f, &e)),
@@ -205,39 +264,37 @@ fn entries_at(out: &Path, now: &str) -> Vec<Entry> {
                 String::new()
             });
         }
-        e
-    })
+        if is == Some((e.bytes, e.mtime_ms)) && is == stamp(&f).ok() { Ok(e) } else { Err(check::meanwhile(&f)) }
+    });
+    all.into_iter().collect()
 }
 
-pub fn entries(out: &Path) -> Vec<Entry> {
-    entries_at(out, &bangkok_month())
+/// Bring OUT/meta/months.json up to the files that are there, with the rows that are missing by what was `found`. Err: it cannot be
+/// written, or a month is not as it was found. `now`: the current Bangkok month; `again`: every transcript was read again (loss.rs).
+fn renew(out: &Path, now: &str, found: &[Changed], again: bool, still: Still) -> Result<(), String> {
+    let mut all = known(out).unwrap_or_else(|e| {
+        let (p, bad) = (path(out), path(out).with_extension("json.bad"));
+        eprintln!("seals: {e}. Every seal is made anew, and a month that went away since the last run is not known; the old list is now {}", bad.display());
+        let _ = fs::rename(&p, bad);
+        File { lost: Some(kept(out)), ..File::default() }
+    });
+    let before = std::mem::take(&mut all.months);
+    all.months = entries(out, now, &before)?;
+    check::as_found(out, found, &before, &all.months)?;
+    let lost = loss::count(all.lost.take().unwrap_or_default(), found, (&before, &all.months), again);
+    all.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).map(|l| Lost { rows: l.rows, at: l.at, ..Default::default() }));
+    (all.version, all.out, all.lost) = (1, out.display().to_string(), Some(lost));
+    write(out, &all, still)
 }
 
-/// Write OUT/meta/months.json. False: it cannot be written.
-pub fn write(out: &Path, entries: &[Entry]) -> bool {
-    let path = path(out);
-    let _ = fs::create_dir_all(out.join("meta"));
-    let tmp = crate::parse::Scratch(path.with_extension("json.part"));
-    let body = serde_json::to_vec_pretty(&File { version: 1, out: out.display().to_string(), months: entries.to_vec() }).unwrap();
-    let wrote = fs::File::create(&tmp.0).and_then(|mut f| f.write_all(&body).and_then(|_| f.sync_all())).and_then(|_| fs::rename(&tmp.0, &path));
-    if let Err(e) = &wrote {
-        eprintln!("seals: cannot write {}: {e} (the next run tries again)", path.display());
-    }
-    wrote.is_ok()
-}
-
-/// The entries of all months, written: what comes last when an index was changed.
-pub fn build(out: &Path) -> Vec<Entry> {
-    build_at(out, &bangkok_month())
-}
-
-/// `build` with the current month as a parameter, for tests.
+/// The list as a run leaves it, in this month, when nobody misses what the months do not have.
+#[cfg(test)]
 pub(crate) fn build_at(out: &Path, now: &str) -> Vec<Entry> {
-    let all = entries_at(out, now);
-    if write(out, &all) {
-        settled(out);
-    }
-    all
+    let found = check(out, false).unwrap_or_default();
+    renew(out, now, &found, false, &|| Ok(())).unwrap();
+    found.iter().for_each(|c| drop(accept(out, &c.month)));
+    settled(out);
+    list(out).unwrap()
 }
 
 /// A closed month gets its seal the first time it is seen closed; a seal that no longer matches the file is renewed and
@@ -269,5 +326,7 @@ pub fn rows(n: u64) -> String {
     format!("{} row{}", crate::num(n), if n == 1 { "" } else { "s" })
 }
 
+#[cfg(test)]
+mod loss_tests;
 #[cfg(test)]
 mod tests;

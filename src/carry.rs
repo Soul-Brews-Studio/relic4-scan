@@ -154,11 +154,6 @@ fn kinds(out: &Path) -> Result<Vec<String>, String> {
     Ok(if runs.iter().any(|k| k.is_empty()) { vec![] } else { runs.concat() })
 }
 
-fn months(dir: &Path) -> BTreeSet<String> {
-    fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter_map(|e| meta::month_of(&e.file_name().to_string_lossy()).map(str::to_string)).collect()
-}
-
 /// `end`: the byte OUT has read the file to, if it reads it.
 fn look(path: &str, want: &HashSet<i64>, end: Option<u64>) -> Look {
     if fs::File::open(path).is_err() {
@@ -242,14 +237,15 @@ fn only_response(b: RecordBatch, keep: impl Fn(usize) -> bool) -> RecordBatch {
 }
 
 pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Carried, String> {
+    if old.is_dir() && fs::canonicalize(old).ok() == fs::canonicalize(out).ok() {
+        return Err("the older index and --out are the same folder".into());
+    }
     // its rows are picked by their place in the month files, which are opened again for it: no run may write them between
     let _old = crate::try_lock_to_read(old)?;
+    let months = |dir| manifest::months_in(dir).into_iter().collect::<BTreeSet<String>>();
     let (theirs, ours) = (months(old), months(out));
     if theirs.is_empty() {
         return Err(format!("no month files in {}", old.display()));
-    }
-    if fs::canonicalize(old).ok() == fs::canonicalize(out).ok() {
-        return Err("the older index and --out are the same folder".into());
     }
     // empty when no transcript is left on disk: the older index is all there is then
     if !out.join("_state.tsv").is_file() {
@@ -266,11 +262,20 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         by_ino.get(&ino).copied().filter(|x| x.1.is_start_of(p))
     });
     // a row that OUT lost with a month's file would pass for one that today's rules do not give
-    if let Some(l) = manifest::check(out, true)?.into_iter().chain(manifest::still_lost(out)).find(|c| c.lost()) {
+    let found = manifest::check(out, true)?;
+    let missing = |found: &[manifest::Changed], of: &Path| -> Vec<String> {
+        found.iter().filter(|c| c.lost()).map(|c| c.to_string()).chain(manifest::still_lack(of, found).iter().map(|l| l.to_string())).collect()
+    };
+    if let Some(l) = missing(&found, out).first() {
         return Err(format!("{}: {l}. Make a new index and carry this one into it, and what else you have of it", out.display()));
     }
-    for l in manifest::check(old, false)?.iter().filter(|c| c.lost()) {
+    manifest::say_unread("carry", old);
+    for l in missing(&manifest::check(old, false)?, old) {
         eprintln!("carry: {}: {l}. What no transcript on disk gives any more cannot be carried over", old.display());
+    }
+    manifest::say("carry", &found, false);
+    if !dry_run {
+        manifest::take(out, "carry", &found, Some(old), &|| Ok(()))?;
     }
     let (kinds, days) = (kinds(out)?, range::Range::read(out));
     let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
@@ -454,7 +459,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
             continue;
         }
         let (month, part) = (old.join(format!("{name}.parquet")), parts.join(name));
-        fs::create_dir_all(&part).unwrap();
+        crate::make_dir(out, &format!("_parts/{name}")).unwrap_or_else(|e| panic!("cannot make {}: {e}", part.display()));
         if !rows.is_empty() {
             write_part(&month, rows, &part.join("carry.arrow"), |b, _| today(b, &agent, |_, _| true));
         }
@@ -466,11 +471,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         }
         merged.push(parse::merge_month(&parts, name, out, &agent));
     }
+    manifest::begin_carry(out, old);
     parse::publish(out, &merged);
     drop(scratch);
+    manifest::placed(out, "carry", false, &|| Ok(())).map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
     state::keep_gone(out, left, &st, state::both);
+    manifest::end_carry(out, old);
     meta::build(out, &agent, &st, threads);
-    manifest::build(out);
     map::build(out, &agent);
     Ok(r)
 }

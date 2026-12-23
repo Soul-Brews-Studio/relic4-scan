@@ -134,10 +134,8 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     let t0 = Instant::now();
     let dir = out.join("meta");
     let cache = dir.join("cache");
-    fs::create_dir_all(&cache).unwrap();
-    let mut months: Vec<String> = fs::read_dir(out).unwrap().flatten()
-        .filter_map(|e| month_of(&e.file_name().to_string_lossy()).map(str::to_string)).collect();
-    months.sort();
+    crate::make_dir(out, "meta/cache").unwrap_or_else(|e| panic!("cannot make {}: {e}", cache.display()));
+    let months = crate::manifest::months_in(out);
     // a month's cache is redone only when its month file changed since the cache was written
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = AtomicUsize::new(0);
@@ -437,7 +435,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
 pub fn jsonl(out: &Path, r: &crate::scan::ScanResult, st: &HashMap<String, FileState>) {
     let t0 = Instant::now();
     let dir = out.join("meta");
-    fs::create_dir_all(&dir).unwrap();
+    crate::make_dir(out, "meta").unwrap_or_else(|e| panic!("cannot make {}: {e}", dir.display()));
     let mut all: Vec<(&crate::scan::FileEntry, &str)> = r.files.iter().map(|f| (f, "home"))
         .chain(r.loose.iter().map(|f| (f, f.kind.as_str()))).collect();
     all.sort_by(|a, b| a.0.path.cmp(&b.0.path));
@@ -469,8 +467,8 @@ pub fn month_file(out: &Path, m: &str) -> Option<std::path::PathBuf> {
     (ok && p.is_file()).then_some(p)
 }
 
-/// Every month file in OUT, oldest first: {month, bytes, modified_ms} (for the Export view's list of months), and the rows of each
-/// month as the last run left them (for Health: a month that lost rows and has them again).
+/// Every month file in OUT, oldest first: {month, bytes, modified_ms} (for the Export view's list of months), and the months that
+/// lack rows they had (for Health): {month, rows, at}.
 pub fn months(out: &Path) -> serde_json::Value {
     let mut v: Vec<(String, u64, i64)> = std::fs::read_dir(out).into_iter().flatten().flatten().filter_map(|e| {
         let n = e.file_name().to_string_lossy().to_string();
@@ -481,6 +479,5 @@ pub fn months(out: &Path) -> serde_json::Value {
         Some((m, md.len(), t))
     }).collect();
     v.sort();
-    let rows: serde_json::Map<_, _> = crate::manifest::list(out).unwrap_or_default().into_iter().map(|e| (e.month, e.rows.into())).collect();
-    serde_json::json!({"out": out.display().to_string(), "rows": rows, "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
+    serde_json::json!({"out": out.display().to_string(), "lost": crate::manifest::lost(out), "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
 }

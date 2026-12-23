@@ -229,6 +229,39 @@ fn a_run_that_was_cut_off_costs_no_title() {
     assert_eq!(sessions(&out), ["1|1|1|One|/w|b1|2.1.9", "2|1|1|Two|/w|b2|2.1.9"]);
 }
 
+/// A file that is known by its lines, at another path or after a run that was cut off, says all that they say: an older version's
+/// state of it can lack a title, and the one that a carry left holds only what no other state says.
+#[test]
+fn a_known_file_says_all_that_its_lines_say() {
+    let h = Home::new("whole");
+    h.write(&claude(1), &[title(1, "One"), said(1, 1, "/w")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    let whole = |rows: u32| [format!("1|1|{rows}|One|/w|b1|2.1.9")];
+    assert_eq!(sessions(&out), whole(1));
+    // moved, and moved again and longer
+    for (n, more) in [vec![], vec![said(1, 2, "/w")]].into_iter().enumerate() {
+        let mut st = super::load(&out);
+        st.values_mut().for_each(|s| (s.ctx.meta.title, s.tail_hash) = Default::default());
+        super::save(&out, &st);
+        fs::rename(h.path(".claude/projects"), h.path("away")).unwrap();
+        fs::create_dir_all(h.path(".claude/projects")).unwrap();
+        fs::rename(h.path("away").join(if n == 0 { "-w".into() } else { format!("-w{}", n - 1) }), h.path(&format!(".claude/projects/-w{n}"))).unwrap();
+        fs::remove_dir(h.path("away")).unwrap();
+        let f = h.path(&claude(1).replace("/-w/", &format!("/-w{n}/")));
+        fs::OpenOptions::new().append(true).open(f).unwrap().write_all(more.concat().as_bytes()).unwrap();
+        h.index("out", "t@x", &[], &[]);
+        assert_eq!(sessions(&out), whole(1 + n as u32));
+    }
+    let mut st = super::load(&out);
+    let (p, mut s) = st.drain().next().unwrap();
+    let meta = s.ctx.meta.clone();
+    s.ctx.meta = crate::engine::SessMeta { title: "One".into(), ..Default::default() };
+    super::save(&out, &st);
+    super::keep_gone(&out, [(p.clone(), vec![s])].into(), &st, super::both);
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(super::load(&out)[&p].ctx.meta, meta);
+}
+
 /// A name with no id in it comes to hold another session (a chat that begins anew, a task's name used again): each of the two
 /// keeps its rows, title and folder, when the file is written anew, when it is deleted, and in an index that takes both over.
 #[test]

@@ -308,7 +308,7 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
     // (the files of vaults that are gone are removed afterwards, the folder is never emptied). Every body is made before
     // the first is written: an index older than #153 has other ids, and a vault takes its notes from its old file.
     let vd = dir.join("vaults");
-    let _ = std::fs::create_dir_all(&vd);
+    let _ = crate::make_dir(out, "meta/vaults");
     let made: Vec<(Vault, Option<Vec<u8>>)> = each(vaults, threads, |(v, real, notes)| {
         let end = tail(&v);
         if ends_with(&vd.join(format!("{}.json", v.id)), &end) {
@@ -441,6 +441,7 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/neo-x\n", repo.display())).unwrap();
         std::fs::write(wt.join("ψ/note.md"), "# Copy").unwrap();
         let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
         let s = index(vec![v.clone(), d.join("tool").join("ψ"), wt.join("ψ")], &out, 2);
         assert_eq!((s.vaults, s.worktrees, s.notes), (1, 1, 2), "one vault, one worktree copy; the clone's README is not a note");
         let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("meta/vaults.json")).unwrap()).unwrap();
@@ -494,6 +495,7 @@ mod tests {
         put("w/.git", &format!("gitdir: {}/a/.git/worktrees/w\n", d.display()));
         std::fs::create_dir_all(d.join("empty/ψ")).unwrap();
         let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
         let found = || -> Vec<PathBuf> { ["a", "b", "c", "w", "empty", "z"].iter().map(|r| d.join(r).join("ψ")).filter(|p| p.exists()).collect() };
         // every file under meta, with its inode: a file written again is a new inode
         let files = |o: &Path| -> BTreeMap<String, (serde_json::Value, u64)> {
@@ -506,11 +508,12 @@ mod tests {
         };
         // one update, the names of the files it wrote, and the same content as a build from nothing
         let update = |what: &str| -> Vec<String> {
-            let before = if out.exists() { files(&out) } else { BTreeMap::new() };
+            let before = if out.join("meta").exists() { files(&out) } else { BTreeMap::new() };
             index(found(), &out, 3);
             let after = files(&out);
             let fresh = d.join("fresh");
             let _ = std::fs::remove_dir_all(&fresh);
+            std::fs::create_dir_all(&fresh).unwrap();
             index(found(), &fresh, 1);
             let content = |m: &BTreeMap<String, (serde_json::Value, u64)>| m.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect::<Vec<_>>();
             assert_eq!(content(&after), content(&files(&fresh)), "{what}");
@@ -568,7 +571,7 @@ mod tests {
         index(found(), &out, 3);
         assert_eq!(files(&out).keys().map(|k| k.trim_start_matches("meta/").to_string()).collect::<Vec<_>>(), list_and(&["a", "c", "w", "empty"]));
         assert!(std::fs::read_to_string(out.join("meta").join(file("a"))).unwrap().contains("kept title"));
-        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::remove_dir_all(out.join("meta")).unwrap();
         update("from nothing again");
         // an index written before the sig: the titles are kept, the files written again
         for (name, (mut j, _)) in files(&out) {

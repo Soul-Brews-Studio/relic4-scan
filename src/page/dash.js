@@ -5,7 +5,7 @@ function totals() {
   let rows = 0, t = [0, 0, 0], ty = TYPES.map(() => 0), undated = 0, orphans = 0, sats = 0;
   for (let k = 0; k < N; k++) {
     rows += S.rows[k]; t[S.tier[k]]++; TYPES.forEach(([key], j) => { ty[j] += S[key][k]; });
-    if (S.t0[k] == null) undated++;
+    if (S.t0[k] == null && S.rows[k]) undated++; // without a row it is in no month
     if (S.tier[k] > 0) { sats++; if (S.parent[k] < 0 || !S.copies[S.parent[k]]) orphans++; }
   }
   return { rows, t, ty, undated, orphans, sats };
@@ -69,31 +69,31 @@ function dashBanks() {
     <div class="card" style="margin-top:22px"><h3 class="c">Repository index · ${fmt(repos.length)}</h3>${list}
       ${repos.length > repoCap ? `<div class="note"><a href="#" id="rmore" style="color:var(--cyan)">show ${fmt(Math.min(100, repos.length - repoCap))} more</a></div>` : ""}</div>`;
 }
-// months whose file was not the one that the run before left, as the runs of the last 30 days found them (the scan log). One that
-// lost rows is a warning as long as it has fewer; a server of an older version gives no `changed`, and says nothing here
-let CHANGED = null;
-async function loadChanged() {
-  if (!SERVED || CHANGED) return;
-  CHANGED = [];
-  const get = (u, k, none) => fetch(u).then(r => r.json()).then(j => j[k] || none).catch(() => none);
-  const [all, rows] = await Promise.all([get("/api/scans", "changed", []), get("/api/months", "rows", {})]);
-  CHANGED = all.filter(c => c.now >= c.had || (rows[c.month] || 0) < c.had);
-  if (CHANGED.length && VIEW === "health") renderDash();
+// months that lack rows they had: a warning until somebody puts them back (the list of the seals). And months whose file another
+// program wrote, as the runs of the last 30 days found them (the scan log)
+let LACKS = null, CHANGED = [];
+async function loadLacks() {
+  if (!SERVED || LACKS) return;
+  LACKS = [];
+  const get = (u, k) => fetch(u).then(r => r.json()).then(j => j[k] || []).catch(() => []);
+  const [lost, all] = await Promise.all([get("/api/months", "lost"), get("/api/scans", "changed")]);
+  LACKS = lost; CHANGED = all.filter(c => c.now >= c.had);
+  if (LACKS.length + CHANGED.length && VIEW === "health") renderDash();
 }
 function dashHealth() {
   const T = totals(), errPct = T.ty[4] ? 100 * T.ty[5] / T.ty[4] : 0, age = D.last_run ? Date.now() / 1000 - D.last_run : Infinity;
   const mirrors = D.homes.filter(h => h.origin !== "own").length;
   const UR = D.unreadable || { count: 0, folders: [] };
   const checks = [
-    ...(CHANGED || []).map(c => [c.now < c.had ? "warn" : "info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.now < c.had
-      ? "The rows do not come back by themselves: put the file back from a copy, then make a new index and carry this one into it. Without a copy, only the second step."
-      : c.same_keys ? "It was taken as it is." : "It was taken as it is. If you put it back from a copy, the rows that came after the copy are not in it: make a new index and carry this one into it."}`, [`/scans#${c.i}`, "the run"]]),
+    ...(LACKS || []).map(l => ["warn", `The month ${esc(l.month)} lacks ${rowsN(l.rows)} that it had (found ${when(l.at)}). They do not come back by themselves: make a new index and carry this one into it. If you have a copy of the month's file, put it alone into another folder and carry that one too. If they are gone for good, relic-scan seals --accept ${esc(l.month)} takes the month as it is.`, ["/scans", "the runs"]]),
+    ...CHANGED.map(c => ["info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.same_keys || !c.had ? "It was taken as it is."
+      : "It was taken as it is. If you put it back from a copy, the rows that came after the copy are not in it: make a new index and carry this one into it."}`, [`/scans#${c.i}`, "the run"]]),
     [UR.count ? "warn" : "ok", UR.count ? `${fmt(UR.count)} folders could not be read (no permission), so a transcript inside them is never seen. On macOS, give the terminal or ARRA Relic Scan Full Disk Access to include them.`
       : "Every folder under the roots could be read.", UR.count ? ["#unreadable", "see them"] : null],
     [age > 86400 ? "warn" : "ok", age === Infinity ? "Never indexed." : `Last run ${agoText(age)}${age > 86400 ? ": transcripts written since then are not in the index yet" : ""}.`, age > 86400 ? ["/scan", "index"] : null],
     [SC.loose_transcripts ? "warn" : "ok", SC.loose_transcripts ? `${fmt(SC.loose_transcripts)} .jsonl outside every agent home look like transcripts. They are listed, not indexed (usually test fixtures).` : "No transcript sits outside an agent home.", SC.loose_transcripts ? ["/paths#-is:indexed verdict:transcript", "see them"] : null],
     [T.orphans / Math.max(1, T.sats) > 0.01 ? "warn" : "ok", `${fmt(T.sats - T.orphans)} of ${fmt(T.sats)} subagent and workflow sessions found their main session${T.orphans ? `; ${fmt(T.orphans)} have none on disk` : ""}.`, null],
-    [T.undated ? "info" : "ok", T.undated ? `${fmt(T.undated)} sessions carry no timestamp; their rows are in the undated month.` : "Every session has a timestamp.", null],
+    [T.undated ? "info" : "ok", T.undated ? `${fmt(T.undated)} sessions carry no timestamp; their rows are in the undated month.` : "Every session that has rows has a timestamp.", null],
     [SC.empty ? "info" : "ok", SC.empty ? `${fmt(SC.empty)} indexed files produced no rows (empty or summary-only sessions).` : "Every indexed file produced rows.", SC.empty ? ["/paths#is:indexed rows=0", "see them"] : null],
     ...(SC.before_range ? [["info", `This folder holds only ${esc(D.range.human)}: ${fmt(SC.before_range)} files last written before it were not read. The full index is a run without --month, --day, --from or --to.`, null]] : []),
     ["info", `${fmt(SC.skipped)} files in agent homes are not transcripts (workflow journals, prompt logs, omx logs) and were skipped by the content sniff.`, ["/paths#is:skipped", "see them"]],
@@ -118,7 +118,7 @@ function dashHealth() {
 function renderDash() {
   $("dash").innerHTML = VIEW === "scan" ? dashScan() : VIEW === "scans" ? dashScans() : VIEW === "disk" ? dashDisk() : VIEW === "settings" ? dashSettings() : VIEW === "banks" ? dashBanks() : VIEW === "vaults" ? dashVaults() : VIEW === "export" ? dashExport() : VIEW === "ops" ? dashOps() : dashHealth();
   if (VIEW === "scans") loadScans();
-  if (VIEW === "health") loadChanged();
+  if (VIEW === "health") loadLacks();
   if (VIEW === "disk") diskLoad();
   if (VIEW === "vaults") vaultsLoad();
   if (VIEW === "export") exportLoad();

@@ -187,7 +187,7 @@ impl Known {
             t.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", f.path, f.ino, f.size, f.mtime, f.agent, f.verdict));
         }
         if t != self.text {
-            let _ = std::fs::create_dir_all(out.join("meta"));
+            let _ = crate::make_dir(out, "meta");
             let _ = crate::vault::write_atomic(&out.join("meta").join("sniff.tsv"), t.as_bytes()); // without it the files are looked into again
         }
     }
@@ -213,6 +213,7 @@ mod grokbot_tests {
         let _ = std::fs::remove_dir_all(&d);
         let (root, out) = (d.join("root"), d.join("out"));
         std::fs::create_dir_all(root.join("repo/data")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
         let p = |n: &str| root.join("repo/data").join(n);
         let talk = r#"{"type":"user","sessionId":"s","uuid":"u","timestamp":"2026-12-01T00:00:00Z","message":{"role":"user","content":"hi"}}"#.to_string() + "\n";
         let data = "{\"a\":1}\n".to_string() + &" ".repeat(talk.len() - 9) + "\n"; // as many bytes, no transcript
