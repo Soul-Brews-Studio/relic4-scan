@@ -15,6 +15,13 @@ fn in_folder(n: u32, min: u32, cwd: &str, text: &str) -> String {
     line(n, min, text).replace(r#""message""#, &format!(r#""cwd":"{cwd}","gitBranch":"main","message""#))
 }
 
+/// An answer of session `n`: a line of the response `msg_<n>`, and the tokens that the API had counted so far.
+fn answer(n: u32, min: u32, out: u32, text: &str) -> String {
+    line(n, min, text).replace(r#""type":"user""#, r#""type":"assistant""#)
+        .replace(r#""role":"user""#, &format!(r#""id":"msg_{n}","model":"opus","usage":{{"input_tokens":1,"output_tokens":{out}}},"role":"assistant""#))
+        .replace(&format!(r#""content":"{text}""#), &format!(r#""content":[{{"type":"text","text":"{text}"}}]"#))
+}
+
 /// The index that saw everything, and a new one that takes it over, have the same messages and say the same of every session.
 /// The sessions, the rows with their copies, and what was carried.
 fn as_the_one_that_saw_all(h: &Home, name: &str) -> (Vec<String>, Vec<String>, Carried) {
@@ -93,16 +100,14 @@ fn the_tokens_of_a_response_come_along() {
     let body = [codex(0, "session_meta", &format!(r#"{{"id":"{}","cwd":"/w"}}"#, uuid(3))), codex(0, "turn_context", r#"{"model":"gpt-a"}"#),
                 codex(1, "response_item", r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}"#),
                 codex(2, "event_msg", &format!(r#"{{"type":"token_count","info":{{"total_token_usage":{usage},"last_token_usage":{usage}}}}}"#))];
-    let claude = |min: u32, out: u32, text: &str| line(1, min, text).replace(r#""type":"user""#, r#""type":"assistant""#)
-        .replace(r#""role":"user""#, &format!(r#""id":"msg_1","model":"opus","usage":{{"input_tokens":1,"output_tokens":{out}}},"role":"assistant""#))
-        .replace(&format!(r#""content":"{text}""#), &format!(r#""content":[{{"type":"text","text":"{text}"}}]"#));
+    let claude = |min: u32, out: u32, text: &str| answer(1, min, out, text);
     let live = format!("{P}/{}.jsonl", uuid(1));
     // its turn goes on in the file, and what said the model of the turn does not; and another agent that writes as Claude does
     let headless = rollout.replace(&uuid(3), &uuid(4));
     let four = |l: &str| l.replace(&uuid(3), &uuid(4)).replace("answer", "headless");
     h.write(&headless, &body[..3].iter().map(|l| four(l)).collect::<Vec<_>>());
     let gemini = ".gemini/tmp/x/chats/session-5.jsonl";
-    let five = |min: u32, out: u32, t: &str| claude(min, out, t).replace(&uuid(1), &uuid(5)).replace("msg_1", "msg_5");
+    let five = |min: u32, out: u32, t: &str| answer(5, min, out, t);
     h.write(gemini, &[five(1, 4, "third"), five(2, 800, "fourth")]);
     h.write(&rollout, &body);
     h.write(&live, &[claude(1, 3, "first"), claude(2, 900, "second")]);
@@ -116,6 +121,21 @@ fn the_tokens_of_a_response_come_along() {
     assert_eq!((r.gone, r.lent), (2, 4));
     let of: Vec<&str> = all.iter().map(|s| &s[s.rfind("|[").and_then(|i| s[..i].rfind("|[")).unwrap() + 1..]).collect();
     assert_eq!(of, ["[opus]|[1]|1|900", "[gpt-a]|[1]|70|70", "[gpt-a]|[1]|0|0", "[opus]|[1]|1|800"]);
+
+    // the next index takes over the one that took them over, and one more that one
+    let mut last = h.0.join("new");
+    for next in ["second", "third"] {
+        let new = h.index(next, "t@x", &[], &[]);
+        assert_eq!(carry(&last, &new, 2, false).unwrap().lent, 4);
+        assert_eq!(all_of(&new), all);
+        last = new;
+    }
+    // that a file held more once is no reason not to read it when it is there again
+    h.write(&live, &[claude(1, 3, "first"), claude(2, 900, "second")]);
+    let copy_of = |out: &Path| state::load(out)[&h.path(&live).display().to_string()].copy_of.clone();
+    h.index("third", "t@x", &[], &[]);
+    assert_eq!((copy_of(&last), all_of(&last)[0].contains("|1|900")), (None, true));
+    fs::remove_file(h.path(&live)).unwrap();
 
     // the file is packed away, whole: what OUT reads of it is right, whatever an older rule said
     let old = h.index("old", "t@x", &[], &[]);
@@ -217,7 +237,7 @@ fn a_new_name_of_this_machine_is_said() {
         let new = h.index(to, to, &[], &[]);
         for dry_run in [true, false] {
             let r = carry(&old, &new, 2, dry_run).unwrap();
-            assert_eq!(r.renamed, says.then(|| ("old@name".to_string(), to.to_string())));
+            assert_eq!(r.renamed, says.then(|| (vec!["old@name".to_string()], to.to_string())));
             assert_eq!(say(&r, "old", dry_run).iter().any(|l| l.contains("`relic-scan run --agent old@name`")), says);
         }
         assert_eq!(h.rows(&new), [format!("claude gone {to}:{}:1", f(1)), format!("claude here {to}:{}:1", f(2))]);
@@ -240,4 +260,49 @@ fn a_home_that_moved_behind_a_link_is_the_same_home() {
     let new = h.index("new", "t@x", &[], &[]);
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, files: 1, ..Default::default() });
     assert_eq!(sessions(&new), ["1 1 One -w"]);
+}
+
+/// One message in two lines that differ elsewhere, as in a file that recorded another folder: the line that is left stands for both.
+/// It is of the session of the deleted file too, and has the tokens that only OLD knows.
+#[test]
+fn a_message_that_another_line_says_as_well_loses_nothing() {
+    let h = Home::new("elsewhere");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    let from = |n: u32, l: String, cwd: &str| l.replace(r#""message""#, &format!(r#""cwd":"{cwd}","gitBranch":"b{n}","message""#));
+    let first = |cwd: &str| (1..=3).map(|min| from(1, line(1, min, &format!("m{min}")), cwd)).collect::<Vec<_>>();
+    h.write(&f(1), &[&first("/w/1")[..], &[title(1, "One")]].concat());
+    h.write(&f(2), &[&first("/w/2")[..], &[from(2, line(2, 4, "goes on"), "/w/2")]].concat());
+    let half = |cwd: &str| from(3, answer(3, 1, 3, "part one"), cwd);
+    h.write(&f(3), &[half("/w/3"), from(3, answer(3, 2, 900, "part two"), "/w/3")]);
+    h.write(&format!("mirror/{}", f(3)), &[half("/m/3")]);
+    h.index("old", "t@x", &[], &[]);
+    [1, 3].into_iter().for_each(|n| fs::remove_file(h.path(&f(n))).unwrap());
+    let (all, _, r) = as_the_one_that_saw_all(&h, "new");
+    assert_eq!((r.gone, r.lent), (1, 4));
+    assert!(all[0].starts_with("00000001|0|3|3|01:01|01:03|One|/w/1|b1|") && all[2].ends_with("|[1]|1|900"), "{all:?}");
+    // a message is as this index read it, and its next run has nothing to add
+    let lines = |out: &Path| parse::tests::table(&out.join("2026-12.parquet"), &["h", "text"]);
+    let (new, was) = (h.0.join("new"), lines(&h.index("fresh", "t@x", &[], &[])));
+    assert!(was.iter().all(|l| lines(&new).contains(l)), "{was:?}");
+    h.index("new", "t@x", &[], &[]);
+    assert_eq!(all_of(&new), all);
+}
+
+/// Releases before v26.12.23 took the name of the day, so an old index can have two. All its rows get the one of the new index.
+#[test]
+fn every_other_name_of_the_rows_is_said() {
+    let h = Home::new("names");
+    let f = |n| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "of november").replace("2026-12", "2026-11")]);
+    let before = h.index("before", "first@name", &[], &[]);
+    fs::remove_file(h.path(&f(1))).unwrap();
+    h.write(&f(2), &[line(2, 1, "of december")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    fs::copy(before.join("2026-11.parquet"), old.join("2026-11.parquet")).unwrap();
+    for to in ["t@x", "t@y"] {
+        let r = carry(&old, &h.index(to, to, &[], &[]), 2, true).unwrap();
+        let said = say(&r, "old", true).join(" ");
+        assert!(said.contains(&format!("are of first@name and of t@x. Those that come over would be of {to}, as this index is")), "{said}");
+        assert!(!said.contains("--agent"), "no name of this index keeps both");
+    }
 }

@@ -465,6 +465,46 @@ fn an_index_of_an_older_version_asks_its_files_once() {
     assert_ne!(left(false), whole, "a state of today is taken as it is");
 }
 
+/// A file that is there and cannot be opened says nothing: its state stays as it was, and it is asked when it can be.
+#[test]
+fn a_file_of_an_older_index_that_is_closed_waits() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new("closed");
+    let f = claude(1);
+    h.write(&f, &[title(1, "One"), said(1, 1, "/first"), said(1, 2, "/first/sub")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    let whole = sessions(&out);
+    let mut st = super::load(&out);
+    st.values_mut().for_each(|s| (s.ctx.meta.title, s.tail_hash) = (String::new(), None));
+    super::save(&out, &st);
+    let mode = |m| fs::set_permissions(h.path(&f), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let closed = fs::File::open(h.path(&f)).is_err(); // root reads anything
+    h.index("out", "t@x", &[], &[]);
+    mode(0o644);
+    assert!(!closed || sessions(&out) == ["1|1|2||/first|b1|2.1.9"], "{:?}", sessions(&out));
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), whole);
+}
+
+/// It is asked as far as it was read, so only while it is what was read: one that was changed in its place is read again.
+#[test]
+fn a_file_of_an_older_index_that_was_changed_in_its_place_is_read_again() {
+    let h = Home::new("in-place");
+    let f = claude(1);
+    h.write(&f, &[title(1, "One"), said(1, 1, "/w")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    let mut st = super::load(&out);
+    st.values_mut().for_each(|s| s.tail_hash = None);
+    super::save(&out, &st);
+    let was = fs::read_to_string(h.path(&f)).unwrap();
+    fs::write(h.path(&f), was.replace("One", "Two")).unwrap(); // the same file, and as long
+    h.index("out", "t@x", &[], &[]);
+    std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(h.path(&f)).unwrap(), said(1, 2, "/w").as_bytes()).unwrap();
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), ["1|1|2|Two|/w|b1|2.1.9"]);
+}
+
 /// _gone.tsv is all there is of what a deleted file said. A line that is damaged costs what it holds, and a file that cannot be
 /// opened is kept.
 #[test]

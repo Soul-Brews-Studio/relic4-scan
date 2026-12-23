@@ -114,23 +114,30 @@ cwd, title, branch and version if the file was deleted earlier. Until v26.12.23-
 new rows of a Codex turn that was under way then have no `model`; and a rollout
 that grew right before Codex archived it lacks its last messages. Until then a Codex rollout without its first line had rows with
 an empty `sid`, or its parent's if it was a fork. An empty one gets the id in the file's name when its month is written again, and in
-`carry`; the parent's goes only when the file is read again from its start. A run
+`carry`; the parent's goes only when the file is read again from its start. Until then, too, a resumed or forked session that was read
+in a later run than the one it came from had only its own rows: not those that both have, and so a later beginning. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
 files that are gone, with what a rewritten file no longer says of its session or of a response, and leaves out what is still on disk
 (`--dry-run` only counts). A row that both have stays as the new index read it. No run can write the old index while it is read. Codex
-tool results from before #105, stored as JSON with their images in it, come along as their text. As one command:
+tool results from before #105, stored as JSON with their images in it, come along as their text. Stop the job that runs `relic-scan`
+first, if you have one, and start it again afterwards. As one command:
 
 ```sh
 NEW=~/.relic-scan.new OLD=~/.relic-scan.old-$(date +%Y%m%d-%H%M%S)
-mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
-  relic-scan run --out $NEW && relic-scan carry ~/.relic-scan --out $NEW &&
-  mv ~/.relic-scan $OLD && mv $NEW ~/.relic-scan && touch ~/.relic-scan/*.parquet
+mkdir -p "$NEW" && { cp ~/.relic-scan/_config.json "$NEW"/ || true; } &&
+  relic-scan run --out "$NEW" && relic-scan carry ~/.relic-scan --out "$NEW" &&
+  mv ~/.relic-scan "$OLD" && [ ! -e ~/.relic-scan ] && mv "$NEW" ~/.relic-scan && touch ~/.relic-scan/*.parquet
 ```
 
 - Each step runs only if the one before it went well. `carry` stops while a run writes the old index, or when one of its months cannot
   be read: the live index is still in its place then. Give the command again; `run` and `carry` add only what is new. A `$NEW` that an
   older version made is no start: move it away first.
+- If it was stopped between its two `mv`, there is no `~/.relic-scan`, and `carry` finds no month files: `mv ~/.relic-scan.new
+  ~/.relic-scan` ends it. A run that is at work during the two ends with an error, and the next one reads what it had read; one that
+  begins between them makes a `~/.relic-scan` of its own, and the command stops there: give it again.
+- Rows that are left out because "this index has not read them" are of files on disk, but not where the new index looks. If the old one had
+  them from another `--root`, one `relic-scan run --root THAT --out "$NEW"` takes them in for good; do it before the two `mv`.
 - Give `run` the flags of your usual run (`--root`, `--exclude`, `--depth`), and `--agent` with the name in the old rows (`select
   distinct machines from '*.parquet'`). Without it the new index is named after this machine as it is called today; `carry` says so, and
   a job that gives the old name is refused from then on.
@@ -138,7 +145,10 @@ mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
   3 days.
 - If you do not switch at once, do `run` and `carry` again right before the two `mv`: what the old index read since then may be deleted
   by now.
-- Indexes made with `--kind` or for some days lie inside the old folder (`ls -d $OLD/*/_state.tsv`): move them back.
+- Indexes made with `--kind` or for some days lie inside the old folder (`ls -d "$OLD"/*/_state.tsv`): move them back. To make one of them
+  anew, put its folder (`~/.relic-scan/claude`) in the place of `~/.relic-scan` in the command, and give `run` its `--kind`.
+- If `~/.relic-scan` is a link to another disk, the command moves the link, and the new index is on the disk of your home folder: move it
+  to the other one afterwards, and link it again.
 - The `touch` is for relic-extract, which cuts a month again only when its file is newer than the part it has. It changes no seal.
 - The new index has seals and a scan log of its own: `sealed_at` is the day it was made, a month with carried rows counts them as late,
   and `relic-scan log` begins anew. The old ones are in `$OLD`.

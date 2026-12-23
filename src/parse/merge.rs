@@ -95,6 +95,7 @@ struct Cand {
     model: Option<Word>, msg_id: Option<String>,
     first: (Word, i64), // the copy's (file, line): the lowest wins, so incremental == cold
     from: Vec<(Word, i64)>, // the list a row of a month file came with
+    lent: bool,             // another line of a message that is here: it stays behind that
 }
 
 /// Tokens of an API response: out, in, cache read, cache write.
@@ -246,7 +247,7 @@ fn cands_from(b: &RecordBatch, srcs: &mut Sources, out: &mut dyn FnMut(Cand, Tok
             s: w.of(s.value(i)), h: hv, idx: idx.value(i), engine: w.opt(eng, i), role: w.opt(role, i), typ: w.opt(typ, i),
             sid: if of.is_empty() { w.opt(sid, i) } else { Some(w.of(of)) }, ts: s_opt(ts, i), ts_th: s_opt(tsth, i), text: s_opt(text, i), kind: w.opt(kind, i),
             call_id: s_opt(cid, i), name: w.opt(name, i), body: s_opt(body, i), err: if err.is_null(i) { None } else { Some(err.value(i)) },
-            red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first, from,
+            red: w.opt(red, i), model: model.and_then(|a| w.opt(a, i)), msg_id: msg_id.and_then(|a| s_opt(a, i)), first, from, lent: false,
         }, tok);
     }
 }
@@ -386,6 +387,7 @@ struct Folded {
 
 impl Rows {
     /// `lent`: a row that is here already keeps what it says. It takes the files, and the session when the lowest is one of them.
+    /// When another line said the same, the two are folded at the end.
     fn add(&mut self, b: &RecordBatch, lent: bool) {
         let Rows { cands, at, srcs, tokens, read } = self;
         cands_from(b, srcs, &mut |mut c, tok| {
@@ -411,6 +413,7 @@ impl Rows {
                 }
                 Entry::Vacant(v) => {
                     v.insert(cands.len());
+                    c.lent = lent;
                     cands.push(c);
                 }
             }
@@ -426,7 +429,8 @@ impl Rows {
         let mut same: HashMap<[u8; 16], usize> = HashMap::with_capacity(cands.len());
         let mut also: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut kept: Vec<usize> = (0..cands.len()).collect();
-        kept.sort_by(|&a, &b| cands[a].first.cmp(&cands[b].first).then(cands[a].h.cmp(&cands[b].h)).then(cands[a].idx.cmp(&cands[b].idx)));
+        let place = |c: &Cand| (c.lent, c.first.clone(), c.h, c.idx);
+        kept.sort_by(|&a, &b| place(&cands[a]).cmp(&place(&cands[b])));
         for i in kept {
             match same.entry(content_key(&cands[i])) {
                 Entry::Occupied(o) => {
