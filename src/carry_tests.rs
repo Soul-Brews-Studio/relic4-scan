@@ -1,6 +1,6 @@
 use super::*;
 use crate::{RunArgs, run_inner};
-use arrow::array::BooleanArray;
+use arrow::array::{BooleanArray, ListArray};
 use arrow::datatypes::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
@@ -62,10 +62,15 @@ impl Drop for Home {
     }
 }
 
+fn table(out: &Path) -> impl Iterator<Item = RecordBatch> {
+    let f = fs::File::open(out.join("meta/sessions.parquet")).unwrap();
+    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f).unwrap().build().unwrap().map(|b| b.unwrap())
+}
+
 /// Rewrite the month batch by batch.
 fn edit(out: &Path, f: impl Fn(RecordBatch) -> RecordBatch) {
     let p = out.join("2026-12.parquet");
-    let b = open(&p);
+    let b = month_reader(&p);
     let all: Vec<RecordBatch> = b.build().unwrap().map(|b| f(b.unwrap())).collect();
     let mut w = ArrowWriter::try_new(fs::File::create(&p).unwrap(), all[0].schema(), None).unwrap();
     for b in all {
@@ -74,12 +79,13 @@ fn edit(out: &Path, f: impl Fn(RecordBatch) -> RecordBatch) {
     w.close().unwrap();
 }
 
-/// Take the rows with this text out, as a rule does that no longer gives them.
+/// Take the rows with this text out, as a run does whose rules no longer give them.
 fn without(out: &Path, text: &str) {
     edit(out, |b| {
         let keep: BooleanArray = col::<StringArray>(&b, "text").iter().map(|t| Some(t != Some(text))).collect();
         arrow::compute::filter_record_batch(&b, &keep).unwrap()
     });
+    manifest::build(out);
 }
 
 const P: &str = ".claude/projects/-w";
@@ -280,9 +286,108 @@ fn old_codex_results_come_along_as_the_text_they_are_today() {
     ]);
 }
 
+/// A release before v26.12.23 left the session of a row empty when no line before it named one (#147).
+fn without_a_session(out: &Path) {
+    edit(out, |b| {
+        let none = StringArray::from(vec![""; b.num_rows()]);
+        put(b, "sid", none)
+    });
+}
+
+/// (text, session, how many copies) of each row, and (session, rows) of the session table.
+fn whose(out: &Path) -> (Vec<String>, Vec<String>) {
+    let mut v: Vec<String> = columns(&out.join("2026-12.parquet"), &["text", "sid", "sources"]).flat_map(|b| {
+        let n = col::<ListArray>(&b, "sources").clone();
+        (0..b.num_rows()).map(|i| format!("{} {} {}", text(&b, "text", i), text(&b, "sid", i).get(7..8).unwrap_or("-"), n.value(i).len())).collect::<Vec<_>>()
+    }).collect();
+    let mut s: Vec<String> = table(out).flat_map(|b| {
+        (0..b.num_rows()).map(|i| format!("{} {}", text(&b, "sid", i).get(7..8).unwrap_or("-"), col::<Int64Array>(&b, "n_rows").value(i))).collect::<Vec<_>>()
+    }).collect();
+    v.sort();
+    s.sort();
+    (v, s)
+}
+
+#[test]
+fn a_row_without_a_session_is_of_the_one_its_file_is_named_for() {
+    let h = Home::new("nosid");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    // a line that names no session, and nothing before it does; the mirror has it with other bytes
+    let bare = |n: u32, t: &str| line(n, 1, t).replace(&format!(r#""sessionId":"{}","#, uuid(n)), "");
+    let mirrored = |s: String| s.replace(r#""type":"user","#, r#""type":"user","n":1,"#);
+    h.write(&f(1), &[bare(1, "asked")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    without_a_session(&old);
+    h.write(&format!("mirror/{}", f(1)), &[mirrored(bare(1, "asked"))]);
+    h.index("old", "t@x", &[], &[]);
+    assert_eq!(whose(&old), (vec!["asked 1 2".to_string()], vec!["1 1".to_string()]), "one message, and it says whose it is");
+
+    // an older index with both copies in one row: the one it was read from is deleted, the fresh index has the other
+    without_a_session(&old);
+    fs::remove_file(h.path(&f(1))).unwrap();
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap().gone, 0);
+    assert_eq!(whose(&new).0, ["asked 1 1"]);
+
+    // the same words at the same time in two sessions were one row: it goes to the first of them, and the other has its own
+    h.write(&f(2), &[bare(2, "same").replace("T02", "T03")]);
+    h.write(&f(3), &[mirrored(bare(3, "same"))]);
+    let old = h.index("old2", "t@x", &[], &["/mirror"]);
+    assert_eq!(whose(&old).0, ["same 2 1", "same 3 1"]);
+    edit(&old, |b| {
+        let mut both = ListBuilder::new(StringBuilder::new());
+        for n in [2, 3] {
+            both.values().append_value(format!("t@x:{}:1", h.path(&f(n)).display()));
+        }
+        both.append(true);
+        let cols = b.schema().fields().iter().zip(b.columns()).map(|(f, c)| if f.name() == "sources" { Arc::new(both.finish_cloned()) } else { c.slice(0, 1) }).collect();
+        RecordBatch::try_new(b.schema(), cols).unwrap()
+    });
+    without_a_session(&old);
+    fs::remove_file(h.path(&f(2))).unwrap();
+    let new = h.index("new2", "t@x", &[], &["/mirror"]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
+    assert_eq!(whose(&new), (vec!["same 2 1".into(), "same 3 1".into()], vec!["2 1".into(), "3 1".into()]));
+}
+
+/// The files a row came from are read with the row's own machine name, whatever they look like: an index of a relative --root
+/// has paths without a slash before them.
+#[test]
+fn rows_of_relative_paths_keep_their_files() {
+    let h = Home::new("relative");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "goes")]);
+    h.write(&f(2), &[line(2, 1, "stays")]);
+    let old = h.index("old", "old@name", &[], &[]);
+    let root = format!("{}/", h.path("").display()).replace("//", "/");
+    let relative = |out: &Path| edit(out, |b| {
+        let (mut from, copies) = (ListBuilder::new(StringBuilder::new()), parse::merge::Copies::new(&b));
+        for i in 0..b.num_rows() {
+            copies.at(i).for_each(|(p, l)| from.values().append_value(format!("old@name:{}:{l}", p.strip_prefix(&root).unwrap_or(p))));
+            from.append(true);
+        }
+        let from: ArrayRef = Arc::new(from.finish());
+        RecordBatch::try_new(b.schema(), b.schema().fields().iter().zip(b.columns()).map(|(f, c)| if f.name() == "sources" { from.clone() } else { c.clone() }).collect()).unwrap()
+    });
+    relative(&old);
+    let copies = |out: &Path| h.rows(out).into_iter().map(|r| r.replace(&root, "")).collect::<Vec<_>>();
+    assert_eq!(copies(&old), [format!("claude goes old@name:{}:1", f(1)), format!("claude stays old@name:{}:1", f(2))]);
+    // a run that writes the month again under the name of today
+    h.write(&f(3), &[line(3, 1, "new")]);
+    h.index("old", "old@name", &[], &[]);
+    assert_eq!(copies(&old).len(), 3);
+    assert!(copies(&old).iter().all(|r| r.contains("old@name:")), "{:?}", copies(&old));
+    // and carry, where nothing else knows of the file
+    relative(&old);
+    fs::remove_file(h.path(&f(1))).unwrap();
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap().gone, 1);
+    assert!(copies(&new).contains(&format!("claude goes t@x:{}:1", f(1))), "{:?}", copies(&new));
+}
+
 /// meta/sessions.parquet: session, files on disk, title and project of each.
 fn sessions(out: &Path) -> Vec<String> {
-    let mut v: Vec<String> = columns(&out.join("meta/sessions.parquet"), &["sid", "copies", "title", "proj"]).flat_map(|b| {
+    let mut v: Vec<String> = table(out).flat_map(|b| {
         (0..b.num_rows()).map(|i| {
             let n = col::<Int64Array>(&b, "copies").value(i);
             format!("{} {n} {} {}", &text(&b, "sid", i)[7..8], text(&b, "title", i), text(&b, "proj", i))

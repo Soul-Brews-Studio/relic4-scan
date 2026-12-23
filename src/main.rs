@@ -107,14 +107,14 @@ enum Cmd {
         #[arg(long)]
         no_hub: bool,
     },
-    /// Closed months and their seals (read-only files with the time, rows and key hash they were sealed at); --verify checks each again
+    /// The months and their seals (a closed month is made read-only; its seal has the time, the rows, and a hash of their keys and of the file); --verify checks each again
     Seals {
         #[arg(long, default_value = DEFAULT_OUT)]
         out: String,
         /// the --kind the run used: picks ~/.relic-scan/<kind> when --out is not given
         #[arg(long)]
         kind: Vec<String>,
-        /// read every sealed month again and compare it with its seal; writes nothing, exit code 1 when one differs or is gone
+        /// read every month again and compare it with its seal; writes nothing, exit code 1 when one changed, cannot be read or is gone
         #[arg(long)]
         verify: bool,
     },
@@ -404,6 +404,7 @@ fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
         eprintln!("{} {} {} · {} files read · {} GB · ledger: {} copies, {} resumed, {} past changed", ui::bold(&format!("#{i}")), when(e),
                   e["job"].as_str().unwrap_or(""), num(u(e, "files")), gb(u(e, "bytes")), num(u(e, "copies")), num(u(e, "resumed")),
                   num(u(e, "past_changed")));
+        lost(e).iter().for_each(|l| println!("{l}"));
         for c in e["diff"].as_array().into_iter().flatten() {
             let (st, p, size, from) = (c[0].as_str().unwrap_or(""), c[1].as_str().unwrap_or(""), c[2].as_u64().unwrap_or(0), c[3].as_u64().unwrap_or(0));
             let what = match st {
@@ -428,8 +429,15 @@ fn log_cmd(out: &std::path::Path, n: usize, diff: Option<u64>) {
                  e["job"].as_str().unwrap_or(""), num(u(e, "new")), num(u(e, "grown")), num(u(e, "rewritten")), num(u(e, "gone")),
                  num(u(e, "unchanged")), num(u(e, "copies")), num(u(e, "resumed")), num(u(e, "past_changed")), human(u(e, "bytes")),
                  e["secs"].as_f64().unwrap_or(0.0), e["range"].as_str().unwrap_or(""));
+        lost(e).iter().for_each(|l| println!("       {l}"));
     }
     eprintln!("{}", ui::dim("relic-scan log --diff N lists the files of entry N"));
+}
+
+/// The months that had lost rows when a run began, one line each.
+fn lost(e: &serde_json::Value) -> Vec<String> {
+    let all: Vec<relic_scan::manifest::Lost> = serde_json::from_value(e["months_lost"].clone()).unwrap_or_default();
+    all.iter().map(|l| ui::pink(&l.to_string())).collect()
 }
 
 fn human(b: u64) -> String {
@@ -443,30 +451,55 @@ fn agent_or_exit(out: &str, asked: Option<String>) -> String {
     })
 }
 
-/// `relic-scan seals`: the closed months with their seals. With --verify each is read again and compared with its seal as the
-/// last run recorded it, and nothing is written.
+/// `relic-scan seals`: the months with their seals, as the last run left them. With --verify each is read again and compared with
+/// its entry. Nothing is written: a new seal for a month that is not as it was would hide it.
 fn seals_cmd(out: &std::path::Path, check: bool) {
-    use relic_scan::manifest::{build, verify, Now};
-    let months: Vec<_> = if check { verify(out).into_iter().map(|(e, now)| (e, Some(now))).collect() } else { build(out).into_iter().map(|e| (e, None)).collect() };
+    use relic_scan::manifest::{list, verify, Entry, Now};
+    fn or_exit<T>(r: Result<T, String>) -> T {
+        r.unwrap_or_else(|e| {
+            eprintln!("seals: {e}");
+            std::process::exit(1)
+        })
+    }
+    let mut months: Vec<(Entry, Option<Now>)> = if check {
+        let mut all = or_exit(verify(out));
+        // a run writes a month before it renews its seal: what is not right is looked at once more when no run is at work
+        if all.iter().any(|x| x.1.is_bad()) && let Some(_no_run) = relic_scan::lock_after_a_run(out) {
+            all = or_exit(verify(out));
+        }
+        all.into_iter().map(|(e, now)| (e, Some(now))).collect()
+    } else {
+        or_exit(list(out)).into_iter().map(|e| (e, None)).collect()
+    };
     if months.is_empty() {
-        eprintln!("seals: {} has {}", out.display(), if check { "no seals (no meta/months.json): `relic-scan run` makes them" } else { "no months" });
+        eprintln!("seals: {} has no seals (no meta/months.json): `relic-scan run` makes them", out.display());
         std::process::exit(1);
     }
+    months.sort_by(|a, b| a.0.month.cmp(&b.0.month));
     println!("{:<9} {:>10}  {:<20} {:>8}  status", "month", "rows", "sealed at", "resealed");
     for (e, now) in &months {
+        let open = e.sealed_at.is_empty();
         let status = match now {
-            _ if e.sealed_at.is_empty() => "open".to_string(),
-            None | Some(Now::Open) => "sealed".to_string(),
+            None | Some(Now::Open) => if open { "open".to_string() } else { "sealed".to_string() },
             Some(Now::Matches) => "sealed, matches".to_string(),
-            Some(Now::Changed(n)) => format!("CHANGED since the seal: {} rows now", num(*n)),
+            Some(Now::Rows) => "sealed, its rows match (an older seal: it does not cover their text)".to_string(),
+            Some(Now::Changed(n)) => format!("CHANGED since the seal: {} now", relic_scan::manifest::rows(*n)),
+            Some(Now::Text) => "CHANGED since the seal: the same rows by their keys, in another file (their text may differ)".to_string(),
             Some(Now::Damaged(why)) => format!("DAMAGED, cannot be read: {why}"),
             Some(Now::Gone) => "GONE: the file is not there".to_string(),
         };
-        println!("{:<9} {:>10}  {:<20} {:>8}  {}", e.month, e.rows, if e.sealed_at.is_empty() { "-" } else { &e.sealed_at }, e.resealed, status);
+        println!("{:<9} {:>10}  {:<20} {:>8}  {}", e.month, e.rows, if open { "-" } else { &e.sealed_at }, e.resealed, status);
     }
-    let bad = months.iter().filter(|x| !matches!(x.1, None | Some(Now::Open | Now::Matches))).count();
+    let count = |f: &dyn Fn(&Now) -> bool| months.iter().filter(|x| x.1.as_ref().is_some_and(f)).count();
+    let (bad, damaged) = (count(&Now::is_bad), count(&|n| matches!(n, Now::Damaged(_))));
     if bad > 0 {
-        eprintln!("seals: {bad} sealed {} not as sealed. The next run records them as they are now and forgets the old seals", if bad == 1 { "month is" } else { "months are" });
+        eprintln!("seals: {bad} {} not as the last run left {}. Put the right file back if you have it", if bad == 1 { "month is" } else { "months are" }, if bad == 1 { "it" } else { "them" });
+        if damaged < bad {
+            eprintln!("seals: the next run takes a CHANGED month as it is now and seals it anew, and forgets one that is GONE; it says how many rows are missing");
+        }
+        if damaged > 0 {
+            eprintln!("seals: a run that has to read a DAMAGED month stops, until its file is put back or moved away");
+        }
         std::process::exit(1);
     }
 }

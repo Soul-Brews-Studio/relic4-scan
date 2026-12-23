@@ -5,12 +5,11 @@
 //! text decoded. Rows come out in the month file's own order (time, then stream). A subagent's lines carry its
 //! parent's session id, so a main session's export holds its subagents' rows too.
 
-use std::fs;
 use std::path::Path;
 
 use arrow::array::{Array, BooleanArray, RecordBatch, StringArray};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter};
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter};
 use serde_json::json;
 
 const COLS: [&str; 9] = ["s", "role", "type", "ts_th", "text", "kind", "name", "body", "err"];
@@ -37,8 +36,10 @@ pub fn session(out: &Path, sid: &str, months: &[String]) -> Result<Vec<Row>, Str
     let mut rows = vec![];
     for m in months.iter().filter(|m| month_ok(m)) {
         let p = out.join(format!("{m}.parquet"));
-        let Ok(f) = fs::File::open(&p) else { continue };
-        let b = ParquetRecordBatchReaderBuilder::try_new(f).map_err(|e| format!("{}: {e}", p.display()))?;
+        if !p.is_file() {
+            continue;
+        }
+        let b = crate::parse::merge::open_month(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let leaves: Vec<String> = b.parquet_schema().columns().iter().map(|c| c.path().string()).collect();
         let at = |n: &str| leaves.iter().position(|l| l == n);
         let Some(sid_at) = at("sid") else { continue };

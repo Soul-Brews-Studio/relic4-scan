@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, BooleanBuilder, Int64Array, Int64Builder, ListBuilder, RecordBatch,
+use arrow::array::{Array, ArrayRef, BooleanArray, BooleanBuilder, Int64Array, Int64Builder, ListArray, ListBuilder, RecordBatch,
                    StringArray, StringBuilder};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::reader::FileReader;
@@ -236,6 +236,11 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let mut unknown = Drift::default();
     // Codex: the rows of a response wait for its token line (codex.rs)
     let codex = eng == "codex";
+    // a fork begins with its own first line and then its parent's: without its own, or as a copy of the parent that goes on,
+    // it is still the session of its name
+    if codex && !named.is_empty() {
+        session = named.to_string();
+    }
     let mut held = codex::Held::default();
     if codex && ctx.offset > 0 && !path.ends_with(".zst")
         && let Some((head, buf, h)) = codex::look_back(path, ctx.offset) {

@@ -9,8 +9,8 @@
 //!   unread  it is there, but OUT has not read it: newer than its last run, or not of its files, kinds or days (--exclude,
 //!           --kind, --month …)                                        -> left out: the next run reads it, or none is to
 //! OLD is only read. Its rows are first given the shape of today where a row says enough for that (`today`): the agent, which
-//! asks only the path, and the text of a Codex tool result that was stored as JSON, images included (#155). All else is as OLD
-//! read it.
+//! asks only the path, a session that its line does not name but its file does (#147), and the text of a Codex tool result that
+//! was stored as JSON, images included (#155). All else is as OLD read it.
 //! What OLD knows of the files that are gone, and of what a rewritten one said before, goes into OUT's _gone.tsv, and the
 //! tables are made again, also when no row is missing: so every session with rows has its row in meta/sessions.parquet (#146).
 
@@ -22,12 +22,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use arrow::array::{Array, ArrayRef, Int64Array, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
+use arrow::array::{Array, ArrayRef, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder};
 use arrow::datatypes::Schema;
 use arrow::ipc::writer::FileWriter;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
+use parquet::arrow::arrow_reader::RowSelection;
 
+use crate::parse::merge::{month_reader, unreadable};
 use crate::{engine, ledger, manifest, map, meta, num, parse, range, scan, scanlog, state};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -59,22 +60,18 @@ enum Look {
     Holds(HashSet<i64>, HashSet<i64>),
 }
 
-fn open(p: &Path) -> ParquetRecordBatchReaderBuilder<fs::File> {
-    let f = fs::File::open(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    ParquetRecordBatchReaderBuilder::try_new(f).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
 fn columns(p: &Path, names: &[&str]) -> impl Iterator<Item = RecordBatch> {
-    let b = open(p);
+    let b = month_reader(p);
     let mask = ProjectionMask::columns(b.parquet_schema(), names.iter().copied());
-    b.with_projection(mask).build().unwrap().map(|b| b.unwrap())
+    b.with_projection(mask).build().unwrap().map(move |b| b.unwrap_or_else(|e| unreadable(p, &e)))
 }
 
 /// These rows of a month file, whole; few at a time, because one row can hold several MB.
 fn pick(p: &Path, rows: impl Iterator<Item = usize>) -> impl Iterator<Item = RecordBatch> {
-    let b = open(p);
+    let b = month_reader(p);
     let total = b.metadata().file_metadata().num_rows() as usize;
-    b.with_batch_size(128).with_row_selection(RowSelection::from_consecutive_ranges(rows.map(|r| r..r + 1), total)).build().unwrap().map(|b| b.unwrap())
+    let rows = RowSelection::from_consecutive_ranges(rows.map(|r| r..r + 1), total);
+    b.with_batch_size(128).with_row_selection(rows).build().unwrap().map(move |b| b.unwrap_or_else(|e| unreadable(p, &e)))
 }
 
 fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> &'a T {
@@ -91,18 +88,11 @@ fn text<'a>(b: &'a RecordBatch, name: &str, i: usize) -> &'a str {
     if c.is_null(i) { "" } else { c.value(i) }
 }
 
-/// The session and time of row i: two rows that say the same are of one session and one time.
-fn when(b: &RecordBatch, i: usize) -> u64 {
+/// A session and a time: two rows that say the same are of one session and one time.
+fn when(sid: &str, ts: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    (text(b, "sid", i), text(b, "ts", i)).hash(&mut h);
+    (sid, ts).hash(&mut h);
     h.finish()
-}
-
-/// The copies of row i, as (path, line): `sources` holds agent:path:line, and a path begins with a slash.
-fn sources(b: &RecordBatch, i: usize) -> Vec<(String, String)> {
-    let all = col::<ListArray>(b, "sources").value(i);
-    let all = all.as_any().downcast_ref::<StringArray>().unwrap();
-    all.iter().flatten().filter_map(|s| s[s.find(":/")? + 1..].rsplit_once(':').map(|(p, l)| (p.to_string(), l.to_string()))).collect()
 }
 
 /// The kinds OUT was indexed with; none when a run of it read every kind.
@@ -136,13 +126,20 @@ fn look(path: &str, want: &HashSet<i64>, end: Option<u64>) -> Look {
 
 /// Rows of OLD as a run of today would give them, under OUT's own name.
 fn today(b: &RecordBatch, agent: &str) -> RecordBatch {
-    let mut from = ListBuilder::new(StringBuilder::new());
-    let (mut engines, mut bodies, mut reds) = (vec![], vec![], vec![]);
+    let (mut from, mut names) = (ListBuilder::new(StringBuilder::new()), ListBuilder::new(StringBuilder::new()));
+    let (mut engines, mut sids, mut bodies, mut reds) = (vec![], vec![], vec![], vec![]);
+    let copies = parse::merge::Copies::new(b);
     for i in 0..b.num_rows() {
-        let files = sources(b, i);
-        files.iter().for_each(|(p, l)| from.values().append_value(format!("{agent}:{p}:{l}")));
+        let file = copies.at(i).map(|c| c.0).min();
+        engines.push(file.map_or(text(b, "engine", i), |p| engine::engine_of(p)));
+        let had = text(b, "sid", i);
+        sids.push(engine::session_or_named(had, file.unwrap_or("")));
+        // without a session, one row stood for the same words in the files of several; each has its own today
+        let its = |p: &str| !had.is_empty() || engine::session_in_name(p) == sids[i];
+        copies.at(i).filter(|c| its(c.0)).for_each(|(p, l)| from.values().append_value(format!("{agent}:{p}:{l}")));
         from.append(true);
-        engines.push(files.iter().min().map_or(text(b, "engine", i), |(p, _)| engine::engine_of(p)));
+        names.values().append_value(agent);
+        names.append(true);
         let (body, mut red) = (col::<StringArray>(b, "body"), Cow::Borrowed(text(b, "red", i)));
         let mut body = (!body.is_null(i)).then(|| Cow::Borrowed(body.value(i)));
         if engines[i] == "codex" && text(b, "kind", i) == "result" && let Some(t) = body.as_deref().and_then(engine::text_of_blocks) {
@@ -154,17 +151,19 @@ fn today(b: &RecordBatch, agent: &str) -> RecordBatch {
         bodies.push(body);
         reds.push((!red.is_empty()).then_some(red));
     }
-    // `sources` is written anew, as arrow-rs names the inside of a list; pyarrow and DuckDB name it otherwise (#143)
-    let from = from.finish();
+    // the lists are written anew, as arrow-rs names the inside of one; pyarrow and DuckDB name it otherwise (#143)
+    let (from, names) = (from.finish(), names.finish());
     let schema = Arc::new(Schema::new(b.schema().fields().iter().map(|f| {
-        if f.name() == "sources" { Arc::new(f.as_ref().clone().with_data_type(from.data_type().clone())) } else { f.clone() }
+        if matches!(f.name().as_str(), "sources" | "machines") { Arc::new(f.as_ref().clone().with_data_type(from.data_type().clone())) } else { f.clone() }
     }).collect::<Vec<_>>()));
-    let from: ArrayRef = Arc::new(from);
+    let (from, names): (ArrayRef, ArrayRef) = (Arc::new(from), Arc::new(names));
     let cols = schema.fields().iter().zip(b.columns()).map(|(f, c)| match f.name().as_str() {
         "engine" => Arc::new(StringArray::from_iter_values(&engines)),
+        "sid" => Arc::new(StringArray::from_iter_values(&sids)),
         "body" => Arc::new(StringArray::from_iter(&bodies)),
         "red" => Arc::new(StringArray::from_iter(&reds)),
         "sources" => from.clone(),
+        "machines" => names.clone(),
         _ => c.clone(),
     }).collect();
     RecordBatch::try_new(schema, cols).unwrap()
@@ -194,6 +193,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     if st.is_empty() {
         return Err(format!("no {0}/_state.tsv (run `relic-scan run --out {0}` first)", out.display()));
     }
+    // a row that OUT lost with a month's file would pass for one that today's rules do not give
+    if let Some(l) = manifest::check(out)?.first() {
+        return Err(format!("{}: {l}. Make a new index and carry this one into it, and what else you have of it", out.display()));
+    }
+    for l in manifest::check(old)? {
+        eprintln!("carry: {}: {l}. What no transcript on disk gives any more cannot be carried over", old.display());
+    }
     let (kinds, days) = (kinds(out), range::Range::read(out));
     let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
     let mut r = Carried::default();
@@ -206,7 +212,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         if ours.contains(*name) {
             for b in columns(&out.join(&file), &["s", "h", "idx", "sid", "ts"]) {
                 has.extend((0..b.num_rows()).map(|i| key(&b, i)));
-                times.extend((0..b.num_rows()).map(|i| when(&b, i)));
+                times.extend((0..b.num_rows()).map(|i| when(text(&b, "sid", i), text(&b, "ts", i))));
                 known.extend(col::<StringArray>(&b, "sid").iter().flatten().map(str::to_string));
             }
         }
@@ -214,20 +220,23 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
             continue;
         }
         let (first, mut at) = (lost.len(), 0);
-        for b in columns(&old.join(&file), &["s", "h", "idx", "sid", "ts", "ts_th", "sources"]) {
+        for b in columns(&old.join(&file), &["s", "h", "idx", "sid", "ts", "ts_th", "sources", "machines"]) {
+            let copies = parse::merge::Copies::new(&b);
             for i in (0..b.num_rows()).filter(|&i| !has.contains(&key(&b, i))) {
-                let from: Vec<String> = sources(&b, i).into_iter().map(|x| x.0).collect();
+                let from: Vec<&str> = copies.at(i).map(|c| c.0).collect();
                 if days.as_ref().is_some_and(|d| !d.keeps(text(&b, "ts_th", i)))
                     || !kinds.is_empty() && !from.iter().any(|p| kinds.iter().any(|k| k == kind(p))) {
                     r.unread += 1;
                     continue;
                 }
                 let h = col::<Int64Array>(&b, "h").value(i);
-                let files = from.into_iter().map(|p| {
+                let sid = engine::session_or_named(text(&b, "sid", i), from.iter().min().unwrap_or(&""));
+                let when = when(sid, text(&b, "ts", i));
+                let files = from.iter().map(|p| {
                     let n = files.len();
-                    *files.entry(p).or_insert(n)
+                    *files.entry(p.to_string()).or_insert(n)
                 }).collect();
-                lost.push(Lost { month: m, row: at + i, h, sid: text(&b, "sid", i).into(), when: when(&b, i), files });
+                lost.push(Lost { month: m, row: at + i, h, sid: sid.into(), when, files });
             }
             at += b.num_rows();
         }

@@ -37,8 +37,8 @@ pub struct Report {
     pub bad_lines: u64,
     /// lines read whose record type the parser does not know, as "<agent> <type>" (drift.rs)
     pub unknown_types: std::collections::BTreeMap<String, u64>,
-    /// sealed months whose file was there at the last run and is not any more
-    pub months_gone: Vec<String>,
+    /// months whose file is gone, or was replaced by one with fewer rows, since the last run
+    pub months_lost: Vec<crate::manifest::Lost>,
 }
 
 
@@ -119,6 +119,11 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let agent = agent_for(outp, agent).unwrap_or_else(|e| fail(e));
     if !given && agent != default_agent() {
         eprintln!("run: the rows of this index are of {agent}, as this machine was called when it was made; new rows are too");
+    }
+    let months_lost = crate::manifest::check(outp).unwrap_or_else(|e| fail(e));
+    for l in &months_lost {
+        eprintln!("run: {l}. A run reads a transcript again only when it changed, so they do not come back by themselves: put the file \
+                   back from a copy, or make a new index and `relic-scan carry` this one into it (AGENTS.md)");
     }
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
@@ -310,7 +315,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let report = Report {
         dry_run, new, grown, rewritten, unchanged, gone: gone as u64, before_range: early, files: jobs.len() as u64, bytes,
-        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed,
+        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed, months_lost,
         scan_secs: t_scan, ..Default::default()
     };
     let range_label = range.as_ref().map(|g| g.label.clone());
@@ -412,12 +417,6 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let m = meta::build(outp, &agent, &st, threads);
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
-    let lost = crate::manifest::missing(outp);
-    for e in &lost {
-        eprintln!("run: the file of the sealed month {} is gone, {} rows with it. A run reads a file again only when it changed, so they do \
-                   not come back by themselves: make a new index, then `relic-scan carry` this one into it (AGENTS.md)", e.month, num(e.rows));
-    }
-    let report = Report { months_gone: lost.into_iter().map(|e| e.month).collect(), ..report };
     crate::manifest::build(outp);
     map::build(outp, &agent);
     let t_map = t2.elapsed().as_secs_f64();
@@ -559,10 +558,44 @@ mod tests {
         say("2026-08-02", "five");
         assert_eq!(run(&out, None), (5, vec![t(), t()]));
 
+        // a month from before all others, written while the machine had another name: the index is still what most months say,
+        // and does not refuse the name it was made with
+        let (june, july) = ("2026-06.parquet", "2026-07.parquet");
+        std::fs::copy(other.join(august), out.join(june)).unwrap();
+        assert_eq!(agent_for(&out, None).as_deref(), Ok("t@x"));
+        assert_eq!(agent_for(&out, Some("t@y".into())).as_deref(), Ok("t@y"));
+        std::fs::remove_file(out.join(june)).unwrap();
+        // a month without names, as another tool may write one, says nothing
+        let b = parse::merge::month_reader(&out.join(july)).build().unwrap().next().unwrap().unwrap();
+        let bare = b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "machines").collect::<Vec<_>>()).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(std::fs::File::create(d.join(july)).unwrap(), bare.schema(), None).unwrap();
+        w.write(&bare).unwrap();
+        w.close().unwrap();
+        assert_eq!(agent_for(&d, None), Ok(default_agent()));
+        std::fs::remove_file(d.join(july)).unwrap();
+
         assert_eq!(agent_for(&out, Some("t@x".into())).as_deref(), Ok("t@x"));
         assert!(agent_for(&out, Some("t@y".into())).is_err(), "two machines in one index");
         assert_eq!(agent_for(&d, Some("t@y".into())).as_deref(), Ok("t@y"), "a new one takes the name it is given");
         assert_eq!(agent_for(&d, None), Ok(default_agent()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The rows, the state and the ledger name their files whole, from whatever folder the run was started.
+    #[test]
+    fn a_relative_root_is_made_whole() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-relative-root", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let out = d.join("out");
+        std::fs::create_dir_all(d.join("root/.claude/projects/-w")).unwrap();
+        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-07-01T00:00:00.000Z","message":{"role":"user","content":"hello"}}"#;
+        std::fs::write(d.join("root/.claude/projects/-w/0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl"), format!("{line}\n")).unwrap();
+        let up: String = std::env::current_dir().unwrap().components().skip(1).map(|_| "../").collect();
+        let root = std::path::PathBuf::from(format!("{up}{}", d.join("root").display().to_string().trim_start_matches('/')));
+        assert!(root.is_relative() && root.is_dir());
+        run_inner(args(&root, &out, false), None, false);
+        assert!(state::load(&out).keys().all(|p| p.starts_with('/')) && state::load(&out).len() == 1);
+        assert!(parse::tests::names(&out.join("2026-07.parquet")) == ["t@x"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

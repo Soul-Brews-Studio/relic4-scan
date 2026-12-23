@@ -48,7 +48,7 @@ Paths are relative to `~/.relic-scan`. Month files hold the rows; `meta/` holds 
 | `YYYY-MM.parquet` | message, thinking block, tool call or result | `sid`, `engine`, `ts`, `ts_th` (Bangkok), `role` (user, assistant, thinking), `kind` (call, result), `name` (tool), `text`, `body`, `err`, `sources`, `model`, `msg_id`, `out_tokens`, `in_tokens`, `cache_read`, `cache_write` |
 | `meta/sessions.parquet` | session | `sid`, `parent_sid`, `tier` (main, subagent, workflow-agent), `cat` (repo), `proj`, `first_ts`, `last_ts`, `last_ms`, `n_rows`, `user_text`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`, `tool_errors`, `cwd` (where the session began), `title` (its newest `custom-title`), `branch`, `version` (the agent's own, on its newest line that names one; NULL where none does), `via`, `chat`, `from_user` (the channel plugin, room and sender of the session's first channel message, e.g. `plugin:discord:discord`), `models` (the models that answered, most answers first) and `model_msgs` (their answer counts), `in_tokens`, `out_tokens`, `cache_read_tokens`, `cache_write_tokens` (summed over the session's API responses, each once; 0 where the transcript records none), `copies` (transcripts of it on disk; 0 when they were deleted) |
 | `meta/files.parquet`, `meta/jsonl.parquet` | transcript file | path, home, size, verdict |
-| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only; `relic-scan seals --verify` reads each sealed month again and checks it) |
+| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only), `file_hash` (of a sealed month: blake2b-16 of the file as the last run left it, so other text under the same keys shows too). `relic-scan seals --verify` reads each month again and checks it |
 | `meta/vaults.json`, `meta/vaults/<id>.json` | ψ vault, and its notes | plain JSON: id (a number made from the vault's path, so it stays the same), name, path, kind, notes, sections; notes as `[path, section, title, bytes, mtime_ms]` |
 
 **Start here: count everything once, by what it is.** The total is the number the app shows on Smart Scan; report a
@@ -108,7 +108,9 @@ tokens until their file is read again from its start; the same goes for the rows
 Before #146 a session left `meta/sessions.parquet` when its file was deleted. The first run after that brings it back, without
 cwd, title, branch and version if the file was deleted earlier. Until v26.12.23-alpha.954 a file that another one took the place of
 (a restore, `rsync`) lost those four as well, and new rows of a Codex turn that was under way then have no `model`; and a rollout
-that grew right before Codex archived it lacks its last messages. A run
+that grew right before Codex archived it lacks its last messages. Until then a Codex rollout without its first line had rows with
+an empty `sid`, or its parent's if it was a fork. An empty one gets the id in the file's name when its month is written again, and in
+`carry`; the parent's goes only when the file is read again from its start. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
 files that are gone, with what a rewritten file no longer says of its session, and leaves out what is still on disk (`--dry-run`
@@ -173,8 +175,9 @@ never a key). The server, not the page, makes the S3 requests (`GET /api/s3`, `P
 mode 600; a file others can read is refused), which is what an app started from Finder uses.
 
 Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-manifest.json`. Each object stores its sha256 in
-`x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store (it was sealed
-again after a late row) is refused unless `--overwrite`; both lists then keep what the store has for that month. Plain http is allowed only to this machine or the tailnet
+`x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store is refused unless `--overwrite`; both lists then keep what the store has for that month.
+It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another
+copy of a transcript, or a newer version packs the rows otherwise. Plain http is allowed only to this machine or the tailnet
 (`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store.
 
 ## The ledger: what has been read, from anywhere
