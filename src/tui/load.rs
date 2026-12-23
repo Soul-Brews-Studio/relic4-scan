@@ -91,10 +91,7 @@ impl App {
     }
 
     pub(super) fn tilde(&self, p: &str) -> String {
-        match p.strip_prefix(&self.home) {
-            Some(r) if !self.home.is_empty() => format!("~{r}"),
-            _ => p.to_string(),
-        }
+        crate::tilde_of(&self.home, p)
     }
 
     pub(super) fn words(&self) -> Vec<String> {

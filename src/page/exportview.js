@@ -34,7 +34,7 @@ function dashExport() {
       <div class="msg" id="xm${i}" role="status"></div></div>`).join("")}</div></div>
     ${s3Card()}
     <div class="card"><h3>Month files <span class="muted" style="font-weight:400;font-size:13px">one Parquet file per Bangkok month · click a month to show it in Finder</span></h3>
-      <div class="xact">${SERVED ? `<button class="ghost" data-reveal="out">Open the index folder</button><button class="ghost" id="xmetaf">Open the meta folder</button>` : ""}</div>
+      <div class="xact">${SERVED ? `<button class="ghost" data-reveal="out">Open the index folder</button><button class="ghost" data-reveal="meta">Open the meta folder</button>` : ""}</div>
       <div id="xmonths"><div class="muted">${SERVED ? "loading…" : "Needs the server: open the page through relic-scan serve or the app."}</div></div></div>`;
 }
 const XSETS = [];
@@ -47,7 +47,6 @@ function exportLoad() {
       try { $("xm" + i).textContent = await xsave(await XSETS[i], b.dataset.f); } catch (e) { $("xm" + i).textContent = "Not saved: " + e; }
     };
   });
-  if ($("xmetaf")) $("xmetaf").onclick = () => kReveal("what=meta");
   if (!SERVED) return;
   s3Load();
   fetch("/api/months").then(r => r.json()).then(j => {
@@ -58,6 +57,6 @@ function exportLoad() {
           <span class="m"><b>${m.month}</b> ${mname(m.month)}</span><span class="bar"><i style="width:${(100 * m.bytes / top).toFixed(1)}%"></i></span>
           <span class="z">${human(m.bytes)}</span><span class="t muted">written ${bkk(m.modified_ms / 1000).slice(0, 10)}</span></button>`).join("")
       : `<div class="note">No month files yet: press Index now.</div>`;
-    for (const b of $("xmonths").querySelectorAll(".xmonth")) b.onclick = () => kReveal("what=month&m=" + b.dataset.m).then(ok => { b.querySelector(".t").textContent = ok ? "shown in Finder" : "could not open"; });
+    for (const b of $("xmonths").querySelectorAll(".xmonth")) b.onclick = () => kShow(b.querySelector(".t"), "what=month&m=" + b.dataset.m);
   }).catch(() => { $("xmonths").innerHTML = `<div class="note">Could not list the month files.</div>`; });
 }

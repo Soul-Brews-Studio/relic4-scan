@@ -103,7 +103,7 @@ function nearest(x, y) {
 // ---------- panel ----------
 let countMatched = N;
 function bars(items, total, onclick) {
-  return items.map(([label, n, extra]) => `<div class="row" data-q="${esc(onclick(label))}"><span>${esc(label)}</span><span class="n">${extra ?? fmt(n)}</span></div>
+  return items.map(([label, n, extra, value = label]) => `<div class="row" data-q="${esc(onclick(value))}"><span>${esc(label)}</span><span class="n">${extra ?? fmt(n)}</span></div>
     <div class="bar"><i style="width:${Math.max(1, 100 * n / total)}%"></i></div>`).join("");
 }
 // one bar per type, its share of all rows (errors: share of results)
@@ -131,7 +131,7 @@ function summary() {
   if (sel >= 0) return detail(sel);
   const topCats = [...byCat.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18);
   const topHomes = [...byHome.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16)
-    .map(([h, c]) => { const x = D.homes[h]; return [x.path.replace(/^\/Users\/[^/]+/, "~"), c, `${fmt(c)} · ${(x.bytes / 1e9).toFixed(2)} GB · ${x.origin}`]; });
+    .map(([h, c]) => { const x = D.homes[h]; return [tilde(x.path), c, `${fmt(c)} · ${(x.bytes / 1e9).toFixed(2)} GB · ${x.origin}`, x.path]; });
   $("panel").innerHTML = `
     <h2>${active ? "query result" : "all sessions"} · ${esc(D.agent)}</h2>
     <div class="kv">
@@ -144,7 +144,7 @@ function summary() {
     </div>
     <h2>rows by type</h2>${typeBars(ty, rows)}
     <h2>repos</h2>${bars(topCats, topCats[0]?.[1] || 1, l => `repo:${l}`)}
-    <h2>jsonl homes (sessions · size · origin)</h2>${bars(topHomes, topHomes[0]?.[1] || 1, l => `home:${l.replace(/^~/, "")}`)}
+    <h2>jsonl homes (sessions · size · origin)</h2>${bars(topHomes, topHomes[0]?.[1] || 1, l => `home:${l}`)}
     <h2>query</h2>
     <div class="help">words match repo, project and sid. <code>repo:</code> <code>proj:</code> <code>sid:</code> <code>home:</code>
     <code>tier:main|sub|wf</code> <code>month:2026-07</code> <code>after:2026-09-01</code> <code>before:</code>
@@ -164,7 +164,7 @@ function addTerm(raw) {
 }
 function detail(k) {
   const root = S.parent[k] >= 0 ? S.parent[k] : k, sid = S.sid[k];
-  const homes = S.homes[k].map(h => `${esc(D.homes[h].path.replace(/^\/Users\/[^/]+/, "~"))} <span class="muted">(${D.homes[h].origin})</span>`).join("<br>");
+  const homes = S.homes[k].map(h => `${esc(tilde(D.homes[h].path))} <span class="muted">(${D.homes[h].origin})</span>`).join("<br>");
   const ks = kids[root].slice().sort((a, b) => (S.t0[a] ?? 0) - (S.t0[b] ?? 0));
   $("panel").innerHTML = `
     <h2>${TIER[S.tier[k]]} session</h2>

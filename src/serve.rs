@@ -11,25 +11,30 @@
 //!                      "check" in the status (new, grown, rewritten, unchanged, gone, files, bytes, at) until a run.
 //!   GET  /api/log?from=N  the server's output while a run or check goes (lines from N on, the next N, the live line)
 //!   GET  /api/export?sid=…&months=…&fmt=md|jsonl  one session's rows as a download (Markdown or JSON lines)
-//!   POST /api/run?only=…, /api/check?only=…  the same, over the files whose path holds that text
-//!   POST /api/reveal?path=…|sid=…  show a .jsonl the scan saw (or a folder holding one) in Finder; other paths are refused
+//!   POST /api/run?only=…, /api/check?only=…  the same, over the files in that folder, or whose path holds that text
+//!   POST /api/reveal?path=…|sid=…  show a .jsonl the scan saw (or a folder holding one) in Finder; other paths are
+//!                      refused, and so is what is not there any more
 //!   POST /api/stop     stop the run or check going on: it stops with nothing written, unless its merge has started
 //!   GET  /api/config   the Settings (OUT/_config.json), the defaults, OUT and the version; POST saves (X-Relic)
 //!   POST /api/pick     the desktop's folder picker (macOS choose folder); the chosen path, or 204 when cancelled
-//!   POST /api/save?name=…  write the page's export (CSV/JSON body) to ~/Downloads and show it in Finder
+//!   POST /api/save?name=…  write the page's export (CSV/JSON body, up to 2 GB) to ~/Downloads and show it in Finder
 //!   GET  /api/scans    the scan log (OUT/_scans.jsonl), newest first, without file lists
 //!   GET  /api/scans/N  one entry with its file list (the files the run read, or a check would read, and gone ones)
 //!                      Both POSTs need an `X-Relic: 1` header: a page on another site cannot send one without a CORS
 //!                      preflight this server never answers, so only this page (or curl) can start them.
+//! A request whose Host header names another machine gets 403: a web page can point a name of its own at 127.0.0.1. Names of the
+//! tailnet and the one in RELIC_PAGE_URL pass, for a proxy that the user put in front.
 //! Before the first run there is no map.html; every view then shows a welcome page with the same button.
 //! The page is read from disk on every request, so a `relic-scan run` in another shell shows up on reload.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Take, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use files::{pick_folder, reveal, reveal_target, save_export};
 
 const WELCOME: &str = include_str!("welcome.html");
 
@@ -59,6 +64,26 @@ fn reply(mut s: TcpStream, status: &str, ctype: &str, body: &[u8]) {
 
 fn json(s: TcpStream, status: &str, v: serde_json::Value) {
     reply(s, status, "application/json", v.to_string().as_bytes());
+}
+
+/// Say no to a request without its body. What still comes of that is read and dropped after the answer: a connection that is closed
+/// over unread bytes is reset, and the client may never see the answer.
+fn refuse(s: TcpStream, mut rest: Take<BufReader<TcpStream>>, status: &str, why: &str) {
+    json(s, status, serde_json::json!({"error": why}));
+    let _ = std::io::copy(&mut rest, &mut std::io::sink());
+}
+
+/// Does a Host header name this machine, or a way to it that its user made? A page on the web can point a host name of its own at
+/// 127.0.0.1 (DNS rebinding); for the browser it is then of one origin with this server, and could read everything and send the
+/// X-Relic header too. It cannot do that with a name of the tailnet (`tailscale serve` in front of this server), and `page`, the
+/// address in RELIC_PAGE_URL, is the user's own word.
+fn is_ours(host: &str, page: &str) -> bool {
+    let name = |h: &str| {
+        let h = h.trim().to_ascii_lowercase();
+        h.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map(|(name, _)| name.to_string()).unwrap_or(h)
+    };
+    let (host, page) = (name(host), name(page.rsplit("://").next().unwrap_or("").split('/').next().unwrap_or("")));
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") || host.ends_with(".ts.net") || !host.is_empty() && host == page
 }
 
 fn status(c: &Ctx) -> serde_json::Value {
@@ -106,109 +131,6 @@ fn is_view(p: &str) -> bool {
     p == "/" || p == "/map.html" || (p.len() > 1 && p[1..].bytes().all(|b| b.is_ascii_lowercase()))
 }
 
-/// A table of OUT/meta, batch by batch; nothing when it is not there or cannot be read.
-fn table(out: &Path, name: &str) -> impl Iterator<Item = arrow::array::RecordBatch> {
-    let f = std::fs::File::open(out.join("meta").join(name)).ok();
-    let r = f.and_then(|f| parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f).ok()?.build().ok());
-    r.into_iter().flat_map(|r| r.flatten())
-}
-
-fn words<'a>(b: &'a arrow::array::RecordBatch, name: &str) -> Option<&'a arrow::array::StringArray> {
-    b.column_by_name(name)?.as_any().downcast_ref()
-}
-
-/// Every .jsonl the last scan saw (OUT/meta/jsonl.parquet), indexed or not.
-fn seen_paths(out: &Path) -> Vec<String> {
-    table(out, "jsonl.parquet").flat_map(|b| words(&b, "path").into_iter().flatten().flatten().map(str::to_string).collect::<Vec<_>>()).collect()
-}
-
-/// The transcripts of a session, by the id the page has for it: only a Claude main session has it for its file's whole name.
-fn files_of(out: &Path, sid: &str) -> Vec<String> {
-    let of = |b: &arrow::array::RecordBatch| {
-        let (path, base, tier, file_sid) = (words(b, "path")?, words(b, "base")?, words(b, "tier")?, words(b, "file_sid")?);
-        let is = |i: &usize| {
-            let named = crate::map::get(file_sid, *i);
-            crate::meta::sid_of(path.value(*i), tier.value(*i), named).as_deref().unwrap_or(base.value(*i)) == sid
-        };
-        Some((0..b.num_rows()).filter(is).map(|i| path.value(i).to_string()).collect::<Vec<_>>())
-    };
-    table(out, "files.parquet").filter_map(|b| of(&b)).flatten().collect()
-}
-
-/// An export the page made (CSV or JSON), written to ~/Downloads under a plain name; the page cannot save files
-/// itself inside the desktop app's web view. The name is checked: letters, digits, dot, dash, underscore, .csv or .json.
-fn save_export(q: &std::collections::HashMap<String, String>, body: &[u8]) -> Result<String, String> {
-    let name = q.get("name").ok_or("needs a name")?;
-    let ok = name.len() <= 120 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        && (name.ends_with(".csv") || name.ends_with(".json"));
-    if !ok || body.is_empty() {
-        return Err("a plain .csv or .json name and a body".into());
-    }
-    let dir = Path::new(&crate::expand("~/Downloads")).to_path_buf();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let p = dir.join(name);
-    std::fs::write(&p, body).map_err(|e| e.to_string())?;
-    Ok(p.display().to_string())
-}
-
-/// The desktop's own folder picker, shown by the server (it runs on this machine): `choose folder` on macOS, zenity
-/// elsewhere. None when the user cancels or there is no picker. The page cannot get a real path from a browser picker.
-fn pick_folder() -> Option<String> {
-    let out = if cfg!(target_os = "macos") {
-        std::process::Command::new("osascript").args(["-e", r#"POSIX path of (choose folder with prompt "A folder for relic-scan to walk")"#]).output()
-    } else {
-        std::process::Command::new("zenity").args(["--file-selection", "--directory"]).output()
-    }.ok()?;
-    let p = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
-    (out.status.success() && !p.is_empty()).then_some(p)
-}
-
-/// What `/api/reveal` may show: a .jsonl the scan saw (by path, or a session by id), or a folder holding one.
-/// Anything else is refused, so the button can never be used to open an arbitrary path.
-fn reveal_target(out: &Path, q: &std::collections::HashMap<String, String>) -> Option<(String, bool)> {
-    // the index's own tables (sessions, files, every .jsonl), for an export too big to save from the page
-    match q.get("what").map(String::as_str) {
-        Some("meta") => return Some((out.join("meta").display().to_string(), false)),
-        // the whole index folder: the month files, _state.tsv, the scan log and meta/
-        Some("out") => return Some((out.display().to_string(), false)),
-        // one month's file (OUT/2026-10.parquet), shown selected
-        Some("month") => return crate::meta::month_file(out, q.get("m")?).map(|p| (p.display().to_string(), true)),
-        // a ψ vault, or a note or folder inside one (only vaults the last run listed)
-        Some("vault") => return crate::vault::reveal_target(out, q.get("path")?),
-        _ => {}
-    }
-    if let Some(sid) = q.get("sid") {
-        let copy = |k: &String| k.contains("mirror") || k.contains("archive") || k.contains("_bak");
-        return files_of(out, sid).into_iter().filter(|p| Path::new(p).exists()).min_by_key(|k| (copy(k), k.len())).map(|p| (p, true));
-    }
-    let st = crate::state::load(out);
-    let p = q.get("path")?.trim_end_matches('/').to_string();
-    if p.is_empty() || p.contains("/../") || p.ends_with("/..") {
-        return None;
-    }
-    let seen = seen_paths(out);
-    if st.contains_key(&p) || seen.contains(&p) {
-        return Some((p, true));
-    }
-    let dir = format!("{p}/");
-    (st.keys().any(|k| k.starts_with(&dir)) || seen.iter().any(|k| k.starts_with(&dir))).then_some((p, false))
-}
-
-/// Show a file in the desktop's file manager (selected), or open a folder.
-fn reveal(path: &str, file: bool) -> std::io::Result<()> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        if file { c.arg("-R"); }
-        c.arg(path);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(if file { Path::new(path).parent().map(|d| d.display().to_string()).unwrap_or_default() } else { path.to_string() });
-        c
-    };
-    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
-}
-
 /// The query string of a request line, %-decoded (`+` is a space).
 fn query(line: &str) -> std::collections::HashMap<String, String> {
     let target = line.split_whitespace().nth(1).unwrap_or("");
@@ -236,8 +158,8 @@ fn query(line: &str) -> std::collections::HashMap<String, String> {
     q.split('&').filter(|p| !p.is_empty()).map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (dec(k), dec(v)) }).collect()
 }
 
-/// Start a run (or, with `dry`, a check that writes nothing) in a thread, over every file or only the files whose
-/// path holds `only`; Err(message) when it cannot start.
+/// Start a run (or, with `dry`, a check that writes nothing) in a thread, over every file or only those that `only` asks for
+/// (`crate::Only`); Err(message) when it cannot start.
 fn start(c: &Arc<Ctx>, dry: bool, only: Option<String>) -> Result<(), String> {
     let mut j = c.job.lock().unwrap();
     if j.running {
@@ -297,8 +219,7 @@ fn handle(s: TcpStream, c: &Arc<Ctx>) {
     if rd.read_line(&mut line).is_err() {
         return;
     }
-    let mut relic_header = false;
-    let mut length = 0usize;
+    let (mut relic_header, mut foreign, mut length) = (false, false, 0u64);
     let mut h = String::new();
     while rd.read_line(&mut h).is_ok_and(|n| n > 2) {
         let low = h.to_ascii_lowercase();
@@ -306,17 +227,29 @@ fn handle(s: TcpStream, c: &Arc<Ctx>) {
         if let Some(v) = low.strip_prefix("content-length:") {
             length = v.trim().parse().unwrap_or(0);
         }
+        if let Some(v) = low.strip_prefix("host:") {
+            foreign |= !is_ours(v, &crate::links::base());
+        }
         h.clear();
-    }
-    // a POST body: settings (small) or an export to save (at most 32 MB)
-    let mut body = vec![0u8; length.min(32 << 20)];
-    if !body.is_empty() && std::io::Read::read_exact(&mut rd, &mut body).is_err() {
-        return;
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let path = parts.next().unwrap_or("/");
     let path = path.split(['?', '#']).next().unwrap_or("/");
+    let mut rest = rd.take(length); // what is still to come of the body
+    if foreign {
+        return refuse(s, rest, "403 Forbidden", "this server answers to 127.0.0.1, localhost and names of the tailnet (*.ts.net) only; for a proxy with another name set RELIC_PAGE_URL to its address");
+    }
+    // an export to save may be big and goes straight into its file; any other body (the settings) is small and is read here
+    let save = method == "POST" && path == "/api/save";
+    let max: u64 = if save { 2 << 30 } else { 32 << 20 };
+    if length > max {
+        return refuse(s, rest, "413 Content Too Large", &format!("more than {} MB", max >> 20));
+    }
+    let mut body = vec![];
+    if !save && (rest.read_to_end(&mut body).is_err() || rest.limit() > 0) {
+        return;
+    }
     let page = c.out.join("meta").join("map.html");
     match (method, path) {
         ("GET", p) if is_view(p) => match std::fs::read(&page) {
@@ -400,13 +333,13 @@ fn handle(s: TcpStream, c: &Arc<Ctx>) {
             Ok(cfg) => json(s, "200 OK", serde_json::json!({"config": cfg})),
             Err(e) => json(s, "400 Bad Request", serde_json::json!({"error": e})),
         },
-        ("POST", "/api/save") if !relic_header => json(s, "403 Forbidden", serde_json::json!({"error": "needs the X-Relic header"})),
-        ("POST", "/api/save") => match save_export(&query(&line), &body) {
+        ("POST", "/api/save") if !relic_header => refuse(s, rest, "403 Forbidden", "needs the X-Relic header"),
+        ("POST", "/api/save") => match save_export(Path::new(&crate::expand("~/Downloads")), &query(&line), &mut rest) {
             Ok(p) => {
                 let _ = reveal(&p, true);
                 json(s, "200 OK", serde_json::json!({"path": p}))
             }
-            Err(e) => json(s, "400 Bad Request", serde_json::json!({"error": e})),
+            Err(e) => refuse(s, rest, "400 Bad Request", &e),
         },
         ("POST", "/api/pick") if !relic_header => json(s, "403 Forbidden", serde_json::json!({"error": "needs the X-Relic header"})),
         ("POST", "/api/pick") => match pick_folder() {
@@ -483,57 +416,6 @@ pub fn serve(out: &Path, port: u16, kind: Vec<String>) {
     serve_on(l, out, kind);
 }
 
+mod files;
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn views_are_single_words() {
-        for v in ["/", "/scan", "/disk", "/map.html", "/somefutureview"] {
-            assert!(super::is_view(v), "{v}");
-        }
-        for v in ["/api/status", "/paths.json", "/favicon.ico", "/Scan", "/../etc", "/a-b"] {
-            assert!(!super::is_view(v), "{v}");
-        }
-    }
-
-    /// "open folder" finds the file of every session, not only of those whose id is the whole name of it.
-    #[test]
-    fn a_session_is_shown_by_its_own_file() {
-        use crate::carry::tests::{four_sessions, uuid};
-        let (h, out) = four_sessions("reveal");
-        let file = |sid: &str| super::reveal_target(&out, &std::collections::HashMap::from([("sid".to_string(), sid.to_string())])).map(|t| t.0);
-        let at = |p: String| Some(h.path(&p).display().to_string());
-        assert_eq!(file(&uuid(1)), at(format!(".claude/projects/-w/{}.jsonl", uuid(1))));
-        assert_eq!(file("a0123456789abcdef"), at(format!(".claude/projects/-w/{}/subagents/agent-a0123456789abcdef.jsonl", uuid(1))));
-        assert_eq!(file(&uuid(2)), at(format!(".codex/sessions/2026/12/01/rollout-2026-12-01T01-00-00-{}.jsonl", uuid(2))));
-        for none in [uuid(3), String::new(), "../../etc/passwd".into()] {
-            assert_eq!(file(&none), None, "{none}");
-        }
-    }
-
-    #[test]
-    fn a_failure_is_told_by_its_cause() {
-        let said = |f: fn()| super::said(&*std::panic::catch_unwind(f).unwrap_err()).unwrap();
-        assert!(said(|| drop(std::fs::File::open("/no/such/file").unwrap())).starts_with("Os { code: 2, "));
-        assert_eq!(said(|| panic!("month {} is damaged", "2026-07")), "month 2026-07 is damaged");
-        assert_eq!(said(|| panic!("no room")), "no room");
-    }
-
-    #[test]
-    fn exports_save_under_plain_names_only() {
-        let q = |n: &str| std::collections::HashMap::from([("name".to_string(), n.to_string())]);
-        for bad in ["../x.csv", "x.sh", ".hidden.csv", "a/b.json", "x y.csv"] {
-            assert!(super::save_export(&q(bad), b"a").is_err(), "{bad}");
-        }
-        assert!(super::save_export(&q("x.csv"), b"").is_err(), "an empty body is refused");
-    }
-
-    #[test]
-    fn query_strings_decode() {
-        let q = super::query("GET /api/export?sid=ab-1&title=neo%20oracle+x&months=2026-09%2C2026-10&bad=%zz HTTP/1.1");
-        assert_eq!(q["sid"], "ab-1");
-        assert_eq!(q["title"], "neo oracle x");
-        assert_eq!(q["months"], "2026-09,2026-10");
-        assert_eq!(q["bad"], "%zz");
-        assert!(super::query("POST /api/run HTTP/1.1").is_empty());
-    }
-}
+mod tests;

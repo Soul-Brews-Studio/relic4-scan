@@ -90,6 +90,8 @@ for (let pass = 0; pass < 2; pass++) for (let k = 0; k < N; k++) {
 // ---------- shared helpers (used by several views) ----------
 // bytes for people: "75.7 GB", "239.0 MB", "952 KB"
 const human = b => b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : b >= 1e3 ? Math.round(b / 1e3) + " KB" : b + " B";
+// the home folder reads "~", but only where a path begins with it: a backup may hold the same path further down
+const tilde = p => D.home && (p === D.home || p.startsWith(D.home + "/")) ? "~" + p.slice(D.home.length) : p;
 // a link to a view (a page served by relic-scan, or ?view= when opened as a file), with an optional query
 const KFILE = location.protocol === "file:";
 const kHref = (v, hash) => (KFILE ? `?view=${v}` : `/${v}`) + (hash ? "#" + encodeURIComponent(hash) : "");
@@ -114,8 +116,10 @@ function overlay(id, label, box, onClose) {
   return el;
 }
 
-// the command that goes on with a session: one whose agent has such a command, and whose file is there
-const resumeOf = k => { const c = S.tier[k] === 0 && S.copies[k] && (D.resume || {})[D.engines[S.engine[k]]]; return c ? `${c} ${S.sid[k]}` : ""; };
+// the command that goes on with a session: one whose agent has such a command, and whose file is there. It is pasted into a
+// shell, and a transcript can name itself anything: only a plain id is offered, and none that reads as an option
+const resumeOf = k => { const sid = S.sid[k], c = S.tier[k] === 0 && S.copies[k] && /^\w[\w-]*$/.test(sid) && (D.resume || {})[D.engines[S.engine[k]]];
+  return c ? `${c} ${sid}` : ""; };
 // why a session has no file: it is gone and its rows are kept, or it was never seen and other files name the session
 const noFile = k => S.rows[k] ? "its file is gone, its rows are kept" : "only the files of other sessions name it";
 // a session's own view: the tree goes by folder, so one without a file is on the map only
@@ -124,15 +128,19 @@ const sessHref = k => kHref(S.homes[k].length ? "tree" : "map", "sid:" + S.sid[k
 // ---------- query ----------
 const match = new Uint8Array(N).fill(1);
 let active = false;
+// a whole name, of a repo or the path of a home, asks for that one only; a part of a name for every one that has it
+const asked = names => { const low = s => s.toLowerCase(), all = new Set(names), any = new Set(names.map(low));
+  return (v, name, more = "") => all.has(v) ? name === v : any.has(low(v)) ? low(name) === low(v) : low(name + more).includes(low(v)); };
+const repoIs = asked(D.cats), homeIs = asked(D.homes.map(h => h.path));
 const TIERS = { main: 0, sub: 1, subagent: 1, wf: 2, workflow: 2, "workflow-agent": 2 };
 function test(k, key, op, val) {
   const v = val.toLowerCase();
   switch (key) {
     case "tier": return S.tier[k] === TIERS[v];
-    case "repo": case "cat": return cat(k).toLowerCase().includes(v);
+    case "repo": case "cat": return repoIs(val, cat(k));
     case "proj": return proj(k).toLowerCase().includes(v);
     case "sid": return S.sid[k].toLowerCase().startsWith(v);
-    case "home": return S.homes[k].some(h => (D.homes[h].path + " " + D.homes[h].origin).toLowerCase().includes(v));
+    case "home": return S.homes[k].some(h => homeIs(val, D.homes[h].path, " " + D.homes[h].origin));
     case "month": return S.t0[k] != null && mLabel(monthIdx(S.t0[k])).startsWith(v);
     case "after": return S.t0[k] != null && bkk(S.t0[k]) >= v;
     case "before": return S.t0[k] != null && bkk(S.t0[k]) < v;
@@ -152,9 +160,13 @@ function parseQuery(q) {
   }).filter(t => t.word !== "");
 }
 const cmp = (x, op, n) => op === ">" ? x > n : op === "<" ? x < n : op === ">=" ? x >= n : op === "<=" ? x <= n : x === n;
+// key:value for the query box: in quotes only when the value has a space in it, so that a name with a quote in it stays one term
+const termOf = (key, v) => `${key}:${/\s/.test(v) ? `"${v}"` : v}`;
 let picked = false; // the open session was picked by the query, not by a click
+let ran = ""; // the query that was asked last: the box can hold a newer one already
 function run(q) {
   if (VIEW === "paths") return prun(q);
+  ran = q;
   const terms = parseQuery(q);
   active = terms.length > 0;
   let n = 0, last = -1;
@@ -167,8 +179,8 @@ function run(q) {
     match[k] = ok && tierOn[S.tier[k]] ? 1 : 0;
     if (match[k]) { n++; last = k; }
   }
-  // one session asked for by its id: open it
-  if (picked) sel = -1;
+  // a session that this query does not match is closed; one asked for by its id is opened
+  if (picked || sel >= 0 && !match[sel]) sel = -1;
   picked = n === 1 && terms.length === 1 && terms[0].key === "sid" && !terms[0].neg;
   if (picked) { sel = last; if (S.parent[last] >= 0) open.add("s:" + S.parent[last]); }
   history.replaceState(null, "", location.pathname + location.search + (q ? "#" + encodeURIComponent(q) : ""));

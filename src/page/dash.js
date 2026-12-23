@@ -3,13 +3,12 @@ const SC = D.scan || { discovered: 0, indexed: 0, skipped: 0, vault: 0, loose: 0
 const stat = (k, v, c, sub) => `<div class="stat"><div class="k">${k}</div><div class="v" style="color:${c}">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
 function totals() {
   let rows = 0, t = [0, 0, 0], ty = TYPES.map(() => 0), undated = 0, orphans = 0, sats = 0;
-  const months = new Set();
   for (let k = 0; k < N; k++) {
     rows += S.rows[k]; t[S.tier[k]]++; TYPES.forEach(([key], j) => { ty[j] += S[key][k]; });
-    if (S.t0[k] == null) undated++; else months.add(monthIdx(S.t0[k]));
+    if (S.t0[k] == null) undated++;
     if (S.tier[k] > 0) { sats++; if (S.parent[k] < 0 || !S.copies[S.parent[k]]) orphans++; }
   }
-  return { rows, t, ty, undated, orphans, sats, months: months.size };
+  return { rows, t, ty, undated, orphans, sats };
 }
 function dashScan() {
   const file = location.protocol === "file:";
@@ -52,17 +51,16 @@ const orgRepo = k => { // "-opt-Code-github-com-Soul-Brews-Studio-mawjs-oracle" 
 let repoCap = 30;
 function dashBanks() {
   const H = homeStats(), order = D.homes.map((_, i) => i).sort((a, b) => D.homes[b].rows - D.homes[a].rows);
-  const name = p => p.replace(/^\/Users\/[^/]+/, "~");
   const banks = order.map(i => { const h = D.homes[i];
-    return `<div class="bank" data-go="/tree#${encodeURIComponent(`home:"${h.path}"`)}">
-      <div class="n">⌂ ${esc(name(h.path).split("/").slice(-2).join("/"))}<span class="badge">${h.origin}</span></div><div class="p">${esc(name(h.path))}</div>
+    return `<div class="bank" data-go="/tree#${encodeURIComponent(termOf("home", h.path))}">
+      <div class="n">⌂ ${esc(tilde(h.path).split("/").slice(-2).join("/"))}<span class="badge">${h.origin}</span></div><div class="p">${esc(tilde(h.path))}</div>
       <div class="nums"><div><b>${fmt(H[i].n)}</b><span>SESSIONS</span></div><div><b>${fmt(h.rows)}</b><span>ROWS</span></div>
         <div><b>${fmt(h.files)}</b><span>FILES</span></div><div><b>${human(h.bytes)}</b><span>SIZE</span></div></div>
       <div class="note">Newest session: ${H[i].last ? agoText(Date.now() / 1000 - H[i].last) : "—"}</div></div>`; }).join("");
   const R = new Map();
   for (let k = 0; k < N; k++) { const c = cat(k); const r = R.get(c) || R.set(c, { n: 0, rows: 0, k }).get(c); r.n++; r.rows += S.rows[k]; if (S.tier[k] === 0) r.k = k; }
   const repos = [...R].sort((a, b) => b[1].rows - a[1].rows);
-  const list = repos.slice(0, repoCap).map(([c, r]) => `<div class="repo" data-go="/map#repo:${encodeURIComponent(/\s/.test(c) ? '"' + c + '"' : c)}">
+  const list = repos.slice(0, repoCap).map(([c, r]) => `<div class="repo" data-go="/map#${encodeURIComponent(termOf("repo", c))}">
       <span style="color:var(--cyan)">▰</span><div class="r"><b>${esc(c)}</b><code>${esc(orgRepo(r.k))}</code></div>
       <div class="x"><b>${fmt(r.n)}</b><div>sessions · ${fmt(r.rows)} rows</div></div></div>`).join("");
   return `<h1>Banks &amp; Repositories${rangeChip()}</h1>
@@ -110,12 +108,12 @@ function dashHealth() {
     <div class="card head"><span class="big" style="color:${warns ? "var(--amber)" : "var(--green)"}">${warns ? "⚠" : "✓"}</span>
       <div><b style="font-size:18px">${warns ? `${warns} warning${warns > 1 ? "s" : ""} reported` : "All clear"}</b>
       <div class="note" style="margin:2px 0 0">Page built ${esc(D.built)} · ${esc(D.out || "")}</div></div></div>
-    <div class="strip">${stat("Rows", fmt(T.rows), "var(--cyan)")}${stat("Sessions", fmt(N), "var(--green)")}${stat("Months", fmt(T.months), "var(--amber)")}${stat("Warnings", warns, warns ? "var(--amber)" : "var(--green)")}</div>
+    <div class="strip">${stat("Rows", fmt(T.rows), "var(--cyan)")}${stat("Sessions", fmt(N), "var(--green)")}${stat("Months", fmt(D.months), "var(--amber)")}${stat("Warnings", warns, warns ? "var(--amber)" : "var(--green)")}</div>
     <div class="card"><h3>Checks</h3>${checks.map(([lv, txt, link]) => `<div class="warn"><span class="lvl" style="background:${L[lv][0]}">${L[lv][1]}</span>
       <div>${txt}</div>${link ? `<a href="${link[0]}">${link[1]} →</a>` : "<span></span>"}</div>`).join("")}</div>
     ${UR.count ? `<div class="card" id="unreadable"><h3>Folders the scan could not read</h3>
       <div class="note" style="margin:0 0 12px">${fmt(UR.count)} in all${UR.folders.length < UR.count ? `; the first ${fmt(UR.folders.length)} below` : ""}. From the last run.</div>
-      <div class="ulist">${UR.folders.map(p => `<code>${esc(p.replace(D.home || "\u0000", "~"))}</code>`).join("")}</div></div>` : ""}`;
+      <div class="ulist">${UR.folders.map(p => `<code>${esc(tilde(p))}</code>`).join("")}</div></div>` : ""}`;
 }
 function renderDash() {
   $("dash").innerHTML = VIEW === "scan" ? dashScan() : VIEW === "scans" ? dashScans() : VIEW === "disk" ? dashDisk() : VIEW === "settings" ? dashSettings() : VIEW === "banks" ? dashBanks() : VIEW === "vaults" ? dashVaults() : VIEW === "export" ? dashExport() : VIEW === "ops" ? dashOps() : dashHealth();

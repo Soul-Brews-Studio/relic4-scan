@@ -51,6 +51,7 @@ pub mod export_s3;
 pub mod manifest;
 pub mod map;
 pub mod meta;
+pub mod only;
 pub mod ops;
 pub mod parse;
 pub mod range;
@@ -95,7 +96,7 @@ pub struct RunArgs {
     pub agent: Option<String>,
     #[arg(long)]
     pub jt_compat: bool,
-    /// only files whose path contains this text (repeatable)
+    /// only files whose path has this text in it, or that are in this folder when it is the whole path of one (repeatable)
     #[arg(long)]
     pub only: Vec<String>,
     /// only homes of this kind: claude, codex, omp, omx, thclaws, gemini, pi (repeatable); loose .jsonl are kept
@@ -158,10 +159,14 @@ pub fn num(n: u64) -> String {
     out
 }
 
+/// The home folder, or a path in it, with `~`. /Users/nat2 is not in /Users/nat.
 pub fn tilde(p: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    match p.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() => format!("~{rest}"),
+    tilde_of(&std::env::var("HOME").unwrap_or_default(), p)
+}
+
+pub(crate) fn tilde_of(home: &str, p: &str) -> String {
+    match p.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
         _ => p.to_string(),
     }
 }

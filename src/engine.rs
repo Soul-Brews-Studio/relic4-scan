@@ -9,9 +9,11 @@ use serde_json::{Map, Value};
 /// The command with which an agent goes on with one of its sessions: before the session's id.
 pub const RESUME: [(&str, &str); 2] = [("claude", "claude --resume"), ("codex", "codex resume")];
 
-/// The whole command for this session; None for an agent that has none.
+/// The whole command for this session; None for an agent that has none. The command is pasted into a shell, and a transcript can name
+/// itself anything: only a plain id is offered, and none that reads as an option (the page does the same: resumeOf in core.js).
 pub fn resume(engine: &str, sid: &str) -> Option<String> {
-    RESUME.iter().find(|r| r.0 == engine).map(|r| format!("{} {sid}", r.1))
+    let plain = !sid.is_empty() && !sid.starts_with('-') && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    RESUME.iter().find(|r| r.0 == engine && plain).map(|r| format!("{} {sid}", r.1))
 }
 
 // ---------- gjson-like accessors (engine.py gstr / graw / gbool / get) ----------
@@ -516,3 +518,6 @@ pub fn engine_of(path: &str) -> &'static str {
         Some(k) => k,
     }
 }
+
+#[cfg(test)]
+mod tests;

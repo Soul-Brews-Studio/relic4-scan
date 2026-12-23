@@ -26,7 +26,6 @@ function vdeep() {
   if (!v) return;
   VOPEN = v.id; VGRP = group || ""; VREAD = read === "read";
 }
-const vtilde = p => p.replace(D.home || "\u0000", "~");
 const vday = ms => ms ? bkk(ms / 1000).slice(0, 10) : "—";
 // the sections of a vault, biggest first, the rest folded into "other"
 function vsections(v) {
@@ -41,8 +40,8 @@ function vaultsRender() {
     const secs = vsections(v), tot = Math.max(1, v.notes), open = v.id === VOPEN;
     return `<div class="vrow${open ? " open" : ""}">
       <button class="vhead" data-id="${v.id}" aria-expanded="${open}">
-        <span class="vn"><b>${esc(v.name)}${v.kind === "worktree" ? ` <span class="tag">worktree</span>` : ""}</b><code>${esc(vtilde(v.path))}</code>
-          ${v.links.length ? `<span class="muted">+ ${v.links.length} linked repo${v.links.length > 1 ? "s" : ""}</span>` : ""}${v.kind === "worktree" && v.origin ? `<span class="muted">copy of ${esc(vtilde(v.origin))}</span>` : ""}</span>
+        <span class="vn"><b>${esc(v.name)}${v.kind === "worktree" ? ` <span class="tag">worktree</span>` : ""}</b><code>${esc(tilde(v.path))}</code>
+          ${v.links.length ? `<span class="muted">+ ${v.links.length} linked repo${v.links.length > 1 ? "s" : ""}</span>` : ""}${v.kind === "worktree" && v.origin ? `<span class="muted">copy of ${esc(tilde(v.origin))}</span>` : ""}</span>
         <span class="vbar" title="${esc(secs.map(([k, n]) => `${k}: ${n}`).join(" · "))}">${secs.map(([k, n], j) => `<i style="flex:${n / tot};background:${k === "other" ? "var(--track)" : VCOL[j % 4]}"></i>`).join("")}</span>
         <span class="vx"><b>${fmt(v.notes)}</b> notes · ${human(v.bytes)}<br><span class="muted">newest ${vday(v.newest_ms)}</span></span>
       </button>
@@ -57,7 +56,7 @@ function vaultsRender() {
   const v = VAULTS.find(x => x.id === VOPEN);
   if (!v || !$("vq")) return;
   $("vq").oninput = () => { VQ = $("vq").value; VCAP = 200; vnotes(v); };
-  $("vopen").onclick = () => kReveal("what=vault&path=" + encodeURIComponent(v.path));
+  $("vopen").onclick = () => kShow($("vopen"), "what=vault&path=" + encodeURIComponent(v.path));
   $("vexp").onclick = async () => { const items = await vitems(v).catch(() => null);
     if (!items) { $("vmsg").textContent = "the notes could not be read"; return; }
     $("vmsg").textContent = await xsave(xall(`vault-${v.name}`, ["path", "section", "title", "size_bytes", "modified_bkk"],
@@ -69,7 +68,7 @@ function vdetail(v, secs) {
     <div class="vtools"><input id="vq" type="search" placeholder="filter notes: words in the title or path" value="${esc(VQ)}" aria-label="filter notes">
       <button class="ghost" id="vopen">Open folder</button><button class="ghost" id="vexp">Export notes (CSV)</button></div>
     <div class="vlegend">${secs.map(([k, n], j) => `<span><i style="background:${k === "other" ? "var(--track)" : VCOL[j % 4]}"></i>${esc(k)} ${fmt(n)}</span>`).join("")}
-      ${v.links.length ? `<span class="muted">linked from ${v.links.map(l => `<code>${esc(vtilde(l))}</code>`).join(", ")}</span>` : ""}
+      ${v.links.length ? `<span class="muted">linked from ${v.links.map(l => `<code>${esc(tilde(l))}</code>`).join(", ")}</span>` : ""}
       ${v.skipped_repos ? `<span class="muted">${fmt(v.skipped_repos)} cloned repo${v.skipped_repos > 1 ? "s" : ""} inside skipped</span>` : ""}</div>
     <div class="msg" id="vmsg" role="status"></div>
     <div class="note" id="vsmall" style="margin:0 0 10px"></div>

@@ -54,6 +54,11 @@ pub(crate) fn get(a: &StringArray, k: usize) -> Option<&str> {
     if a.is_null(k) { None } else { Some(a.value(k)) }
 }
 
+/// The columns of a table for the page, still empty: it reads every one of them, also when there is no row at all.
+fn columns(names: &[&'static str]) -> HashMap<&'static str, Vec<Value>> {
+    names.iter().map(|&c| (c, vec![])).collect()
+}
+
 /// "2026-07-01T12:34:56.789Z" -> epoch seconds
 pub(crate) fn epoch(ts: Option<&str>) -> Value {
     ts.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| json!(d.timestamp())).unwrap_or(Value::Null)
@@ -122,7 +127,8 @@ pub fn build(out: &Path, agent: &str) {
         }
     }
     let (mut cats, mut projs, mut engines) = (Dict::default(), Dict::default(), Dict::default());
-    let mut cols: HashMap<&str, Vec<Value>> = HashMap::new();
+    let mut cols = columns(&["sid", "tier", "cat", "proj", "engine", "t0", "t1", "rows", "text", "msgs", "copies", "bytes",
+                             "user", "asst", "think", "calls", "results", "errors", "homes"]);
     let mut sid_main: HashMap<String, usize> = HashMap::new();
     let mut parents: Vec<Option<String>> = vec![];
     let mut n = 0usize;
@@ -139,7 +145,7 @@ pub fn build(out: &Path, agent: &str) {
                 sid_main.insert(id.to_string(), n);
             }
             parents.push(get(parent, k).map(str::to_string));
-            let mut push = |c: &'static str, v: Value| cols.entry(c).or_default().push(v);
+            let mut push = |c: &str, v: Value| cols.get_mut(c).unwrap().push(v);
             push("sid", json!(id));
             push("tier", json!(match t { "main" => 0, "subagent" => 1, _ => 2 }));
             push("cat", cats.id(get(cat, k)));
@@ -166,7 +172,7 @@ pub fn build(out: &Path, agent: &str) {
     let last_run = fs::metadata(out.join("_state.tsv")).ok().and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
     let data = json!({
-        "agent": agent,
+        "agent": agent, "months": crate::manifest::months_in(out).iter().filter(|m| *m != "undated").count(),
         "scan": scan_sum, "last_run": last_run, "out": out.display().to_string(),
         "unreadable": fs::read(out.join("meta").join("unreadable.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()), "home": std::env::var("HOME").unwrap_or_default(),
         "range": crate::range::Range::read(out).map(|g| json!({"from": g.from, "to": g.to, "label": g.label, "human": g.human()})),
@@ -177,8 +183,8 @@ pub fn build(out: &Path, agent: &str) {
             .collect::<Vec<_>>(),
         "s": cols,
     });
-    // inline: "</" would end the <script> early
-    let js = serde_json::to_string(&data).unwrap().replace("</", "<\\/");
+    // inline: "</script" in a name would end the <script> early, and "<!--<script" would let it run on past its end
+    let js = serde_json::to_string(&data).unwrap().replace('<', "\\u003c");
     let page = page().replace("/*DATA*/null", &js);
     let p = dir.join("map.html");
     if let Err(e) = crate::vault::write_atomic(&p, page.as_bytes()) {
@@ -209,7 +215,7 @@ fn paths(dir: &Path, rows_of: &HashMap<String, i64>) -> (usize, Value) {
     let range = crate::range::Range::read(dir.parent().unwrap_or(dir));
     let (mut bytes, mut newest) = (0i64, 0i64);
     let (mut dirs, mut verdicts) = (Dict::default(), Dict::default());
-    let mut cols: HashMap<&str, Vec<Value>> = HashMap::new();
+    let mut cols = columns(&["d", "n", "size", "mt", "rows", "pl", "v", "ok"]);
     let mut n = 0;
     for bt in read(&src) {
         let (path, place, verdict, size, mtime, parsed) =
@@ -217,7 +223,7 @@ fn paths(dir: &Path, rows_of: &HashMap<String, i64>) -> (usize, Value) {
         for k in 0..bt.num_rows() {
             let p = path.value(k);
             let (d, name) = p.rsplit_once('/').unwrap_or(("", p));
-            let mut push = |c: &'static str, v: Value| cols.entry(c).or_default().push(v);
+            let mut push = |c: &str, v: Value| cols.get_mut(c).unwrap().push(v);
             push("d", dirs.id(Some(d)));
             push("n", json!(name));
             push("size", json!(size.value(k)));
@@ -253,4 +259,56 @@ fn paths(dir: &Path, rows_of: &HashMap<String, i64>) -> (usize, Value) {
     let sum = json!({"discovered": n, "indexed": c[0], "skipped": c[1], "vault": c[2], "loose": c[3], "loose_transcripts": c[4],
                      "unknown": c[5], "empty": c[6], "before_range": c[7], "bytes": bytes, "newest": newest});
     (n, sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carry::tests::{Home, four_sessions, uuid};
+
+    /// The data in the page, as it stands in its script and as that reads it.
+    fn data(out: &Path) -> (String, Value) {
+        let (html, shell) = (fs::read_to_string(out.join("meta").join("map.html")).unwrap(), page());
+        let (head, tail) = shell.split_once("/*DATA*/null").unwrap();
+        let js = html.strip_prefix(head).unwrap().strip_suffix(tail).unwrap().to_string();
+        let v = serde_json::from_str(&js).unwrap();
+        (js, v)
+    }
+
+    /// The columns of both tables: the sessions in the page, the files in paths.json.
+    fn tables(out: &Path) -> [Value; 2] {
+        let paths: Value = serde_json::from_slice(&fs::read(out.join("meta").join("paths.json")).unwrap()).unwrap();
+        [data(out).1["s"].clone(), paths["f"].clone()]
+    }
+
+    /// The page reads every column: one that was missing for want of a row stopped its script in the first lines.
+    #[test]
+    fn an_index_without_a_row_has_the_columns_of_one_with_rows() {
+        let h = Home::new("map-empty");
+        fs::create_dir_all(h.path(".claude/projects")).unwrap();
+        let (_full, full) = four_sessions("map-full");
+        for (none, some) in tables(&h.index("out", "t@x", &[], &[])).iter().zip(&tables(&full)) {
+            let (none, some) = (none.as_object().unwrap(), some.as_object().unwrap());
+            assert!(some.len() >= 8 && some.values().all(|c| !c.as_array().unwrap().is_empty()), "{some:?}");
+            for name in some.keys() {
+                assert_eq!(none.get(name), Some(&json!([])), "{name}");
+            }
+        }
+    }
+
+    /// "</script" ends a script early, and after "<!--<script" its own end tag does not end it any more: then nothing on the page runs.
+    #[test]
+    fn no_name_can_end_the_pages_script_or_swallow_its_end() {
+        let h = Home::new("map-names");
+        let said = |sid: &str| {
+            let (head, tail) = (r#"{"type":"user","sessionId":""#, r#"","timestamp":"2026-12-01T01:00:00.000Z","message":{"role":"user","content":"hello"}}"#);
+            format!("{head}{sid}{tail}\n")
+        };
+        let (folder, id) = ("-w-x<!--<script>", "x</script><!--<script>");
+        h.write(&format!(".claude/projects/{folder}/{}.jsonl", uuid(1)), &[said(&uuid(1))]);
+        h.write(".claude/projects/-w/note.jsonl", &[said(id)]);
+        let (js, v) = data(&h.index("out", "t@x", &[], &[]));
+        assert!(!js.contains('<'), "{js}");
+        assert!(v["s"]["sid"].as_array().unwrap().contains(&json!(id)) && v["projs"].as_array().unwrap().contains(&json!(folder)), "{js}");
+    }
 }

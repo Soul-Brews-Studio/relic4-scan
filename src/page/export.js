@@ -32,11 +32,13 @@ function exportBody(x, fmt) {
 }
 // save one export: to ~/Downloads through the server (shown in Finder), or as a browser download from a file page
 async function xsave(x, f) {
-  const name = `relic-scan-${VIEW}-${x.what}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.${f}`, body = exportBody(x, f);
+  // the server saves under a plain name only: a space or a Thai letter (of a vault's name) becomes "-", and the seconds keep two such apart
+  const time = new Date().toISOString().slice(0, 19).replace("T", "-"), body = exportBody(x, f);
+  const name = `relic-scan-${VIEW}-${x.what.slice(0, 70)}-${time}.${f}`.replace(/[^\w.]+/g, "-");
   if (!SERVED) { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([body])); a.download = name; a.click(); return "Downloaded by the browser."; }
   const r = await fetch("/api/save?name=" + encodeURIComponent(name), { method: "POST", headers: { "X-Relic": "1" }, body });
   const out = await r.json();
-  return r.ok ? `Saved ${human(body.length)} to ${out.path.replace(D.home || "\u0000", "~")} (shown in Finder).` : "Not saved: " + out.error;
+  return r.ok ? `Saved ${human(body.length)} to ${tilde(out.path)} (shown in Finder).` : "Not saved: " + out.error;
 }
 function openExport() {
   const x = exportSet(), big = x.n > EXPORT_MAX;
@@ -46,12 +48,11 @@ function openExport() {
   $("xwhat").innerHTML = `<b>${fmt(x.n)} ${x.what}</b>${x.q ? ` matching <code>${esc(x.q)}</code>` : ""} · one line each · exported with the time, the view and the query`;
   $("xcols").textContent = x.cols.join(" · ");
   $("xact").innerHTML = (big ? "" : `<button class="go" data-f="csv">Save CSV</button><button class="ghost" data-f="json">Save JSON</button>`)
-    + (SERVED ? `<button class="ghost" id="xmeta">Open the meta folder</button>` : "");
+    + (SERVED ? `<button class="ghost" data-reveal="meta">Open the meta folder</button>` : "");
   $("xmsg").className = "msg" + (big ? " big" : "");
   $("xmsg").textContent = big ? `${fmt(x.n)} is more than ${fmt(EXPORT_MAX)} lines: narrow the query, or open the meta folder for the full tables (sessions, files, every .jsonl, as Parquet).`
     : SERVED ? "Saved to ~/Downloads and shown in Finder." : "Downloaded by the browser.";
   for (const b of $("xact").querySelectorAll("[data-f]")) b.onclick = async () => { $("xmsg").className = "msg"; $("xmsg").textContent = await xsave(x, b.dataset.f); };
-  if ($("xmeta")) $("xmeta").onclick = () => kReveal("what=meta").then(ok => { $("xmsg").textContent = ok ? "The meta folder is open in Finder." : "Could not open the meta folder."; });
   pop.hidden = false; ($("xact").querySelector("button") || $("xpt")).focus();
 }
 $("xport").onclick = openExport;

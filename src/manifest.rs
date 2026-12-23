@@ -169,7 +169,7 @@ fn file(out: &Path, month: &str) -> PathBuf {
 }
 
 /// The month files in OUT, by month.
-fn months_in(out: &Path) -> Vec<String> {
+pub(crate) fn months_in(out: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(out).into_iter().flatten().flatten().filter(|e| e.path().is_file())
         .filter_map(|e| crate::meta::month_of(&e.file_name().to_string_lossy()).map(str::to_string)).collect();
     names.sort();

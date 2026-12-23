@@ -156,7 +156,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
-    let mut seen = std::collections::HashSet::new();
+    let (mut seen, asked) = (std::collections::HashSet::new(), only::Only::new(&only));
     let mut odd = 0u64;
     let mut early = 0u64;
     // listed by the walk but refused on open (macOS privacy, or another user's private folder): they could never be
@@ -168,7 +168,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // the last state of files that are gone, or whose content is: their rows and their session stay (#146)
     let mut left: HashMap<String, state::FileState> = HashMap::new();
     for f in &r.files {
-        if !only.is_empty() && !only.iter().any(|o| f.path.contains(o.as_str())) {
+        if !asked.takes(&f.path) {
             continue;
         }
         if range.as_ref().is_some_and(|g| !g.may_hold(f.mtime)) {
@@ -230,7 +230,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // gone: known, and not on disk. Any other file this run did not meet is as it was: it looked at other roots or kinds, or
     // the file is excluded, before the range, or in a folder that is closed to it
     let other: HashSet<&str> = r.files.iter().filter(|f| f.verdict == "not-transcript").map(|f| f.path.as_str()).collect();
-    let missed: Vec<String> = st.keys().filter(|k| !seen.contains(*k) && (only.is_empty() || only.iter().any(|o| k.contains(o.as_str())))).cloned().collect();
+    let missed: Vec<String> = st.keys().filter(|k| !seen.contains(*k) && asked.takes(k)).cloned().collect();
     let (mut gone_paths, mut there): (Vec<String>, Vec<String>) = missed.into_iter().partition(|p| other.contains(p.as_str()) || state::is_gone(p));
     if !there.is_empty() {
         // a file met under another name has that one now (a folder whose name only changed its case still answers to the old one)

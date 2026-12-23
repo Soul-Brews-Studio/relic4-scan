@@ -255,7 +255,8 @@ Rules this code keeps:
 - **No file over 500 lines.** Split a long one into a folder of modules.
 - **The page makes no network calls** and loads no library: everything is in `src/page/`, served from `127.0.0.1`.
 - **Transcripts and vaults are read only.** relic-scan writes only inside its own output folder (`~/.relic-scan`).
-- **Server writes need the `X-Relic` header**, and `/api/reveal` and `/api/note` open only paths the index holds.
+- **Server writes need the `X-Relic` header**, and `/api/reveal` and `/api/note` open only paths the index holds. A request for another
+  host than this machine, a name of the tailnet or the one in `RELIC_PAGE_URL` gets 403: a web page can point its own name at 127.0.0.1.
 - **After changing `src/page/`,** rebuild and run `relic-scan map` (or a run), then restart `relic-scan serve`: the page is built
   into `meta/map.html`.
 - Every change keeps `just test` green; add a test with the behaviour you add.

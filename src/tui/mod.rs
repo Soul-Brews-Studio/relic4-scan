@@ -222,4 +222,18 @@ mod tests {
         assert!(three.2.contains("none: its file is gone, its rows are kept") && three.2.contains("copy sid"), "{}", three.2);
         assert_eq!(at("a0123456789abcdef").0, None, "a subagent is not gone on with");
     }
+
+    /// The tree goes by folder and shows no session whose file is gone; the map has every session of a repo.
+    #[test]
+    fn a_repo_opens_on_the_map() {
+        let (_h, out) = four_sessions("tui-repo");
+        let mut app = App::load(&out);
+        app.tab = Tab::Repos;
+        assert!(!app.repos.is_empty());
+        for (k, r) in app.repos.iter().enumerate() {
+            app.state.select(Some(k));
+            let term = if r.name.contains(' ') { format!("repo:\"{}\"", r.name) } else { format!("repo:{}", r.name) };
+            assert_eq!(app.page_link().split_once("/map#").unwrap().1, crate::links::enc(&term));
+        }
+    }
 }
