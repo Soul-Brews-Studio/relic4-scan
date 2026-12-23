@@ -306,6 +306,8 @@ pub(crate) struct Merged {
     /// rows of this run that went in
     pub copies: usize,
     part: Scratch,
+    /// size and time of the file that was read, if there was one
+    was: Option<(u64, i64)>,
 }
 
 /// Put the merged months in their places. A run does this when all of them are written, so one that cannot be merged leaves
@@ -314,11 +316,17 @@ pub(crate) fn publish(out: &Path, all: &[Merged]) {
     if all.is_empty() {
         return;
     }
-    crate::manifest::announce(out, all.iter().map(|m| (m.month.as_str(), m.rows as u64, m.part.0.as_path())));
-    for m in all {
-        fs::rename(&m.part.0, out.join(format!("{}.parquet", m.month))).unwrap(); // atomic: readers see the old month or the new one, never half
+    let place = |m: &Merged| out.join(format!("{}.parquet", m.month));
+    if let Some(m) = all.iter().find(|m| crate::manifest::stamp(&place(m)).is_ok_and(|now| m.was != Some(now))) {
+        panic!("{} was changed by another program while this run was at work. No month was put in its place: run again", place(m).display());
     }
-    crate::manifest::placed(out);
+    crate::manifest::announce(out, all.iter().map(|m| (m.month.as_str(), m.rows as u64, m.part.0.as_path())));
+    for (i, m) in all.iter().enumerate() {
+        // atomic: readers see the old month or the new one, never half
+        fs::rename(&m.part.0, place(m)).unwrap_or_else(|e| {
+            panic!("cannot put {} in its place: {e}. {i} of {} months are in theirs, and no row is lost: the next run goes on from there", place(m).display(), all.len())
+        });
+    }
 }
 
 /// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts. Nothing is replaced yet.
@@ -566,7 +574,8 @@ impl<'a> Plan<'a> {
 pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> Merged {
     let mut rows = Rows::default();
     let existing = out.join(format!("{month}.parquet"));
-    if existing.exists() {
+    let was = crate::manifest::stamp(&existing).ok();
+    if was.is_some() {
         for b in month_reader(&existing).with_batch_size(READ_ROWS).build().unwrap() {
             rows.add(&b.unwrap_or_else(|e| unreadable(&existing, &e)), false);
         }
@@ -576,7 +585,6 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
     let copies = rows.read - had;
     let f = rows.fold();
     let schema = month_schema();
-    fs::create_dir_all(out).unwrap();
     let tmp = Scratch(out.join(format!("{month}.parquet.part")));
     let mut w = month_writer(&tmp.0);
     let plan = Plan::new(&rows, &f, agent);
@@ -587,7 +595,7 @@ pub(super) fn merge_month_in_groups(parts_dir: &Path, month: &str, out: &Path, a
         w.flush().unwrap(); // closes the row group
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    Merged { month: month.into(), rows: f.order.len(), copies, part: tmp }
+    Merged { month: month.into(), rows: f.order.len(), copies, part: tmp, was }
 }
 
 /// What a partial merge did.
@@ -650,6 +658,7 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::arrow_writer::compute_leaves;
     let existing = out.join(format!("{month}.parquet"));
+    let was = crate::manifest::stamp(&existing).ok();
     let file = fs::File::open(&existing).ok()?;
     let schema = month_schema();
     let old = parquet::file::metadata::ParquetMetaDataReader::new()
@@ -708,7 +717,6 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         }
         fresh_days.push((d, start..start + rows.len()));
     }
-    fs::create_dir_all(out).unwrap();
     let tmp = Scratch(out.join(format!("{month}.parquet.part")));
     let (mut w, factory) = month_writer(&tmp.0).into_serialized_writer().unwrap();
     if w.schema_descr().root_schema() != old.file_metadata().schema() {
@@ -758,5 +766,5 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
         }
     }
     w.into_inner().unwrap().sync_all().unwrap(); // the month is on disk before _state.tsv can point past it
-    Some((Merged { month: month.into(), rows: n_rows, copies, part: tmp }, Partial { copied, groups: of_group.len(), passes }))
+    Some((Merged { month: month.into(), rows: n_rows, copies, part: tmp, was }, Partial { copied, groups: of_group.len(), passes }))
 }

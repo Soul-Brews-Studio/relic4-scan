@@ -38,6 +38,25 @@ macro_rules! eprint {
         let _ = ::std::write!(::std::io::stderr(), $($x)*);
     }};
 }
+/// The same for stdout (`relic-scan log | head`): what was asked goes on to its end, and to its exit code.
+#[cfg(not(test))]
+#[macro_export]
+macro_rules! println {
+    ($($x:tt)*) => {{
+        use ::std::io::Write as _;
+        if let Err(e) = ::std::writeln!(::std::io::stdout(), $($x)*) {
+            $crate::not_printed(e);
+        }
+    }};
+}
+
+/// Without a reader there is nothing to do; without room on the disk the output is not whole, and must not pass for it.
+pub fn not_printed(e: std::io::Error) {
+    if e.kind() != std::io::ErrorKind::BrokenPipe {
+        eprintln!("relic-scan: cannot write the output: {e}");
+        std::process::exit(1);
+    }
+}
 
 pub mod carry;
 pub mod config;
@@ -183,9 +202,7 @@ pub fn default_agent() -> String {
 /// month's. More than one: a release before v26.12.23 took the name of the day for the months it wrote. None: it has no rows yet.
 pub(crate) fn agents_of(out: &std::path::Path) -> Vec<String> {
     use arrow::array::{Array, ListArray, StringArray};
-    let mut months: Vec<_> = std::fs::read_dir(out).into_iter().flatten().flatten().filter(|e| meta::month_of(&e.file_name().to_string_lossy()).is_some())
-        .map(|e| e.path()).collect();
-    months.sort();
+    let months: Vec<_> = manifest::months_in(out).iter().map(|m| out.join(format!("{m}.parquet"))).collect();
     let name = |p: &std::path::PathBuf| {
         let b = parse::merge::open_month(p).ok()?;
         let mask = parquet::arrow::ProjectionMask::columns(b.parquet_schema(), ["machines"]);
@@ -277,13 +294,35 @@ pub fn lock_after_a_run(dir: &std::path::Path) -> Option<std::fs::File> {
     Some(f)
 }
 
+/// Err: another folder is at this path than the one that was locked, as when a new index takes the place of an old one
+/// (AGENTS.md). What the run has in hand is of the old one.
+pub fn still_holds(lock: &std::fs::File, outp: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let file = |m: std::io::Result<std::fs::Metadata>| m.ok().map(|m| (m.dev(), m.ino()));
+    if file(lock.metadata()).is_some_and(|f| file(std::fs::metadata(outp.join(".lock"))) == Some(f)) {
+        return Ok(());
+    }
+    Err(format!("{} is not the folder any more that this run began with, or its .lock was removed", outp.display()))
+}
+
+/// Make this folder inside OUT, but never OUT itself: one that was moved away while a run is at work would be there again, and the
+/// index that takes its place would land inside it.
+pub fn make_dir(outp: &std::path::Path, dir: &str) -> std::io::Result<()> {
+    let mut at = outp.to_path_buf();
+    dir.split('/').try_for_each(|name| {
+        at.push(name);
+        std::fs::create_dir(&at).or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
+    })
+}
+
 /// The OUT lock, or why it cannot be had.
 pub fn try_lock_out(outp: &std::path::Path) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(outp).map_err(|e| format!("cannot create {}: {e}", outp.display()))?;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(outp.join(".lock"))
         .map_err(|e| format!("cannot open {}/.lock: {e}", outp.display()))?;
     f.try_lock().map_err(|_| format!("another relic-scan is writing {} (wait for it, or use another --out)", outp.display()))?;
-    // the months that a run was writing when it was killed. Nobody else is at work here
+    // the rows and the months that a run was writing when it was killed. Nobody else is at work here
+    let _ = std::fs::remove_dir_all(outp.join("_parts"));
     for e in std::fs::read_dir(outp).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".parquet.part")) {
         let _ = std::fs::remove_file(e.path());
     }

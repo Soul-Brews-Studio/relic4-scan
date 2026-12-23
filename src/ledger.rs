@@ -20,8 +20,8 @@
 //! last turn) is in the state that was left at it, or is read from the file again (`resume`).
 //! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
 //! ledger only the versions that begin with one of their first lines (#96: 713 MB on an M5 Mac, read whole every run).
-//! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only). The state is
-//! written first: after a run that did not come to its end, the versions it has read and not written down are added (`complete`).
+//! The first run with a ledger seeds it from _state.tsv by hashing each file up to where it was read (read only). After that a run
+//! writes its versions when their rows are in the months, and before the state: the ledger knows every version that the state has.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -90,12 +90,13 @@ impl Version {
 
 /// The ctx of each of these files at the version it was found to hold, in their order. What the version's lines say of the
 /// session is looked for in the `states` of the two files; when none was left at it (a copy that came later than the file it
-/// copies went on, or a run that was cut off), those lines are read again.
+/// copies went on, or a run that was cut off), or an older version left it (without a hash of its end) and may have lost a
+/// title, those lines are read again.
 pub fn resume<'a>(known: &[(String, Version)], states: impl Fn(&str) -> Vec<&'a crate::state::FileState> + Sync, threads: usize) -> Vec<crate::parse::Ctx> {
     let paths: Vec<String> = known.iter().map(|x| x.0.clone()).collect();
     each_path(&paths, threads, |i, p| {
         let v = &known[i].1;
-        let left = [p, &v.path].into_iter().flat_map(&states).find(|s| v.is_of(s) && s.ctx.says());
+        let left = [p, &v.path].into_iter().flat_map(&states).find(|s| v.is_of(s) && s.tail_hash.is_some() && s.ctx.says());
         v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
     })
 }
@@ -176,9 +177,9 @@ fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Versio
     }
 }
 
-/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed. False: they could not
+/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed. Err: they could not
 /// be written.
-pub fn append(out: &Path, vs: &[(Version, &str)]) -> bool {
+pub fn append(out: &Path, vs: &[(Version, &str)]) -> Result<(), String> {
     let p = path(out);
     let mut lines = if p.exists() { String::new() } else { format!("{HEAD}\n") };
     let at = chrono::Utc::now().timestamp();
@@ -187,30 +188,9 @@ pub fn append(out: &Path, vs: &[(Version, &str)]) -> bool {
         lines += &format!("{}\t{}\t{}\t{}\t{}\t{last_ms}\t{}\t{at}\t{how}\n", v.first, v.lines, v.bytes, hex(&v.chain), v.session, v.path);
     }
     if vs.is_empty() {
-        return true;
+        return Ok(());
     }
-    let wrote = crate::append_to(&p, lines.as_bytes());
-    if let Err(e) = &wrote {
-        eprintln!("ledger: cannot write {}: {e} (the next run tries again)", p.display());
-    }
-    wrote.is_ok()
-}
-
-/// The versions of the state that the ledger lacks, added to it. How many.
-pub fn complete(out: &Path, st: &HashMap<String, crate::state::FileState>) -> usize {
-    let mut lacks: HashMap<(i64, Chain), Vec<(&String, &crate::state::FileState)>> = HashMap::new();
-    for (p, s) in st.iter().filter(|x| x.1.ctx.lines > 0 && x.1.ctx.chain != Chain::default()) {
-        lacks.entry((s.ctx.lines, s.ctx.chain)).or_default().push((p, s));
-    }
-    let firsts: HashSet<i64> = st.values().map(|s| s.ctx.first).collect();
-    read(out, |first| firsts.contains(&first), |v| {
-        if let Some(of) = lacks.get_mut(&(v.lines, v.chain)) {
-            of.retain(|x| !v.may_be(x.0));
-        }
-    });
-    let mut vs: Vec<(Version, &str)> = lacks.into_values().flatten().map(|(p, s)| (Version::of(p, &s.ctx), "read")).collect();
-    vs.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-    if append(out, &vs) { vs.len() } else { 0 }
+    crate::append_to(&p, lines.as_bytes()).map_err(|e| format!("cannot write {}: {e}", p.display()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -327,7 +307,9 @@ pub fn seed(out: &Path, st: &mut HashMap<String, crate::state::FileState>, threa
     if vs.is_empty() && !path(out).exists() {
         let _ = fs::write(path(out), format!("{HEAD}\n"));
     }
-    append(out, &vs);
+    if let Err(e) = append(out, &vs) {
+        eprintln!("ledger: {e} (the next run tries again)");
+    }
     vs.len()
 }
 

@@ -95,7 +95,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let out = out_path;
     let t0 = std::time::Instant::now();
     let outp = std::path::Path::new(&out);
-    let _lock = match lock {
+    let lock = match lock {
         Some(l) => Some(l),
         None if dry_run => None,
         None => Some(lock_out(outp)),
@@ -119,12 +119,13 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     if !given && agent != default_agent() {
         eprintln!("run: the rows of this index are of {agent}, as this machine was called when it was made; new rows are too");
     }
-    let months_changed = crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e));
-    for c in &months_changed {
-        eprintln!("run: {c}. {}", c.advice());
+    let mut months_changed = crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e));
+    crate::manifest::say("run", &months_changed);
+    for l in crate::manifest::lost(outp).iter().filter(|l| !months_changed.iter().any(|c| c.month == l.month)) {
+        eprintln!("run: {l}; `relic-scan seals --verify` says what to do");
     }
     if !dry_run {
-        crate::manifest::note(outp, &months_changed);
+        crate::manifest::take(outp, "run", &months_changed, None).unwrap_or_else(|e| fail(format!("{e}. No row was read")));
     }
     let _ = scan::take_unreadable();
     let _ = scan::take_vaults();
@@ -149,10 +150,6 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let mut st = state::load(outp);
     if !dry_run {
         ask_once(&mut st, threads);
-        if crate::manifest::unended(outp) {
-            let n = ledger::complete(outp, &st);
-            eprintln!("run: the last run did not come to its end; this one goes on from what it wrote ({} versions were not in the ledger)", num(n as u64));
-        }
     }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
@@ -323,7 +320,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let report = Report {
         dry_run, new, grown, rewritten, unchanged, gone: gone as u64, before_range: early, files: jobs.len() as u64, bytes,
-        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed, months_changed,
+        unreadable: unreadable.len() as u64, copies: copies.len() as u64, resumed, past_changed, months_changed: months_changed.clone(),
         scan_secs: t_scan, ..Default::default()
     };
     let range_label = range.as_ref().map(|g| g.label.clone());
@@ -363,10 +360,8 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // where a known version goes on, or stands for the file: with all its lines said of the session
     let resumes = known.len();
     known.extend(copies.iter().cloned());
-    let mut ctxs = if known.is_empty() { vec![] } else {
-        let gone = state::load_gone(outp);
-        ledger::resume(&known, |p| left.get(p).into_iter().chain(st.get(p)).chain(gone.get(p).into_iter().flatten()).collect(), threads)
-    };
+    // (a state in _gone.tsv may be a part, what a carry found that no other state says)
+    let mut ctxs = ledger::resume(&known, |p| left.get(p).into_iter().chain(st.get(p)).collect(), threads);
     let copied = ctxs.split_off(resumes);
     let mut ctxs: HashMap<&String, parse::Ctx> = known.iter().map(|x| &x.0).zip(ctxs).collect();
     for j in jobs.iter_mut() {
@@ -382,6 +377,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     }
     let sizes: std::collections::HashMap<String, (u64, u64, u64)> =
         r.files.iter().map(|f| (f.path.clone(), (f.dev, f.ino, f.size))).collect();
+    // Another folder can stand at this path by now, as when a new index takes the place of an old one: what the run has in hand is of
+    // the old one
+    let holds = || lock.as_ref().map_or(Ok(()), |l| still_holds(l, outp));
+    let not_yet = |e: String| -> ! { fail(format!("{e}. The state is as it was: the next run reads the same lines again")) };
+    let still = || holds().unwrap_or_else(|e| not_yet(e));
+    still();
     PHASE.store(2, Relaxed);
     let parse::Parsed { ctx: done, bad_lines, unknown_types } = if jobs.is_empty() { Default::default() } else { parse::run_counted(jobs, outp, &agent, threads, jt_compat, false, range.as_ref()) };
     if CANCEL.load(Relaxed) && PHASE.load(Relaxed) == 2 {
@@ -390,7 +391,10 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     if !unknown_types.is_empty() {
         eprintln!("run: {}", drift::say(&unknown_types));
     }
-    let report = Report { bad_lines, unknown_types, ..report };
+    // the list of the months is first, then the ledger, and last the state, which says what no run reads again
+    still();
+    months_changed.extend(crate::manifest::placed(outp, "run").unwrap_or_else(|e| not_yet(e)));
+    let report = Report { bad_lines, unknown_types, months_changed, ..report };
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
         read.push((ledger::Version::of(&p, &c), "read"));
@@ -406,15 +410,18 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         read.push((ledger::Version { path: p.clone(), ..v.clone() }, "copy"));
         st.insert(p.clone(), state::FileState::of(p, file, c, (v.path != *p).then(|| v.path.clone())));
     }
+    still();
+    ledger::append(outp, &read).unwrap_or_else(|e| not_yet(e));
     state::keep_gone(outp, left.into_iter().map(|(p, s)| (p, vec![s])).collect(), &st, state::then); // before the state forgets them
+    still();
     state::save(outp, &st);
-    // after the state: a version that is known while its file is new would keep the file from being read
-    let told = ledger::append(outp, &read);
+    crate::manifest::settled(outp);
+    holds().unwrap_or_else(|e| fail(format!("{e}. All that this run read is in it, wherever it is now, and its next run makes the tables")));
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();
     PHASE.store(4, Relaxed);
     // the folders the walk was refused, for Health (the list may be long: the page shows the first ones)
-    let _ = std::fs::create_dir_all(outp.join("meta"));
+    let _ = make_dir(outp, "meta");
     let _ = std::fs::write(outp.join("meta").join("unreadable.json"),
                            serde_json::json!({"count": unreadable.len(), "folders": unreadable.iter().take(500).collect::<Vec<_>>(),
                                               "files": unopenable.len(), "file_list": unopenable.iter().take(500).collect::<Vec<_>>()}).to_string());
@@ -428,7 +435,6 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let m = meta::build(outp, &agent, &st, threads);
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
-    let seals = crate::manifest::entries(outp);
     map::build(outp, &agent);
     let t_map = t2.elapsed().as_secs_f64();
     eprintln!("run: done in {:.1}s · state {} files -> {}/_state.tsv", t0.elapsed().as_secs_f64(), num(st.len() as u64), out);
@@ -443,12 +449,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         format!("{} {}{}", ui::dim("→"), tilde(&out), range.as_ref().map(|g| ui::dim(&format!(" · only {}", g.human()))).unwrap_or_default()),
         format!("{} relic-scan serve{kind_flag}   {} relic-scan tui{kind_flag}", ui::pink("▸"), ui::pink("▸")),
     ]));
-    let report = finish(report, changes, Some((m.rows, m.sessions)));
-    // last: until they are written, the next run finds and says again what this one found
-    if crate::manifest::write(outp, &seals) && told {
-        crate::manifest::settled(outp);
-    }
-    report
+    finish(report, changes, Some((m.rows, m.sessions)))
 }
 
 /// What the state of a file says of its session can be wrong when an older version left it: a file that was put back, moved or
@@ -583,6 +584,34 @@ mod tests {
         assert!(agent_for(&out, Some("t@y".into())).is_err(), "two machines in one index");
         assert_eq!(agent_for(&d, Some("t@y".into())).as_deref(), Ok("t@y"), "a new one takes the name it is given");
         assert_eq!(agent_for(&d, None), Ok(default_agent()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another folder is put at the path of the index while a run is at work, as when a new one takes its place: the state of the old
+    /// one must not come into it.
+    #[test]
+    fn a_run_does_not_write_its_state_into_another_index() {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-swapped", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (root, out) = (d.join("root"), d.join("out"));
+        std::fs::create_dir_all(root.join(".claude/projects/-w")).unwrap();
+        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-07-01T00:00:00.000Z","message":{"role":"user","content":"hello"}}"#;
+        let write = |body: String| std::fs::write(root.join(".claude/projects/-w/0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl"), body).unwrap();
+        write(format!("{line}\n"));
+        run_inner(args(&root, &out, false), None, false);
+        write(format!("{line}\n{}\n", line.replace("hello", "again")));
+        let state = || std::fs::read(out.join("_state.tsv")).unwrap();
+        let (before, held) = (state(), try_lock_out(&out).unwrap());
+        std::fs::remove_file(out.join(".lock")).unwrap(); // the lock of another folder is another file
+        std::fs::write(out.join(".lock"), "").unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(args(&root, &out, false), Some(held), true)));
+        let why = *r.unwrap_err().downcast::<String>().unwrap();
+        assert!(why.contains("is not the folder any more that this run began with") && state() == before, "{why}");
+        assert_eq!(run_inner(args(&root, &out, false), None, false).grown, 1);
+        assert_ne!(state(), before);
+        // one that was moved away is not made anew, or the index that takes its place would land inside it
+        assert!((0..2).all(|_| make_dir(&out, "meta/cache").is_ok()) && out.join("meta/cache").is_dir());
+        assert!(make_dir(&d.join("away"), "meta/cache").is_err() && !d.join("away").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

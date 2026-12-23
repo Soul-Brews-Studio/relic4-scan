@@ -138,6 +138,7 @@ fn a_seal_sees_other_text_and_other_types() {
         replace(name, &|s| std::sync::Arc::new(LargeStringArray::from_iter(s.iter())));
     }
     assert_eq!((state(), check(&out, true)), (Now::Text, Ok(vec![other])));
+    build_at(&out, "2026-08");
     let late = d.join("late.jsonl");
     fs::write(&late, lines(4, 1)).unwrap();
     crate::parse::run(vec![crate::parse::Job { path: late.display().to_string(), size: 1, verdict: String::new(), ctx: Default::default() }], &out, "t@x", 2, false, false, None);
@@ -214,7 +215,7 @@ fn job(p: &Path) -> crate::parse::Job {
     crate::parse::Job { path: p.display().to_string(), size: fs::metadata(p).unwrap().len(), verdict: String::new(), ctx: Default::default() }
 }
 
-/// One run over these files, up to where it renews the seals.
+/// One run over these files, up to where it brings the list up to its months.
 fn merge(out: &Path, files: &[&Path]) {
     crate::parse::run(files.iter().map(|p| job(p)).collect(), out, "t@x", 2, false, false, None);
 }
@@ -224,44 +225,97 @@ fn put(from: &[u8], to: &Path) {
     fs::write(to, from).unwrap();
 }
 
-/// A run that is killed after its months are in place leaves them without a new seal. That is no damage, and a copy from before put
-/// over it is a loss.
+/// A run that is killed after its months are in place leaves them without a new seal. That is no damage. What it read is read again,
+/// so only the rows of the list are missed when a file goes or an older copy is put over it.
 #[test]
 fn a_run_that_did_not_come_to_its_end_is_known() {
     let d = tmp("unended");
-    let (a, b, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("out"));
-    fs::write(&a, lines(2, 3)).unwrap();
-    fs::write(&b, lines(3, 4)).unwrap();
+    let (a, b, c, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("c.jsonl"), d.join("out"));
+    for (p, day, n) in [(&a, 2, 3), (&b, 3, 4), (&c, 4, 5)] {
+        fs::write(p, lines(day, n)).unwrap();
+    }
     merge(&out, &[&a]);
-    assert!(unended(&out));
     let had = build_at(&out, "2026-08").remove(0);
-    assert!(!unended(&out) && !out.join("_unsealed.tsv").exists());
+    assert!(!out.join("_unsealed.tsv").exists());
     let f = out.join("2026-07.parquet");
     let copy = fs::read(&f).unwrap();
     merge(&out, &[&b]);
-    let now = rows_now(&f);
+    let (one, now) = (fs::read(&f).unwrap(), rows_now(&f));
     let state = || verify(&out).unwrap().remove(0).1;
-    assert!(now > had.rows && unended(&out));
+    assert!(now > had.rows);
+    // the same at another time: a copy tool, or a disk that keeps only whole seconds
+    put(&one, &f);
     assert_eq!((state(), check(&out, true)), (Now::Unsealed(now), Ok(vec![])));
     assert!(!state().is_bad() && !state().is_right() && as_sealed(&out, "2026-07").unwrap_err().contains("`relic-scan run`"));
-    let new = fs::read(&f).unwrap();
+    // the file from before that run: nothing is missing, its rows come again
     put(&copy, &f);
-    let lost = check(&out, true).unwrap();
-    assert_eq!(lost, [Changed { month: "2026-07".into(), had: now, now: had.rows, gone: false, same_keys: false }], "the late rows are not in the copy");
-    assert_eq!(state(), Now::Changed(had.rows), "though it is the file that was sealed");
-    put(&new, &f);
-    assert_eq!(check(&out, true).unwrap(), []);
-    // what a run found goes with it when it dies, and the next one says it: the file that its merge made hides the loss
-    note(&out, &lost);
-    assert_eq!(check(&out, true).unwrap(), []);
-    let gone = Changed { month: "2026-07".into(), had: now + 1, now: 0, gone: true, same_keys: false };
-    note(&out, std::slice::from_ref(&gone));
-    assert_eq!(check(&out, true).unwrap(), [gone]);
+    assert_eq!((state(), check(&out, true)), (Now::Matches, Ok(vec![])));
+    fs::remove_file(&f).unwrap();
+    let gone = Changed { month: "2026-07".into(), had: had.rows, now: 0, gone: true, same_keys: false };
+    assert_eq!(check(&out, true), Ok(vec![gone.clone()]));
+    // a file that a killed run wrote and that has fewer rows than the list hides no loss (a merge into a month that was gone)
+    put(&one, &f);
+    announce(&out, [("2026-07", 1, f.as_path())].into_iter());
+    rewrite(&f, |b| b.slice(0, 1));
+    fs::write(out.join("_unsealed.tsv"), format!("merged\t2026-07\t1\t{}\n", fs::metadata(&f).unwrap().len())).unwrap();
+    assert_eq!(check(&out, true).unwrap(), [Changed { now: 1, gone: false, ..gone }]);
+    // killed twice, and then the file of the first of them is there
+    put(&copy, &f);
+    fs::remove_file(out.join("_unsealed.tsv")).unwrap();
     build_at(&out, "2026-08");
-    assert_eq!((state(), check(&out, true)), (Now::Matches, Ok(vec![])));
-    // killed before the first month was put in its place: nothing is missing, and a new month was not there yet
-    announce(&out, [("2026-07", 99, a.as_path()), ("2026-09", 5, b.as_path())].into_iter());
-    assert_eq!((state(), check(&out, true)), (Now::Matches, Ok(vec![])));
+    merge(&out, &[&b]);
+    let one = fs::read(&f).unwrap();
+    take(&out, "test", &[], None).unwrap();
+    merge(&out, &[&c]);
+    take(&out, "test", &[], None).unwrap();
+    assert_eq!((state(), check(&out, true), out.join("_unsealed.tsv").exists()), (Now::Matches, Ok(vec![]), false));
+    put(&one, &f);
+    assert_eq!(check(&out, true).unwrap().iter().map(|c| c.lost()).collect::<Vec<_>>(), [true]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Somebody changes a month while a run is at work: the run that would seal what is there says it, and it is not forgotten.
+#[test]
+fn what_happens_to_a_month_during_a_run_is_seen() {
+    let d = tmp("during");
+    let (a, b, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("out"));
+    fs::write(&a, lines(2, 3) + &lines(2, 3).replace("2026-07", "2026-06")).unwrap();
+    fs::write(&b, lines(3, 4)).unwrap();
+    merge(&out, &[&a]);
+    take(&out, "test", &[], None).unwrap();
+    let (june, july) = (out.join("2026-06.parquet"), out.join("2026-07.parquet"));
+    let (had, whole) = (rows_now(&july), fs::read(&july).unwrap());
+    // before the merge, and between the merge and the place: it stops, with nothing put in place
+    rewrite(&july, |b| b.slice(0, 1));
+    assert!(before_merge(&out, "2026-07").unwrap_err().contains("was changed by another program while this run was at work"));
+    fs::remove_file(&july).unwrap();
+    assert!(before_merge(&out, "2026-07").unwrap_err().contains("went away while this run was at work"));
+    put(&whole, &july);
+    take(&out, "test", &[], None).unwrap();
+    let parts = out.join("_parts");
+    crate::parse::run(vec![job(&b)], &d.join("other"), "t@x", 2, false, true, None);
+    assert!(fs::rename(d.join("other/_parts"), &parts).is_ok());
+    let m = crate::parse::merge_month(&parts, "2026-07", &out, "t@x");
+    rewrite(&july, |b| b.slice(0, 1));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::parse::publish(&out, &[m])));
+    assert!(r.is_err() && rows_now(&july) == 1 && !out.join("_unsealed.tsv").exists());
+    // when its months are in their places: one that it wrote is cut, and one that it did not touch goes
+    put(&whole, &july);
+    take(&out, "test", &[], None).unwrap();
+    merge(&out, &[&b]);
+    let now = rows_now(&july);
+    assert_eq!(placed(&out, "test"), Ok(vec![]));
+    build_at(&out, "2026-08");
+    put(&whole, &july);
+    take(&out, "test", &[], None).unwrap();
+    merge(&out, &[&b]);
+    rewrite(&july, |b| b.slice(0, had as usize));
+    let of_june = rows_now(&june);
+    fs::remove_file(&june).unwrap();
+    let lost = |month: &str, had, now, gone| Changed { month: month.into(), had, now, gone, same_keys: false };
+    assert_eq!(placed(&out, "test").unwrap(), [lost("2026-06", of_june, 0, true), lost("2026-07", now, had, false)]);
+    assert_eq!(super::lost(&out).iter().map(|l| (l.month.as_str(), l.rows)).collect::<Vec<_>>(), [("2026-06", of_june), ("2026-07", now - had)]);
+    assert_eq!(check(&out, true), Ok(vec![]), "the list is as the files are");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -293,7 +347,7 @@ fn damage_that_keeps_size_and_time_stops_a_run_before_it_writes() {
     let why = before_merge(&out, "2026-07").unwrap_err();
     assert!(why.contains("its size and time are") && why.contains("Put it back from a copy"), "{why}");
     let r = std::panic::catch_unwind(|| merge(&out, &[&b]));
-    assert!(r.is_err() && fs::read(&f).unwrap() == bad && !unended(&out), "nothing was put in place");
+    assert!(r.is_err() && fs::read(&f).unwrap() == bad && !out.join("_unsealed.tsv").exists(), "nothing was put in place");
     assert_eq!(check(&out, true), Ok(vec![]), "a run without a row for the month does not read it");
     let whole = fs::read(&list).unwrap();
     let mut older: serde_json::Value = serde_json::from_slice(&whole).unwrap();
@@ -315,25 +369,102 @@ fn damage_that_keeps_size_and_time_stops_a_run_before_it_writes() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// A month that lost rows is a loss until it has them again, whatever the runs since then have sealed.
+/// A month that lost rows is a loss until it has them again: rows that come later do not make up for them, and a copy that is put
+/// back lacks the ones that came after it.
 #[test]
 fn a_loss_is_known_until_the_rows_are_back() {
     let d = tmp("still-lost");
+    let (a, b, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("out"));
+    fs::write(&a, lines(2, 3)).unwrap();
+    fs::write(&b, lines(3, 40)).unwrap();
+    let f = out.join("2026-07.parquet");
+    let lacks = || lost(&out).iter().map(|l| l.rows).collect::<Vec<_>>();
+    // what a run finds first, and takes into the list
+    let run = || {
+        let found = check(&out, true).unwrap();
+        take(&out, "test", &found, None).unwrap();
+        found
+    };
+    merge(&out, &[&a]);
+    run();
+    let (good, had) = (fs::read(&f).unwrap(), rows_now(&f));
+    rewrite(&f, |b| b.slice(0, 2));
+    let found = run();
+    assert_eq!(found, [Changed { month: "2026-07".into(), had, now: 2, gone: false, same_keys: false }]);
+    assert_eq!((run(), lacks()), (vec![], vec![had - 2]), "said once, and kept");
+    assert!(lost(&out)[0].to_string().starts_with(&format!("the month 2026-07 lacks {} that it had (found on 20", rows(had - 2))));
+    // many rows come in: more than it had
+    merge(&out, &[&b]);
+    run();
+    let now = rows_now(&f);
+    assert!(now > had && lacks() == [had - 2]);
+    // it goes as a whole, and then the copy from before all this is put back
+    let whole = fs::read(&f).unwrap();
+    fs::remove_file(&f).unwrap();
+    assert!(run()[0].gone && lacks() == [had - 2 + now]);
+    put(&good, &f);
+    let found = run();
+    assert_eq!(found, [Changed { month: "2026-07".into(), had: 0, now: had, gone: false, same_keys: false }]);
+    assert!(found[0].to_string().contains(&format!("is there again, with {}", rows(had))) && !found[0].lost());
+    assert_eq!((run(), lacks()), (vec![], vec![now - 2]), "what came after the copy is missing");
+    // the one from before it went brings these back as well; and what a run writes that is killed then brings nothing back
+    put(&whole, &f);
+    assert_eq!((run()[0].had, lacks()), (had, vec![had - 2]));
+    fs::remove_file(&f).unwrap();
+    run();
+    merge(&out, &[&b]);
+    assert_eq!((run(), lacks()), (vec![], vec![had - 2 + now]));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The system does not give the file: no damage, and nobody is sent to a copy.
+#[test]
+fn a_file_that_may_not_be_read_is_not_damaged() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("closed");
     let (a, out) = (d.join("a.jsonl"), d.join("out"));
     fs::write(&a, lines(2, 3)).unwrap();
     merge(&out, &[&a]);
-    let had = build_at(&out, "2026-08").remove(0).rows;
-    let f = out.join("2026-07.parquet");
-    let good = fs::read(&f).unwrap();
-    rewrite(&f, |b| b.slice(0, 2));
-    let lost = check(&out, true).unwrap();
-    let log = |c: &[Changed]| crate::scanlog::append(&out, serde_json::json!({"job": "index", "months_changed": c}), vec![]);
-    log(&lost);
-    log(&[Changed { month: "2026-07".into(), had: 1, now: 2, gone: false, same_keys: false }]);
     build_at(&out, "2026-08");
-    assert_eq!((check(&out, true).unwrap(), still_lost(&out)), (vec![], vec![Changed { month: "2026-07".into(), had, now: 2, gone: false, same_keys: false }]));
-    put(&good, &f);
-    assert_eq!(still_lost(&out), []);
+    let mode = |m| fs::set_permissions(out.join("2026-07.parquet"), fs::Permissions::from_mode(m)).unwrap();
+    mode(0);
+    if fs::File::open(out.join("2026-07.parquet")).is_err() { // root may read it all the same
+        let why = check(&out, true).unwrap_err();
+        assert!(why.contains("Permission denied") && why.contains("nothing is to be put back") && !why.contains("from a copy"), "{why}");
+        let now = verify(&out).unwrap().remove(0).1;
+        assert!(matches!(&now, Now::Closed(e) if e.contains("Permission denied")) && now.is_bad(), "{now:?}");
+        assert!(before_merge(&out, "2026-07").unwrap_err().contains("nothing is to be put back"));
+    }
+    mode(0o444);
+    assert_eq!(verify(&out).unwrap()[0].1, Now::Matches);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Without its list an index still has its months; and a `carry` that was killed is said until it is given again.
+#[test]
+fn an_index_without_a_list_and_a_carry_without_an_end() {
+    let d = tmp("no-list");
+    let (a, old, out) = (d.join("a.jsonl"), d.join("old"), d.join("out"));
+    fs::write(&a, lines(2, 3)).unwrap();
+    merge(&out, &[&a]);
+    let n = rows_now(&out.join("2026-07.parquet"));
+    fs::remove_file(out.join("_unsealed.tsv")).unwrap();
+    assert_eq!(verify(&out).unwrap().iter().map(|x| (x.0.month.as_str(), &x.1)).collect::<Vec<_>>(), [("2026-07", &Now::Unknown(n))]);
+    fs::create_dir_all(&old).unwrap();
+    let marks = || fs::read_to_string(out.join("_unsealed.tsv")).unwrap_or_default().lines().filter(|l| l.starts_with("carry")).count();
+    begin_carry(&out, &old);
+    begin_carry(&out, &d);
+    take(&out, "test", &[], None).unwrap();
+    settled(&out);
+    assert_eq!(marks(), 2, "a run does not end them");
+    end_carry(&out, &old);
+    assert_eq!(marks(), 1);
+    begin_carry(&out, &old);
+    fs::remove_dir(&old).unwrap();
+    take(&out, "test", &[], None).unwrap();
+    assert_eq!(marks(), 1, "what is not there any more is said once");
+    end_carry(&out, &d);
+    assert!(!out.join("_unsealed.tsv").exists());
     let _ = fs::remove_dir_all(&d);
 }
 

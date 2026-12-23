@@ -30,7 +30,6 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::num;
 use list::{differ, is_seal, month_of, months_of, notes, object, rows_sealed, seal_of, seals_of_store, stored_list, three_years};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -370,7 +369,7 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let head = |key: &str| client.head(key).or_else(|_| client.head(key));
     let answers = crate::ledger::each_path(&ask, 8, |_, m| head(&key_of(m)));
     // why a month is not sent
-    let (lost, mut why) = (std::cell::LazyCell::new(|| crate::manifest::still_lost(&o.out)), BTreeMap::new());
+    let (lost, mut why) = (std::cell::LazyCell::new(|| crate::manifest::lost(&o.out)), BTreeMap::new());
     let mut unasked = vec![];
     for (month, answer) in ask.into_iter().zip(answers) {
         let key = key_of(&month);
@@ -428,13 +427,13 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
         };
         let month = month_of(&t.key);
         // Only the file that was sealed goes: another one must not replace a good copy, nor pass for one. Nor does a month that
-        // lost rows here before a run sealed what was left, unless its copy there is known to have no more rows than that.
+        // lacks rows here that it had, unless its copy there is known to have no more rows than the file here.
         let bad = month.as_ref().filter(|_| action != "same").and_then(|m| {
             let fewer = || {
                 let c = lost.iter().find(|c| status == 200 && c.month == *m)?;
                 let (here, copy) = (seal_of(&ours, m, Some(size)), seal_there(None, m, remote.as_deref(), held));
                 let more = copy.and_then(|s| rows_sealed(&s)).is_none_or(|n| here.and_then(|s| rows_sealed(&s)).is_none_or(|h| n > h));
-                more.then(|| format!("it lost rows here, {} of {} were left", num(c.now), num(c.had)))
+                more.then(|| format!("it lacks {} here that it had", crate::manifest::rows(c.rows)))
             };
             crate::manifest::as_sealed(&o.out, m).err().or_else(fewer)
         });

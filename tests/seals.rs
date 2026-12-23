@@ -177,6 +177,23 @@ fn a_run_that_failed_after_its_merge_is_no_damage() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A carry that did not come to its end: each run says to give it again, until that was done, and then nobody does.
+#[test]
+fn a_carry_without_an_end_is_said_until_it_is_given_again() {
+    let d = dir("uncarried");
+    let (root, out) = (d.join("a"), index(&d, "a", &["one"]));
+    let old = fs::canonicalize(index(&d, "old", &["one", "two"])).unwrap();
+    fs::remove_dir_all(d.join("old")).unwrap();
+    fs::write(out.join("_unsealed.tsv"), format!("carry\t{}\n", old.display())).unwrap();
+    let again = format!("`relic-scan carry {}` into this index did not come to its end: give it again", old.display());
+    assert!(run(&root, &out).contains(&again) && run(&root, &out).contains(&again));
+    let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    let said = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success() && said.contains("1 rows carried over") && !said.contains("give it again"), "{said}");
+    assert!(!out.join("_unsealed.tsv").exists() && !run(&root, &out).contains("give it again"));
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// The month's file is lost, and a run went on without it. `carry` into that index would take its rows for some that today's rules do
 /// not give, until they are there again; and a copy that is put back is not the file that the run left.
 #[test]
@@ -193,12 +210,38 @@ fn a_loss_is_not_forgotten_by_the_next_run() {
         let r = relic_scan(&["carry", old.to_str().unwrap(), "--out", out.to_str().unwrap()]);
         (r.status.code(), String::from_utf8_lossy(&r.stderr).into_owned())
     };
-    let (code, said) = carry();
-    assert!(code == Some(1) && said.contains("2026-07 is gone") && said.contains("Make a new index"), "{said}");
+    let refused = |n: &str| {
+        let (code, said) = carry();
+        assert!(code == Some(1) && said.contains(&format!("the month 2026-07 lacks {n} that it had")) && said.contains("Make a new index"), "{said}");
+        let r = relic_scan(&["seals", "--verify", "--out", out.to_str().unwrap()]);
+        let why = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(r.status.code() == Some(1) && why.contains(&format!("lacks {n} that it had")) && why.contains("`relic-scan carry` this one into it"), "{why}");
+    };
+    refused("3 rows");
+    assert!(run(&root, &out).contains("the month 2026-07 lacks 3 rows that it had"), "each run says it");
     put(&copy, &month);
     let said = run(&root, &out);
     assert!(said.contains("is not the one that the last run left: it had 1 row then, and has 3 rows now") && said.contains("came after the copy"), "{said}");
-    assert_eq!(carry().0, Some(0), "it has its rows again");
+    refused("1 row");
+    // the way that the message says: a new index, and this one carried into it
+    let new = d.join("new");
+    run(&root, &new);
+    let r = relic_scan(&["carry", out.to_str().unwrap(), "--out", new.to_str().unwrap()]);
+    let said = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success() && said.contains("lacks 1 row that it had") && said.contains("cannot be carried over"), "{said}");
+    assert!(seals(&new, &["--verify"]).0 == Some(0) && seals(&new, &[]).1[1].contains(" 4 "), "{:?}", seals(&new, &[]));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The list goes away, or a run is killed before it has one: the months are there, and `--verify` says so (#149).
+#[test]
+fn verify_needs_no_list() {
+    let d = dir("no-list");
+    let out = index(&d, "a", &["one", "two"]);
+    fs::remove_file(out.join("meta/months.json")).unwrap();
+    let (code, lines) = seals(&out, &["--verify"]);
+    assert!(code == Some(0) && lines[1].starts_with("2026-07") && lines[1].contains("no run knows it, 2 rows now"), "{lines:?}");
+    assert_eq!(seals(&out, &[]).0, Some(1), "there are no seals to show");
     let _ = fs::remove_dir_all(&d);
 }
 

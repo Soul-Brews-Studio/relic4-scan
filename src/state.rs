@@ -111,8 +111,13 @@ pub fn put(gone: &mut Gone, path: &str, s: FileState, fold: fn(FileState, FileSt
 
 /// No file has this path any more. One that may not be looked at is not gone, only closed to us.
 pub fn is_gone(path: &str) -> bool {
+    fs::metadata(path).is_err_and(|e| !is_there(&e))
+}
+
+/// A file that cannot be had for this reason can be there all the same.
+pub fn is_there(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
-    fs::metadata(path).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+    !matches!(e.kind(), NotFound | NotADirectory)
 }
 
 /// Does the file have a whole line from this byte on?
@@ -226,19 +231,19 @@ pub fn keep_gone(out: &Path, mut left: Gone, st: &HashMap<String, FileState>, fo
 
 fn write(out: &Path, name: &str, mut files: Vec<(&String, &FileState)>) {
     let tmp = crate::parse::Scratch(out.join(format!("{name}.part")));
-    let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap());
-    writeln!(w, "path\tdev\tino\tsize\toffset\tlines\tsession\tlast_ms\tprefix_len\tprefix_hash\tfirst\tchain\tcopy_of\tmodel\tcwd\ttitle\tbranch\tversion\tvia\tchat\tfrom_user\ttail_hash").unwrap();
+    let stop = |e: std::io::Error| -> ! { panic!("cannot write {}: {e}. It is as it was: the next run reads the same lines again", out.join(name).display()) };
+    let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap_or_else(|e| stop(e)));
+    writeln!(w, "path\tdev\tino\tsize\toffset\tlines\tsession\tlast_ms\tprefix_len\tprefix_hash\tfirst\tchain\tcopy_of\tmodel\tcwd\ttitle\tbranch\tversion\tvia\tchat\tfrom_user\ttail_hash").unwrap_or_else(|e| stop(e));
     files.sort_by_key(|x| x.0); // stable: the states of one path stay in their order
     for (k, s) in files {
         writeln!(w, "{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", s.dev, s.ino, s.size, s.ctx.offset, s.ctx.lines,
                  s.ctx.session, s.ctx.last_ms.map(|x| x.to_string()).unwrap_or_default(), s.prefix_len, s.prefix_hash, s.ctx.first,
                  crate::ledger::hex(&s.ctx.chain), s.copy_of.as_deref().unwrap_or(""), s.ctx.model,
                  tsv(&s.ctx.meta.cwd), tsv(&s.ctx.meta.title), tsv(&s.ctx.meta.branch), tsv(&s.ctx.meta.version),
-                 tsv(&s.ctx.meta.via), tsv(&s.ctx.meta.chat), tsv(&s.ctx.meta.from_user), s.tail_hash.map(|x| x.to_string()).unwrap_or_default()).unwrap();
+                 tsv(&s.ctx.meta.via), tsv(&s.ctx.meta.chat), tsv(&s.ctx.meta.from_user), s.tail_hash.map(|x| x.to_string()).unwrap_or_default()).unwrap_or_else(|e| stop(e));
     }
     // on disk before the rename, so a power cut can never leave a state that points past what was written
-    w.into_inner().unwrap().sync_all().unwrap();
-    fs::rename(&tmp.0, out.join(name)).unwrap();
+    w.into_inner().map_err(|e| e.into_error()).and_then(|f| f.sync_all()).and_then(|_| fs::rename(&tmp.0, out.join(name))).unwrap_or_else(|e| stop(e));
 }
 
 /// A value for a state column: tab and line breaks become spaces (a title can hold any text).

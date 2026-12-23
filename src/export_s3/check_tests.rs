@@ -231,8 +231,11 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     let s = Sent::new("export-s3-lost");
     // of the three rows that July has here now, one was in the file that was sent
     s.june_goes_and_july_grows();
-    let log = |had: u64| fs::write(s.d.join("out/_scans.jsonl"), format!(r#"{{"at":1,"months_changed":[{{"month":"2026-07","had":{had},"now":2}}]}}"#) + "\n").unwrap();
-    log(9);
+    let list = s.d.join("out/meta/months.json");
+    let whole = fs::read(&list).unwrap();
+    let mut seals: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+    seals["lost"] = serde_json::json!({"2026-07": {"rows": 7, "at": 1}});
+    fs::write(&list, seals.to_string()).unwrap();
     // the copy there has one row, so it is no better; it was sent with twenty
     assert_eq!(go(&s, "").0[0], "refused p/2026-07.parquet");
     let mut seals = s.json("meta/months.json");
@@ -242,13 +245,13 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     for how in ["", "overwrite", "verify"] {
         let (acts, r) = go(&s, how);
         assert_eq!((acts[0].as_str(), r.changed, r.refused + r.differs, s.says()), ("changed p/2026-07.parquet", 1, 0, first.clone()), "{how}: {r:?}");
-        assert!(r.notes.contains(&"2026-07: it lost rows here, 2 of 9 were left: not sent, and what the store has stays".to_string()), "{r:?}");
+        assert!(r.notes.contains(&"2026-07: it lacks 7 rows here that it had: not sent, and what the store has stays".to_string()), "{r:?}");
     }
-    // without a copy there it is the best there is; and once it has as many rows as it had, it goes as usual
+    // without a copy there it is the best there is; and once it has its rows again, it goes as usual
     s.put("2026-07.parquet", None);
     assert_eq!(go(&s, "").0[0], "upload p/2026-07.parquet");
     s.put("2026-07.parquet", Some(b"another file"));
-    log(3);
+    fs::write(&list, &whole).unwrap();
     assert_eq!((go(&s, "").1.refused, go(&s, "overwrite").0[0].as_str()), (1, "upload p/2026-07.parquet"));
 }
 

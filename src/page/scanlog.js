@@ -5,7 +5,8 @@ const zn = x => x ? x.toLocaleString() : `<span class="z">0</span>`;
 const files = n => `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
 // months whose file was not the one that the last run left when a run began: gone, cut, or written by another program
 const rowsN = n => `${fmt(n)} row${n === 1 ? "" : "s"}`;
-const changedText = c => c.gone ? `the file of ${c.month} is gone, ${rowsN(c.had)} with it` : c.now < c.had ? `${c.month} had ${rowsN(c.had)} and has ${fmt(c.now)}`
+const changedText = c => c.gone ? `the file of ${c.month} is gone, ${rowsN(c.had)} with it`
+  : !c.had ? `the file of ${c.month} is there again, with ${rowsN(c.now)}` : c.now < c.had ? `${c.month} had ${rowsN(c.had)} and has ${fmt(c.now)}`
   : c.same_keys ? `another program wrote the file of ${c.month} again (the same ${rowsN(c.had)} by their keys; their text may differ)`
   : `the file of ${c.month} is not the one that the run before left (${rowsN(c.had)} then, ${fmt(c.now)} now)`;
 const changedRows = e => (e.months_changed || []).map(changedText);

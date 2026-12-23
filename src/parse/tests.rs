@@ -8,6 +8,12 @@ pub fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// The rows of a run on their way to its months, in a folder that need not be there.
+fn spiller(parts: &Path) -> Spiller {
+    fs::create_dir_all(parts).unwrap();
+    Spiller::new(parts, 0)
+}
+
 /// As a run does with one month: it is merged, then put in its place. Its rows, and the new ones that went in.
 fn place(out: &Path, m: merge::Merged) -> (usize, usize) {
     let n = (m.rows, m.copies);
@@ -15,12 +21,15 @@ fn place(out: &Path, m: merge::Merged) -> (usize, usize) {
     n
 }
 pub fn merge_month(parts: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {
+    fs::create_dir_all(out).unwrap();
     place(out, super::merge_month(parts, month, out, agent))
 }
 pub fn merge_month_in_groups(parts: &Path, month: &str, out: &Path, agent: &str, group: usize, by_day: bool) -> (usize, usize) {
+    fs::create_dir_all(out).unwrap();
     place(out, merge::merge_month_in_groups(parts, month, out, agent, group, by_day))
 }
 pub(super) fn merge_month_partial(parts: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<(usize, merge::Partial)> {
+    fs::create_dir_all(out).unwrap();
     let (m, p) = merge::merge_month_partial(parts, month, out, agent, group)?;
     Some((place(out, m).0, p))
 }
@@ -598,7 +607,7 @@ fn a_line_that_stands_twice_in_a_file_is_one_source_there() {
     let out = d.join("out");
     // the same line in two files, twice in the first; read in any order, over two runs
     for run in [vec![("/a", 5), ("/b", 3), ("/a", 2)], vec![("/b", 9), ("/a", 4), ("/b", 1), ("/c", 7)]] {
-        let mut sp = Spiller::new(&d.join("parts"), 0);
+        let mut sp = spiller(&d.join("parts"));
         run.iter().for_each(|&(f, line)| sp.push(Raw { file: f.into(), line, ..row(1, "2026-07", 10) }));
         sp.flush();
         merge_month(&d.join("parts"), "2026-07", &out, "t@x");
@@ -618,7 +627,7 @@ fn a_row_names_only_the_files_that_hold_it() {
     let line = |line, text, file| [row("thinking", "", line, file), row("text", text, line, file)];
     // /a and /b begin their lines with the same empty thinking block; then nothing of them is new; then /c has a copy of a's line
     for run in [[line(1, "first", "/a"), line(2, "second", "/b")], [line(3, "x", "/x"), line(4, "y", "/x")], [line(1, "first", "/c"), line(5, "z", "/x")]] {
-        let mut sp = Spiller::new(&d.join("parts"), 0);
+        let mut sp = spiller(&d.join("parts"));
         run.into_iter().flatten().for_each(|r| sp.push(r));
         sp.flush();
         merge_month(&d.join("parts"), "2026-07", &out, "t@x");
@@ -628,7 +637,7 @@ fn a_row_names_only_the_files_that_hold_it() {
     assert_eq!(rows, ["text|first|[t@x:/a:1, t@x:/c:1]", "text|second|[t@x:/b:2]", "text|x|[t@x:/x:3]", "text|y|[t@x:/x:4]", "text|z|[t@x:/x:5]",
                       "thinking||[t@x:/a:1, t@x:/b:2, t@x:/c:1, t@x:/x:3]"]);
     // a row that comes from another index with a list, as `carry` brings it: both lists are on it
-    let mut sp = Spiller::new(&d.join("parts"), 0);
+    let mut sp = spiller(&d.join("parts"));
     line(2, "second", "/old").into_iter().for_each(|r| sp.push(r));
     sp.flush();
     merge_month(&d.join("parts"), "2026-07", &d.join("other"), "t@x");
@@ -650,7 +659,7 @@ fn big_rows_are_written_out_before_there_are_many() {
     let d = tmp("spill");
     let (big, small) = (d.join("big"), d.join("small"));
     let files = |dir: &Path, m: &str| fs::read_dir(dir.join(m)).map_or(0, |r| r.count());
-    let mut sp = Spiller::new(&big, 0);
+    let mut sp = spiller(&big);
     sp.most = 1 << 20;
     for i in 0..60 {
         sp.push(row(i, if i % 6 == 0 { "2026-08" } else { "2026-07" }, 50_000));
@@ -659,7 +668,7 @@ fn big_rows_are_written_out_before_there_are_many() {
     assert_eq!(files(&big, "2026-08"), 0, "the month that holds the most goes first");
     sp.flush();
     assert_eq!((sp.wrote["2026-07"], sp.wrote["2026-08"]), ((50, 2_500_000), (10, 500_000)));
-    let mut one = Spiller::new(&small, 0);
+    let mut one = spiller(&small);
     (0..60).for_each(|i| one.push(row(i, if i % 6 == 0 { "2026-08" } else { "2026-07" }, 50_000)));
     assert_eq!(files(&small, "2026-07"), 0);
     one.flush();
