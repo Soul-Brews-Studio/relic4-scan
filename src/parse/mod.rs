@@ -195,6 +195,8 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let file: Arc<str> = Arc::from(path);
     let (mut nline, mut session, mut last) = (ctx.lines, ctx.session.clone(), ctx.last_ms);
     let (mut first, mut chain, mut turn) = (ctx.first, ctx.chain, ctx.model.clone());
+    // a file whose first line is lost, the one that names its session (Codex, omp), still has the id in its name (#147)
+    let named = engine::session_in_name(path);
     let mut smeta = ctx.meta.clone();
     let mut unknown = Drift::default();
     // Codex: the rows of a response wait for its token line (codex.rs)
@@ -206,7 +208,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         // did a row wait for the record these lines begin with?
         for line in split_lines(&head) {
             let Some(serde_json::Value::Object(r)) = engine::parse(line) else { continue };
-            let p = At { eng, file: &file, line: 0, h: 0, ts: None, session: &session, turn: &turn };
+            let p = At { eng, file: &file, line: 0, h: 0, ts: None, session: if session.is_empty() { named } else { &session }, turn: &turn };
             rows_of(line, &r, engine::extract(&r), &p, &mut |_, wait| if wait { held.waited() });
         }
         // lines an earlier run read: only the rows still waiting are made again; the ledger, the counts and the
@@ -224,7 +226,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             }
             let x = engine::extract(&r);
             when = x.ts.or(when);
-            let p = At { eng, file: &file, line: at, h: engine::key(line), ts: when, session: &session, turn: &turn };
+            let p = At { eng, file: &file, line: at, h: engine::key(line), ts: when, session: if session.is_empty() { named } else { &session }, turn: &turn };
             rows_of(line, &r, x, &p, &mut |raw, wait| if wait { held.push(raw, true) });
         }
     }
@@ -280,7 +282,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         } else if last.is_some() {
             ts = last; // a line without its own time takes the file's last one
         }
-        let p = At { eng, file: &file, line: nline, h, ts, session: &session, turn: &turn };
+        let p = At { eng, file: &file, line: nline, h, ts, session: if session.is_empty() { named } else { &session }, turn: &turn };
         metas += usize::from(codex && x.typ == "session_meta");
         if let Some(usage) = alone.filter(|_| metas < 2 || !turn.is_empty()) {
             emit(codex::alone(&p, &x.typ, usage));
