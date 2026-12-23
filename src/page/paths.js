@@ -6,7 +6,6 @@ let P = null, PN = 0, pm, pdir, plow, pact = false, pcount = 0, psel = -1;
 const nodes = []; // folder trie: { name, parent, kids: Map(name -> id), files: [] }
 const popen = new Set([0]), pcap = new Map();
 const pstat = i => P.f.pl[i] === 0 ? (P.f.ok[i] ? 0 : 1) : P.f.pl[i] === 1 ? 2 : 3;
-const ptilde = s => P.home && s.startsWith(P.home) ? "~" + s.slice(P.home.length) : s;
 const ppath = i => P.dirs[P.f.d[i]] + "/" + P.f.n[i];
 let agg; // per trie node: [files, bytes, rows, indexed, skipped, vault, loose]
 function loadPaths() {
@@ -24,7 +23,7 @@ function loadPaths() {
       return id;
     });
     for (let i = 0; i < PN; i++) nodes[pdir[P.f.d[i]]].files.push(i);
-    plow = Array.from({ length: PN }, (_, i) => (ptilde(ppath(i)) + " " + ppath(i)).toLowerCase());
+    plow = Array.from({ length: PN }, (_, i) => (tilde(ppath(i)) + " " + ppath(i)).toLowerCase());
     prun($("q").value);
   }).catch(e => {
     $("tree").innerHTML = `<div style="padding:20px">The paths view needs <code>relic-scan serve</code> (or <code>up</code>): it loads
@@ -85,7 +84,7 @@ function pnode(id, depth, out) {
   }
   const a = agg[end], opn = popen.has(end);
   if (id === 0) label = label || "/";
-  else if (nodes[id].parent === 0) label = ptilde("/" + label); // /Users/me/… reads ~/…
+  else if (nodes[id].parent === 0) label = tilde("/" + label); // /Users/me/… reads ~/…
   out.push(prow("d:" + end, depth, `${opn ? "▾" : "▸"} ${esc(label)}`, `<span class="c">${fmt(a[0])} files</span><span class="c">${fmt(a[2])} rows</span>${statBar(a)}<span class="c">${human(a[1])}</span>`));
   if (!opn) return;
   const kids = [...nodes[end].kids.values()].filter(k => agg[k][0]).sort((x, y) => agg[y][0] - agg[x][0]);
@@ -112,7 +111,7 @@ function psummary() {
     byDir.set(P.f.d[i], (byDir.get(P.f.d[i]) || 0) + 1);
   }
   const vs = [...byV].sort((x, y) => y[1] - x[1]);
-  const ds = [...byDir].sort((x, y) => y[1] - x[1]).slice(0, 14).map(([d, c]) => [ptilde(P.dirs[d]), c]);
+  const ds = [...byDir].sort((x, y) => y[1] - x[1]).slice(0, 14).map(([d, c]) => [tilde(P.dirs[d]), c]);
   $("panel").innerHTML = `
     <h2>${pact ? "query result" : "every .jsonl the scan saw"}</h2>
     <div class="kv">
@@ -139,7 +138,7 @@ function pdetail(i) {
     <h2>.jsonl</h2>
     <div class="kv">
       <span>name</span><span><code>${esc(P.f.n[i])}</code></span>
-      <span>folder</span><span>${esc(ptilde(P.dirs[P.f.d[i]]))}</span>
+      <span>folder</span><span>${esc(tilde(P.dirs[P.f.d[i]]))}</span>
       <span>status</span><span style="color:${c}">${st}</span>
       <span>verdict</span><span>${esc(P.verdicts[P.f.v[i]] || "—")}</span>
       <span>place</span><span>${["agent home", "ψ vault", "elsewhere"][P.f.pl[i]]}</span>

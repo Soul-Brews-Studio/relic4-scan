@@ -3,16 +3,23 @@
 // boxes), fenced code, quotes, tables, rules, and inline code, bold, italic, strike, links and images. Everything is
 // escaped first, so a note can never put HTML or script into the page; links open in the browser, never in this page.
 function mdInline(t) {
-  const code = [];
-  t = esc(t).replace(/`([^`]+)`/g, (_, c) => `\u0000${code.push(c) - 1}\u0000`);
-  t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, a) => `<span class="mimg">[image: ${a || "untitled"}]</span>`)
-    .replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (_, a, u) => /^(https?:|mailto:)/i.test(u.replace(/&amp;/g, "&")) ? `<a href="${u}" target="_blank" rel="noopener">${a}</a>` : `<span class="mref" title="${u}">${a}</span>`)
-    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, a, b) => `<span class="mref" title="${a}">${b || a}</span>`)
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
-    .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => `<b>${a || b}</b>`)
-    .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\*)/g, "$1<i>$2</i>").replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<i>$2</i>")
-    .replace(/~~([^~]+)~~/g, "<s>$1</s>");
-  return t.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${code[+i]}</code>`);
+  // a tag waits as \0number\0 until the end: a later step would take what is inside it, an address or a title, for more of the note's text
+  const kept = [], keep = h => `\u0000${kept.push(h) - 1}\u0000`;
+  const tag = (name, x, attrs = "") => keep(`<${name}${attrs}>`) + x + keep(`</${name}>`);
+  const words = x => x.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[+i].replace(/<[^>]*>/g, "")); // for an attribute: no tag in it
+  const ref = (u, x) => tag("span", x, ` class="mref" title="${words(u)}"`);
+  const link = (u, x) => tag("a", x, ` href="${words(u)}" target="_blank" rel="noopener"`);
+  return esc(t.replace(/\u0000/g, "")).replace(/`([^`]+)`/g, (_, c) => keep(`<code>${c}</code>`))
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, a) => tag("span", `[image: ${a || "untitled"}]`, ` class="mimg"`))
+    .replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (_, a, u) => /^(https?:|mailto:)/i.test(u) ? link(u, a) : ref(u, a))
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, a, b) => ref(a, b || a))
+    // an address in the text is kept whole, underscores too; the marks of bold and strike around it are not part of it
+    .replace(/(^|[\s(])(https?:\/\/(?:(?!~~)[^\s<)*\u0000])+)/g, (_, p, u) => p + link(u, keep(u)))
+    .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => tag("b", a || b))
+    .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\*)/g, (_, p, x) => p + tag("i", x))
+    .replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, (_, p, x) => p + tag("i", x))
+    .replace(/~~([^~]+)~~/g, (_, x) => tag("s", x))
+    .replace(/\u0000(\d+)\u0000/g, (_, i) => kept[+i]);
 }
 function md2html(src) {
   const L = src.replace(/\r\n?/g, "\n").split("\n"), out = [];
@@ -77,7 +84,7 @@ async function openNote(path, title, where) {
     <article class="md" id="mdbody" tabindex="0"></article>`);
   $("mdt").textContent = title; $("mdp").textContent = where;
   $("mdbody").innerHTML = `<p class="muted">loading…</p>`;
-  $("mdf").onclick = () => kReveal("what=vault&path=" + encodeURIComponent(path)).then(ok => { $("mdf").textContent = ok ? "Shown in Finder" : "Could not open"; });
+  $("mdf").onclick = () => kShow($("mdf"), "what=vault&path=" + encodeURIComponent(path));
   $("mdx").onclick = () => pop.close();
   pop.hidden = false; $("mdbody").scrollTop = 0; $("mdbody").focus();
   try {

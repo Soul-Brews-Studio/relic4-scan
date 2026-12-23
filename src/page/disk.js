@@ -15,7 +15,7 @@ function diskLoad() {
     const root = { name: "every .jsonl", path: "", kids: new Map(), size: 0, files: 0, idx: 0, ok: 0 };
     for (let i = 0; i < P.f.n.length; i++) {
       const dir = P.dirs[P.f.d[i]], size = P.f.size[i], indexed = P.f.pl[i] === 0 && P.f.ok[i] ? 1 : 0;
-      const t = dir.replace(D.home || "\u0000", "~");
+      const t = tilde(dir);
       let node = root, acc = "";
       node.size += size; node.files++; node.ok += indexed ? size : 0;
       for (const seg of t.split("/").filter(Boolean)) {
@@ -69,7 +69,7 @@ function diskRender() {
     const [c] = segs[+el.dataset.s];
     el.onmouseenter = () => { svg.classList.add("hov"); el.classList.add("on"); svg.querySelector(".mid").innerHTML = centre(c); };
     el.onmouseleave = () => { svg.classList.remove("hov"); el.classList.remove("on"); svg.querySelector(".mid").innerHTML = centre(f); };
-    if (!c.rest) el.onclick = () => { if (c.file) kReveal("path=" + encodeURIComponent(dabs(c))); else { DFOCUS = c; diskRender(); } };
+    if (!c.rest) el.onclick = () => { if (c.file) kShow(svg.querySelector(".cs"), "path=" + encodeURIComponent(dabs(c))); else { DFOCUS = c; diskRender(); } };
   }
   svg.querySelector(".hole").onclick = () => { if (f.parent) { DFOCUS = f.parent; diskRender(); } };
   // the path from the top down to the centre
@@ -83,10 +83,10 @@ function diskRender() {
     ${SERVED && f.path ? `<div class="acts"><button class="ghost" id="dopen" style="min-width:0;padding:8px 14px;font-size:14px">Open folder</button></div>` : ""}
     ${kids.map((c, i) => `<${c.rest ? "div" : "button"} class="row ${c.rest ? "rest" : ""}" data-i="${i}"><span class="dot" style="background:${hueOf(c)}"></span>
       <span class="n">${esc(c.name)}${c.file ? "" : "/"}</span><span class="v">${human(c.size)}</span><span class="p">${(100 * c.size / Math.max(1, f.size)).toFixed(1)}%</span></${c.rest ? "div" : "button"}>`).join("")}`;
-  if ($("dopen")) $("dopen").onclick = () => kReveal("path=" + encodeURIComponent(dabs(f)));
+  if ($("dopen")) $("dopen").onclick = () => kShow($("dopen"), "path=" + encodeURIComponent(dabs(f)));
   for (const b of $("dlg").querySelectorAll("button.row")) {
     const c = kids[+b.dataset.i];
-    b.onclick = () => { if (c.file) kReveal("path=" + encodeURIComponent(dabs(c))); else { DFOCUS = c; diskRender(); } };
+    b.onclick = () => { if (c.file) kShow(b.querySelector(".n"), "path=" + encodeURIComponent(dabs(c))); else { DFOCUS = c; diskRender(); } };
     b.onmouseenter = () => { const s = segs.findIndex(x => x[0] === c); const el = svg.querySelector(`path[data-s="${s}"]`); if (el) el.onmouseenter(); };
     b.onmouseleave = () => { const s = segs.findIndex(x => x[0] === c); const el = svg.querySelector(`path[data-s="${s}"]`); if (el) el.onmouseleave(); };
   }

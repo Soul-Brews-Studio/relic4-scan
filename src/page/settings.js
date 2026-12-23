@@ -20,7 +20,7 @@ function chipList(host, values, o) {
     for (const b of host.querySelectorAll(".chip2 button")) b.onclick = () => { v.splice(+b.dataset.i, 1); draw(); };
     const p = host.querySelector("[data-pick]");
     if (p) p.onclick = async () => { p.disabled = true; p.textContent = "waiting for the picker…";
-      const r = await relicPost("/api/pick"); if (r.status === 200) { const { path } = await r.json(); const t = path.replace(D.home || "\u0000", "~"); if (!v.includes(t)) v.push(t); }
+      const r = await relicPost("/api/pick"); if (r.status === 200) { const { path } = await r.json(); const t = tilde(path); if (!v.includes(t)) v.push(t); }
       draw(); };
   };
   draw();
@@ -61,7 +61,7 @@ async function loadSettings() {
       <dl><dt>Output folder</dt><dd><code>${esc(r.out)}</code></dd><dt>Agents</dt><dd>${r.kind.length ? esc(r.kind.join(", ")) : "every agent"}</dd>
         <dt>Version</dt><dd>relic-scan ${esc(r.version)}</dd><dt>Settings file</dt><dd><code>${esc(r.out)}/_config.json</code></dd></dl></div>`;
   // folders: the parents of the agent homes this index found, as suggestions; skips: the usual noise
-  const parents = [...new Set(D.homes.map(h => h.path.replace(D.home || "\u0000", "~").split("/").slice(0, 2).join("/")))].sort();
+  const parents = [...new Set(D.homes.map(h => tilde(h.path).split("/").slice(0, 2).join("/")))].sort();
   const roots = chipList($("s-roots"), c.roots, { placeholder: "~/some/folder", suggest: parents, pick: true });
   const skips = chipList($("s-ex"), c.exclude, { placeholder: "node_modules", suggest: ["node_modules", ".git", "Library", ".Trash", ".cache", "target", "wt/"] });
   // a gem shows or hides at once in the sidebar (no Save needed)

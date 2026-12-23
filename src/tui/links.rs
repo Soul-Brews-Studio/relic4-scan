@@ -4,14 +4,15 @@ use super::*;
 use crate::links;
 
 impl App {
-    /// The page address for what is selected: a session in the tree, a repo in the tree, a folder in paths, or the view of this tab.
+    /// The page address for what is selected: a session in the tree, a repo on the map (the tree has no session whose file is gone), a
+    /// folder in paths, or the view of this tab.
     pub(super) fn page_link(&self) -> String {
         let base = links::base();
         let at = self.state.selected().unwrap_or(0);
         let k = self.visible().get(at).copied();
         match (self.tab, self.open.or(k)) {
             (Tab::Sessions, Some(k)) => links::session_url(&base, &self.sess[k].sid, self.sess[k].copies > 0),
-            (Tab::Repos, Some(k)) => links::query_url(&base, "tree", &format!("repo:{}", self.repos[k].name)),
+            (Tab::Repos, Some(k)) => links::query_url(&base, "map", &format!("repo:\"{}\"", self.repos[k].name)),
             (Tab::Paths, _) => match self.dir_pick.or(k.filter(|_| self.dir_pick.is_none())) {
                 Some(d) => links::query_url(&base, "paths", &self.dirs[d].path),
                 None => links::view_url(&base, "paths"),

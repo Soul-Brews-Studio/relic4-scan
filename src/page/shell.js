@@ -41,7 +41,7 @@ const scopeLine = () => `<p class="scope">${D.range ? `<b>Only ${esc(D.range.hum
   + `<button class="lnk" data-export title="save what this view lists as CSV or JSON">Export list</button></p>`;
 document.addEventListener("click", e => {
   const r = e.target.closest("[data-reveal]"), x = e.target.closest("[data-export]");
-  if (r) kReveal("what=" + r.dataset.reveal).then(ok => { r.textContent = ok ? "Opened in Finder" : "Could not open"; setTimeout(() => r.textContent = "Open folder", 2400); });
+  if (r) kShow(r, "what=" + r.dataset.reveal);
   if (x) openExport();
 });
 const agoText = d => d < 90 ? "just now" : d < 5400 ? Math.round(d / 60) + " min ago" : d < 129600 ? Math.round(d / 3600) + " h ago" : Math.round(d / 86400) + " days ago";
