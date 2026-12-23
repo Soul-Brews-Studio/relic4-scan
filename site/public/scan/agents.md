@@ -108,8 +108,13 @@ are gone, and leaves out what is still on disk (`--dry-run` only counts):
 ```
 mkdir NEW && cp ~/.relic-scan/_config.json NEW/   # the folders to scan and to skip, if you set any
 relic-scan run --out NEW
-relic-scan carry ~/.relic-scan --out NEW          # then move ~/.relic-scan aside and NEW into its place
+relic-scan carry ~/.relic-scan --out NEW
+mv ~/.relic-scan ~/.relic-scan.old && mv NEW ~/.relic-scan   # while no pass runs
+touch ~/.relic-scan/2*.parquet                    # or relic-extract skips the months it cut after NEW was made
 ```
+
+The touch matters because relic-extract cuts a month again only when its file is newer than the part it has. Seals stay as they
+are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`.
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next
