@@ -34,7 +34,8 @@ fn rows(path: &Path, lines: &[String], cut: usize) -> Vec<String> {
 
 #[test]
 fn a_queued_message_gets_a_row_only_when_no_row_next_to_it_says_it() {
-    let dir = tmp("queued").join(".claude/projects/-w");
+    let d = tmp("queued");
+    let dir = d.join(".claude/projects/-w");
     fs::create_dir_all(&dir).unwrap();
     let f = dir.join("s1.jsonl");
     let other = |n: usize| vec![user("assistant", "assistant", "working"); n];
@@ -69,4 +70,5 @@ fn a_queued_message_gets_a_row_only_when_no_row_next_to_it_says_it() {
         }
         assert_eq!(rows(&f, &l, cut), want, "cut after line {cut}");
     }
+    let _ = fs::remove_dir_all(&d);
 }

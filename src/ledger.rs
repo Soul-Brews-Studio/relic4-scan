@@ -278,7 +278,7 @@ pub fn seed(out: &Path, st: &mut HashMap<String, crate::state::FileState>, threa
 }
 
 /// `f` of every path, in parallel; the results in the order of `paths`.
-fn each_path<T: Send>(paths: &[String], threads: usize, f: impl Fn(usize, &str) -> T + Sync) -> Vec<T> {
+pub(crate) fn each_path<T: Send>(paths: &[String], threads: usize, f: impl Fn(usize, &str) -> T + Sync) -> Vec<T> {
     let n = if threads == 0 { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(8) } else { threads };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<std::sync::Mutex<Option<T>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();

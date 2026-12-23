@@ -72,6 +72,7 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 | `relic-scan run --month 2026-10` | Only rows of those Bangkok days, in a folder of their own. Also `--day 2026-10-22`, or `--from` and `--to` (each a day or a month, either one optional). See [Only some days](#only-some-days). |
 | `relic-scan serve [--kind K]` | Serves `/map`, `/tree` and `/paths` on 127.0.0.1 only. The page is read on every request, so a `run` in another shell shows up on reload. The page's **⟳ index** button runs an incremental run in the server (`POST /api/run`, which needs an `X-Relic: 1` header; progress at `GET /api/status`). **Check changes** on Smart Scan is the same scan as a dry run (`POST /api/check`, same header): it shows what Index now would read and writes nothing. Before the first run, every view shows a welcome page with the same button. |
 | `relic-scan tui [--kind K]` | The terminal browser (below). |
+| `relic-scan carry OLD [--out DIR] [--dry-run]` | After indexing from scratch: add the rows that only the older index `OLD` still has, because their files are gone or were rewritten. |
 | `relic-scan meta` / `map` | Rebuild only the meta tables, or only the page. |
 | `relic-scan scan [--full] [--index F]` / `parse --index F --out DIR` | The two phases alone, for debugging and benchmarks. |
 

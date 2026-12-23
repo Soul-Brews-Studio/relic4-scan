@@ -1,0 +1,280 @@
+//! `relic-scan carry OLD`: add to a fresh index the rows that only an older one still has, because nothing on disk gives
+//! them any more (#137). A new reader rule reaches only files that are read again, so an index is made from scratch to
+//! follow it; but a fresh index knows only the files of today.
+//!
+//! A row of OLD is missing when OUT has neither its line (s, h, idx) nor another copy of its message (content_key, as in the
+//! merge). Its line is then looked for by its hash in the files it came from, wherever it stands now:
+//!   gone    no file holds it: deleted, rewritten, or not to be opened -> into OUT, through the merge of every other row
+//!   read    OUT has read it                                           -> left out: the rules of today give no such row
+//!   unread  it is there, but OUT has not read it: newer than its last run, or not of its files, kinds or days (--exclude,
+//!           --kind, --month …)                                        -> left out: the next run reads it, or none is to
+//! OLD is only read. A carried row has the agent of today's rule (engine_of asks only the path); all else is as OLD read it.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use arrow::array::{Array, ArrayRef, Int64Array, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
+use arrow::ipc::writer::FileWriter;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
+
+use crate::{engine, ledger, manifest, map, meta, num, parse, range, scan, scanlog, state};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carried {
+    /// rows of OLD that nothing on disk gives any more: carried over
+    pub gone: u64,
+    /// sessions of theirs that had no row in OUT
+    pub sessions: u64,
+    pub read: u64,
+    pub unread: u64,
+}
+
+/// A row that OUT has not: which month, which row of it, its line's hash, its session, when it was, and its files.
+struct Lost {
+    month: usize,
+    row: usize,
+    h: i64,
+    sid: String,
+    when: u64,
+    files: Vec<usize>,
+}
+
+enum Look {
+    Gone,
+    Unread,
+    /// the wanted lines the file holds: up to where OUT has read it, and after that
+    Holds(HashSet<i64>, HashSet<i64>),
+}
+
+fn open(p: &Path) -> ParquetRecordBatchReaderBuilder<fs::File> {
+    let f = fs::File::open(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    ParquetRecordBatchReaderBuilder::try_new(f).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn columns(p: &Path, names: &[&str]) -> impl Iterator<Item = RecordBatch> {
+    let b = open(p);
+    let mask = ProjectionMask::columns(b.parquet_schema(), names.iter().copied());
+    b.with_projection(mask).build().unwrap().map(|b| b.unwrap())
+}
+
+/// These rows of a month file, whole.
+fn pick(p: &Path, rows: impl Iterator<Item = usize>) -> impl Iterator<Item = RecordBatch> {
+    let b = open(p);
+    let total = b.metadata().file_metadata().num_rows() as usize;
+    b.with_row_selection(RowSelection::from_consecutive_ranges(rows.map(|r| r..r + 1), total)).build().unwrap().map(|b| b.unwrap())
+}
+
+fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> &'a T {
+    b.column_by_name(name).and_then(|c| c.as_any().downcast_ref::<T>()).unwrap_or_else(|| panic!("no column {name}"))
+}
+
+/// (s, h, idx) of row i. The streams are text, tools and thinking: no two names are of one length.
+fn key(b: &RecordBatch, i: usize) -> (usize, i64, i64) {
+    (col::<StringArray>(b, "s").value(i).len(), col::<Int64Array>(b, "h").value(i), col::<Int64Array>(b, "idx").value(i))
+}
+
+fn text<'a>(b: &'a RecordBatch, name: &str, i: usize) -> &'a str {
+    let c = col::<StringArray>(b, name);
+    if c.is_null(i) { "" } else { c.value(i) }
+}
+
+/// The session and time of row i: two rows that say the same are of one session and one time.
+fn when(b: &RecordBatch, i: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    (text(b, "sid", i), text(b, "ts", i)).hash(&mut h);
+    h.finish()
+}
+
+/// The copies of row i, as (path, line): `sources` holds agent:path:line, and a path begins with a slash.
+fn sources(b: &RecordBatch, i: usize) -> Vec<(String, String)> {
+    let all = col::<ListArray>(b, "sources").value(i);
+    let all = all.as_any().downcast_ref::<StringArray>().unwrap();
+    all.iter().flatten().filter_map(|s| s[s.find(":/")? + 1..].rsplit_once(':').map(|(p, l)| (p.to_string(), l.to_string()))).collect()
+}
+
+/// The kinds OUT was indexed with; none when a run of it read every kind.
+fn kinds(out: &Path) -> Vec<String> {
+    let runs: Vec<Vec<String>> = scanlog::read(out).iter().filter(|e| e["job"] == "index")
+        .map(|e| serde_json::from_value(e["kind"].clone()).unwrap_or_default()).collect();
+    if runs.iter().any(|k| k.is_empty()) { vec![] } else { runs.concat() }
+}
+
+fn months(dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| meta::month_of(&e.file_name().to_string_lossy()).map(str::to_string)).collect()
+}
+
+/// `end`: the byte OUT has read the file to, if it reads it.
+fn look(path: &str, want: &HashSet<i64>, end: Option<u64>) -> Look {
+    if fs::File::open(path).is_err() {
+        return Look::Gone;
+    }
+    let Some(end) = end else { return Look::Unread };
+    let (mut read, mut unread, mut at) = (HashSet::new(), HashSet::new(), 0);
+    parse::each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line| {
+        // a last line that was read before its "\n" was written has the hash without it
+        let found = [line, line.strip_suffix(b"\n").unwrap_or(line)].map(engine::key).into_iter().filter(|h| want.contains(h));
+        if at < end { read.extend(found) } else { unread.extend(found) }
+        at += line.len() as u64;
+        read.len() < want.len()
+    });
+    Look::Holds(read, unread)
+}
+
+/// These rows of a month of OLD as raw rows of this run: today's agent, and the sources under OUT's own name.
+fn write_part(old: &Path, rows: &[usize], agent: &str, to: &Path) {
+    let schema = open(old).schema().clone();
+    let mut w = FileWriter::try_new(fs::File::create(to).unwrap(), &schema).unwrap();
+    for b in pick(old, rows.iter().copied()) {
+        let mut engines = vec![];
+        let mut from = ListBuilder::new(StringBuilder::new());
+        for i in 0..b.num_rows() {
+            let files = sources(&b, i);
+            engines.push(files.iter().min().map_or(text(&b, "engine", i), |(p, _)| engine::engine_of(p)));
+            files.iter().for_each(|(p, l)| from.values().append_value(format!("{agent}:{p}:{l}")));
+            from.append(true);
+        }
+        let (engines, from): (ArrayRef, ArrayRef) = (Arc::new(StringArray::from(engines)), Arc::new(from.finish()));
+        let cols = schema.fields().iter().zip(b.columns()).map(|(f, c)| match f.name().as_str() {
+            "engine" => engines.clone(),
+            "sources" => from.clone(),
+            _ => c.clone(),
+        }).collect();
+        w.write(&RecordBatch::try_new(schema.clone(), cols).unwrap()).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Carried, String> {
+    let (theirs, ours) = (months(old), months(out));
+    if theirs.is_empty() {
+        return Err(format!("no month files in {}", old.display()));
+    }
+    if fs::canonicalize(old).ok() == fs::canonicalize(out).ok() {
+        return Err("the older index and --out are the same folder".into());
+    }
+    let st = state::load(out);
+    if st.is_empty() {
+        return Err(format!("no {0}/_state.tsv (run `relic-scan run --out {0}` first)", out.display()));
+    }
+    let (kinds, days) = (kinds(out), range::Range::read(out));
+    let kind = |p: &str| p.rsplit('/').skip(1).find_map(scan::agent_kind).unwrap_or(engine::engine_of(p));
+    let mut r = Carried::default();
+    let (mut lost, mut known, mut agent): (Vec<Lost>, HashSet<String>, Option<String>) = Default::default();
+    let mut files: HashMap<String, usize> = HashMap::new();
+    let all: Vec<&String> = theirs.union(&ours).collect();
+    for (m, name) in all.iter().enumerate() {
+        let file = format!("{name}.parquet");
+        let (mut has, mut times) = (HashSet::new(), vec![]);
+        if ours.contains(*name) {
+            for b in columns(&out.join(&file), &["s", "h", "idx", "sid", "ts", "machines"]) {
+                has.extend((0..b.num_rows()).map(|i| key(&b, i)));
+                times.extend((0..b.num_rows()).map(|i| when(&b, i)));
+                known.extend(col::<StringArray>(&b, "sid").iter().flatten().map(str::to_string));
+                agent = agent.or_else(|| {
+                    let first = col::<ListArray>(&b, "machines").value(0);
+                    Some(first.as_any().downcast_ref::<StringArray>()?.value(0).to_string())
+                });
+            }
+        }
+        if !theirs.contains(*name) {
+            continue;
+        }
+        let (first, mut at) = (lost.len(), 0);
+        for b in columns(&old.join(&file), &["s", "h", "idx", "sid", "ts", "ts_th", "sources"]) {
+            for i in (0..b.num_rows()).filter(|&i| !has.contains(&key(&b, i))) {
+                let from: Vec<String> = sources(&b, i).into_iter().map(|x| x.0).collect();
+                if days.as_ref().is_some_and(|d| !d.keeps(text(&b, "ts_th", i)))
+                    || !kinds.is_empty() && !from.iter().any(|p| kinds.iter().any(|k| k == kind(p))) {
+                    r.unread += 1;
+                    continue;
+                }
+                let h = col::<Int64Array>(&b, "h").value(i);
+                let files = from.into_iter().map(|p| {
+                    let n = files.len();
+                    *files.entry(p).or_insert(n)
+                }).collect();
+                lost.push(Lost { month: m, row: at + i, h, sid: text(&b, "sid", i).into(), when: when(&b, i), files });
+            }
+            at += b.num_rows();
+        }
+        // not missing: OUT has the message from another line, another copy of the session
+        let asked: HashSet<u64> = lost[first..].iter().map(|l| l.when).collect();
+        let near = (0..times.len()).filter(|&i| asked.contains(&times[i]));
+        let mut said: HashSet<[u8; 16]> = if asked.is_empty() || times.is_empty() { HashSet::new() }
+            else { pick(&out.join(&file), near).flat_map(|b| parse::merge::says(&b)).collect() };
+        let mine: Vec<[u8; 16]> = pick(&old.join(&file), lost[first..].iter().map(|l| l.row)).flat_map(|b| parse::merge::says(&b)).collect();
+        let mut news = mine.into_iter().map(|k| said.insert(k));
+        lost.retain(|l| l.month != m || news.next().unwrap());
+    }
+    // what to look for in each file the missing rows came from
+    let mut want: Vec<HashSet<i64>> = vec![HashSet::new(); files.len()];
+    lost.iter().for_each(|l| l.files.iter().for_each(|&f| { want[f].insert(l.h); }));
+    let mut paths = vec![String::new(); want.len()];
+    files.into_iter().for_each(|(p, f)| paths[f] = p);
+    // an archived rollout (.zst) is read whole or not at all, and its offset is its compressed size
+    let end = |p: &str| st.get(p).map(|s| if p.ends_with(".zst") { u64::MAX } else { s.ctx.offset });
+    let looks = ledger::each_path(&paths, threads, |f, p| if want[f].is_empty() { Look::Gone } else { look(p, &want[f], end(p)) });
+    let mut gone: Vec<Vec<usize>> = vec![vec![]; all.len()];
+    let mut sessions = HashSet::new();
+    for l in &lost {
+        let any = |is: &dyn Fn(&Look) -> bool| l.files.iter().any(|&f| is(&looks[f]));
+        if any(&|x| matches!(x, Look::Holds(read, _) if read.contains(&l.h))) {
+            r.read += 1;
+        } else if any(&|x| matches!(x, Look::Unread) || matches!(x, Look::Holds(_, unread) if unread.contains(&l.h))) {
+            r.unread += 1;
+        } else {
+            r.gone += 1;
+            gone[l.month].push(l.row);
+            if !known.contains(&l.sid) {
+                sessions.insert(&l.sid);
+            }
+        }
+    }
+    r.sessions = sessions.len() as u64;
+    if dry_run || r.gone == 0 {
+        return Ok(r);
+    }
+    let agent = agent.unwrap_or_else(crate::default_agent);
+    let parts = out.join("_parts");
+    let _ = fs::remove_dir_all(&parts);
+    for (name, rows) in all.iter().zip(&gone).filter(|x| !x.1.is_empty()) {
+        let (file, part) = (format!("{name}.parquet"), parts.join(name));
+        fs::create_dir_all(&part).unwrap();
+        write_part(&old.join(&file), rows, &agent, &part.join("carry.arrow"));
+        parse::merge_month(&parts, name, out, &agent);
+    }
+    let _ = fs::remove_dir_all(&parts);
+    meta::build(out, &agent, &st, threads);
+    manifest::build(out);
+    map::build(out, &agent);
+    Ok(r)
+}
+
+/// What `carry` did, for people.
+pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
+    let mut v = vec![match (r.gone, dry_run) {
+        (0, _) => format!("nothing to carry over from {old}"),
+        (n, true) => format!("{} rows would be carried over from {old}: nothing on disk gives them any more", num(n)),
+        (n, false) => format!("{} rows carried over from {old}: nothing on disk gives them any more", num(n)),
+    }];
+    if r.sessions > 0 {
+        v.push(format!("{} sessions had no row in this index", num(r.sessions)));
+    }
+    if r.read > 0 {
+        v.push(format!("{} rows left out: their line is still in its file, and today's rules give no such row", num(r.read)));
+    }
+    if r.unread > 0 {
+        v.push(format!("{} rows left out: this index has not read them (newer than its last run, or --kind, --exclude or a range)", num(r.unread)));
+    }
+    v
+}
+
+#[cfg(test)]
+#[path = "carry_tests.rs"]
+mod tests;

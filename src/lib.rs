@@ -17,7 +17,10 @@
 //!       DIR/meta/{sessions,files}.parquet -> DIR/meta/map.html (session star map + query, one offline page)
 //!   relic-scan meta --out DIR [--agent user@host]
 //!       DIR/YYYY-MM.parquet + DIR/_state.tsv -> DIR/meta/files.parquet + DIR/meta/sessions.parquet
+//!   relic-scan carry OLD --out DIR [--dry-run]
+//!       the rows only the older index OLD still has, because their files are gone -> DIR (after a fresh `run`)
 
+pub mod carry;
 pub mod config;
 pub mod dirlist;
 pub mod drift;

@@ -357,4 +357,5 @@ fn a_fork_does_not_count_the_token_lines_copied_from_its_parent() {
     // without the parent's session_meta they are this session's own (Codex 0.39 wrote the token line first)
     let own = file(false, false);
     assert_eq!(sums(&own, own.len()), [1, 2, 4, 8, 16]);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -100,8 +100,16 @@ and omp subagents were missing from `meta/sessions.parquet`. Indexes written by 
 `model`, `msg_id` or `out_tokens` (the columns read as NULL), and `meta/sessions.parquet` has no `cwd`, `title`, `branch` or `version` until the files are read again. Before #106 the `version` of an omp session was `3`, its file format's number: the next
 `relic-scan run` puts omp's own version there. Months written before the input and cache token columns (`in_tokens`, `cache_read`, `cache_write`) read them as NULL, and the
 token columns of `meta/sessions.parquet` count only the months that have them. Codex rows indexed before #107 have no `msg_id` or
-tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121. Re-index from scratch
-(move `~/.relic-scan` aside, then `relic-scan run`) to get the current shape.
+tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121. A run
+(with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
+Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows of the files that
+are gone, and leaves out what is still on disk (`--dry-run` only counts):
+
+```
+mkdir NEW && cp ~/.relic-scan/_config.json NEW/   # the folders to scan and to skip, if you set any
+relic-scan run --out NEW
+relic-scan carry ~/.relic-scan --out NEW          # then move ~/.relic-scan aside and NEW into its place
+```
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next

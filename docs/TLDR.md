@@ -25,7 +25,7 @@ Query columns: AGENTS.md ("Query the index"). Since alpha.753 `meta/sessions.par
 ## Gotchas that cost a round each
 - Replace a running binary with a copy next to it and `mv`; on macOS `cp` over it kills the process, and `rm` before a failed `cp` leaves none.
 - Never put test or demo data under `~` or `/opt/Code`: the real chain indexes it and pushes it to the hub (the guide book's demo home did, on 2026-10-26).
-- A fresh full index loses rows whose source files are gone; compare row counts before swapping it in (docs/TALK.md).
+- A fresh index has no rows of files that are gone: run `relic-scan carry OLD --out NEW` before swapping it in (docs/TALK.md).
 - Sealed months are read-only; any change to one re-seals it, and a sealed month that differs in S3 is refused without `--overwrite`.
 
 ## Old relic data
