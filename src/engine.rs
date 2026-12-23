@@ -294,9 +294,19 @@ fn block_text(c: Option<&Value>) -> String {
     }
 }
 
-/// A list of content blocks ({"type":"input_text","text":…}, {"type":"input_image",…}), not any other JSON list.
+/// A list of content blocks ({"type":"input_text","text":…}, {"type":"input_image",…}), not any other JSON list. The types are
+/// those of Codex's FunctionCallOutputContentItem.
 fn is_blocks(a: &[Value]) -> bool {
-    !a.is_empty() && a.iter().all(|b| b.get("type").is_some_and(|t| matches!(t.as_str(), Some("input_text" | "output_text" | "text" | "input_image"))))
+    let known = |t: &str| matches!(t, "input_text" | "output_text" | "text" | "input_image" | "input_audio" | "encrypted_content");
+    !a.is_empty() && a.iter().all(|b| b.get("type").and_then(Value::as_str).is_some_and(known))
+}
+
+/// The text of a Codex tool result that an index from before #105 stored as the JSON of its blocks. None: it is no such list.
+/// One of "text" blocks alone is an MCP server's answer, which Codex writes as a string: a string is kept as it is.
+pub fn text_of_blocks(body: &str) -> Option<String> {
+    let list: Value = body.starts_with("[{").then(|| serde_json::from_str(body).ok())??;
+    let a = list.as_array()?;
+    (is_blocks(a) && a.iter().any(|b| b["type"] != "text")).then(|| block_text(Some(&list)))
 }
 
 pub struct Tool {

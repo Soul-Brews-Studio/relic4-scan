@@ -106,7 +106,8 @@ Before #146 a session left `meta/sessions.parquet` when its file was deleted. Th
 cwd, title, branch and version if the file was deleted earlier. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
-files that are gone, and leaves out what is still on disk (`--dry-run` only counts):
+files that are gone, and leaves out what is still on disk (`--dry-run` only counts). Codex tool results from before #105, stored as
+JSON with their images in it, come along as their text:
 
 ```
 NEW=~/.relic-scan.new                             # not in /tmp: macOS deletes what lies there for 3 days

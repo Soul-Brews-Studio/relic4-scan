@@ -513,6 +513,8 @@ fn a_codex_output_list_is_its_text_only_when_it_is_blocks() {
     };
     assert_eq!(body(r#"[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]"#), "a\nb");
     assert_eq!(body(r#"[{"type":"input_image","image_url":"data:x"}]"#), "", "an image has no text");
+    assert_eq!(body(r#"[{"type":"input_text","text":"a"},{"type":"input_audio","audio_url":"data:x"},{"type":"encrypted_content","encrypted_content":"x"}]"#), "a");
+    assert_eq!(body(r#"[{"type":"input_text","text":"a"},{"type":"row","text":"b"}]"#), r#"[{"type":"input_text","text":"a"},{"type":"row","text":"b"}]"#, "nor one with something else in it");
     assert_eq!(body(r#"[1,{"id":2}]"#), r#"[1,{"id":2}]"#, "a list that is not blocks stays whole");
     assert_eq!(body("[]"), "[]");
 }
