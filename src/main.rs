@@ -114,7 +114,7 @@ enum Cmd {
         /// the --kind the run used: picks ~/.relic-scan/<kind> when --out is not given
         #[arg(long)]
         kind: Vec<String>,
-        /// read every sealed month again and compare it with its seal
+        /// read every sealed month again and compare it with its seal; writes nothing, exit code 1 when one differs or is gone
         #[arg(long)]
         verify: bool,
     },
@@ -440,21 +440,30 @@ fn agent_or_exit(out: &str, asked: Option<String>) -> String {
     })
 }
 
-/// `relic-scan seals`: the closed months with their seals; with --verify each is read again and checked.
+/// `relic-scan seals`: the closed months with their seals. With --verify each is read again and compared with its seal as the
+/// last run recorded it, and nothing is written.
 fn seals_cmd(out: &std::path::Path, check: bool) {
-    let months = relic_scan::manifest::build(out);
-    let checked: std::collections::HashMap<String, bool> = if check { relic_scan::manifest::verify(out).into_iter().map(|v| (v.0, v.3)).collect() } else { Default::default() };
+    use relic_scan::manifest::{build, verify, Now};
+    let months: Vec<_> = if check { verify(out).into_iter().map(|(e, now)| (e, Some(now))).collect() } else { build(out).into_iter().map(|e| (e, None)).collect() };
+    if months.is_empty() {
+        eprintln!("seals: {} has {}", out.display(), if check { "no seals (no meta/months.json): `relic-scan run` makes them" } else { "no months" });
+        std::process::exit(1);
+    }
     println!("{:<9} {:>10}  {:<20} {:>8}  status", "month", "rows", "sealed at", "resealed");
-    for e in &months {
-        let status = match (e.sealed_at.is_empty(), checked.get(&e.month)) {
-            (true, _) => "open".to_string(),
-            (false, Some(true)) => "sealed, matches".to_string(),
-            (false, Some(false)) => "CHANGED since the seal".to_string(),
-            (false, None) => "sealed".to_string(),
+    for (e, now) in &months {
+        let status = match now {
+            _ if e.sealed_at.is_empty() => "open".to_string(),
+            None | Some(Now::Open) => "sealed".to_string(),
+            Some(Now::Matches) => "sealed, matches".to_string(),
+            Some(Now::Changed(n)) => format!("CHANGED since the seal: {} rows now", num(*n)),
+            Some(Now::Damaged(why)) => format!("DAMAGED, cannot be read: {why}"),
+            Some(Now::Gone) => "GONE: the file is not there".to_string(),
         };
         println!("{:<9} {:>10}  {:<20} {:>8}  {}", e.month, e.rows, if e.sealed_at.is_empty() { "-" } else { &e.sealed_at }, e.resealed, status);
     }
-    if checked.values().any(|ok| !ok) {
+    let bad = months.iter().filter(|x| !matches!(x.1, None | Some(Now::Open | Now::Matches))).count();
+    if bad > 0 {
+        eprintln!("seals: {bad} sealed {} not as sealed. The next run records them as they are now and forgets the old seals", if bad == 1 { "month is" } else { "months are" });
         std::process::exit(1);
     }
 }

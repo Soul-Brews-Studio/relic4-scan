@@ -67,6 +67,7 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 |---|---|
 | `relic-scan up [--kind K] [--port 8787]` | `run`, then `serve` |
 | `relic-scan run [--kind K] [--out DIR]` | Scan, parse only new bytes, then write meta, map and paths. It ends with a summary card. |
+| `relic-scan seals [--verify]` | The closed months and their seals. `--verify` reads each again, compares it with its seal, writes nothing, and exits with 1 when one has changed, cannot be read or is gone. |
 | `relic-scan log [--diff N]` | The scan log: every index and check, newest first; `--diff N` lists one entry's files. |
 | `relic-scan run --dry-run` | Only check: scan, compare with the state, and print what an index would read (new, grown, rewritten, gone, files, GB). It writes nothing and takes no lock. |
 | `relic-scan run --month 2026-10` | Only rows of those Bangkok days, in a folder of their own. Also `--day 2026-10-22`, or `--from` and `--to` (each a day or a month, either one optional). See [Only some days](#only-some-days). |

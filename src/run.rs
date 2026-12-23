@@ -36,6 +36,8 @@ pub struct Report {
     pub bad_lines: u64,
     /// lines read whose record type the parser does not know, as "<agent> <type>" (drift.rs)
     pub unknown_types: std::collections::BTreeMap<String, u64>,
+    /// sealed months whose file was there at the last run and is not any more
+    pub months_gone: Vec<String>,
 }
 
 
@@ -385,6 +387,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let m = meta::build(outp, &agent, &st, threads);
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
+    let lost = crate::manifest::missing(outp);
+    for e in &lost {
+        eprintln!("run: the file of the sealed month {} is gone, {} rows with it. A run reads a file again only when it changed, so they do \
+                   not come back by themselves: make a new index, then `relic-scan carry` this one into it (AGENTS.md)", e.month, num(e.rows));
+    }
+    let report = Report { months_gone: lost.into_iter().map(|e| e.month).collect(), ..report };
     crate::manifest::build(outp);
     map::build(outp, &agent);
     let t_map = t2.elapsed().as_secs_f64();
