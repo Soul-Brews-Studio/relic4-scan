@@ -8,10 +8,13 @@
 //!   read    OUT has read it                                           -> left out: the rules of today give no such row
 //!   unread  it is there, but OUT has not read it: newer than its last run, or not of its files, kinds or days (--exclude,
 //!           --kind, --month …)                                        -> left out: the next run reads it, or none is to
-//! OLD is only read. A carried row has the agent of today's rule (engine_of asks only the path); all else is as OLD read it.
+//! OLD is only read. Its rows are first given the shape of today where a row says enough for that (`today`): the agent, which
+//! asks only the path, and the text of a Codex tool result that was stored as JSON, images included (#155). All else is as OLD
+//! read it.
 //! What OLD knows of the files that are gone goes into OUT's _gone.tsv, and the tables are made again, also when no row is
 //! missing: so every session with rows has its row in meta/sessions.parquet (#146).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, Int64Array, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::Schema;
 use arrow::ipc::writer::FileWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
@@ -67,11 +70,11 @@ fn columns(p: &Path, names: &[&str]) -> impl Iterator<Item = RecordBatch> {
     b.with_projection(mask).build().unwrap().map(|b| b.unwrap())
 }
 
-/// These rows of a month file, whole.
+/// These rows of a month file, whole; few at a time, because one row can hold several MB.
 fn pick(p: &Path, rows: impl Iterator<Item = usize>) -> impl Iterator<Item = RecordBatch> {
     let b = open(p);
     let total = b.metadata().file_metadata().num_rows() as usize;
-    b.with_row_selection(RowSelection::from_consecutive_ranges(rows.map(|r| r..r + 1), total)).build().unwrap().map(|b| b.unwrap())
+    b.with_batch_size(128).with_row_selection(RowSelection::from_consecutive_ranges(rows.map(|r| r..r + 1), total)).build().unwrap().map(|b| b.unwrap())
 }
 
 fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> &'a T {
@@ -131,32 +134,50 @@ fn look(path: &str, want: &HashSet<i64>, end: Option<u64>) -> Look {
     Look::Holds(read, unread)
 }
 
-/// These rows of a month of OLD as raw rows of this run: today's agent, and the sources under OUT's own name.
-fn write_part(old: &Path, rows: &[usize], agent: &str, to: &Path) {
-    // `sources` is written anew, as arrow-rs names the inside of a list; pyarrow and DuckDB name it otherwise (#143)
-    let list = DataType::new_list(DataType::Utf8, true);
-    let schema = Arc::new(Schema::new(open(old).schema().fields().iter().map(|f| {
-        if f.name() == "sources" { Arc::new(f.as_ref().clone().with_data_type(list.clone())) } else { f.clone() }
-    }).collect::<Vec<_>>()));
-    let mut w = FileWriter::try_new(fs::File::create(to).unwrap(), &schema).unwrap();
-    for b in pick(old, rows.iter().copied()) {
-        let mut engines = vec![];
-        let mut from = ListBuilder::new(StringBuilder::new());
-        for i in 0..b.num_rows() {
-            let files = sources(&b, i);
-            engines.push(files.iter().min().map_or(text(&b, "engine", i), |(p, _)| engine::engine_of(p)));
-            files.iter().for_each(|(p, l)| from.values().append_value(format!("{agent}:{p}:{l}")));
-            from.append(true);
+/// Rows of OLD as a run of today would give them, under OUT's own name.
+fn today(b: &RecordBatch, agent: &str) -> RecordBatch {
+    let mut from = ListBuilder::new(StringBuilder::new());
+    let (mut engines, mut bodies, mut reds) = (vec![], vec![], vec![]);
+    for i in 0..b.num_rows() {
+        let files = sources(b, i);
+        files.iter().for_each(|(p, l)| from.values().append_value(format!("{agent}:{p}:{l}")));
+        from.append(true);
+        engines.push(files.iter().min().map_or(text(b, "engine", i), |(p, _)| engine::engine_of(p)));
+        let (body, mut red) = (col::<StringArray>(b, "body"), Cow::Borrowed(text(b, "red", i)));
+        let mut body = (!body.is_null(i)).then(|| Cow::Borrowed(body.value(i)));
+        if engines[i] == "codex" && text(b, "kind", i) == "result" && let Some(t) = body.as_deref().and_then(engine::text_of_blocks) {
+            // JSON hides a secret from some of the rules, so its text goes through them again
+            let (t, kinds) = engine::redact(&t);
+            let all: BTreeSet<&str> = red.split(',').chain(kinds.split(',')).filter(|k| !k.is_empty()).collect();
+            (body, red) = (Some(Cow::Owned(t)), Cow::Owned(all.into_iter().collect::<Vec<_>>().join(",")));
         }
-        let (engines, from): (ArrayRef, ArrayRef) = (Arc::new(StringArray::from(engines)), Arc::new(from.finish()));
-        let cols = schema.fields().iter().zip(b.columns()).map(|(f, c)| match f.name().as_str() {
-            "engine" => engines.clone(),
-            "sources" => from.clone(),
-            _ => c.clone(),
-        }).collect();
-        w.write(&RecordBatch::try_new(schema.clone(), cols).unwrap()).unwrap();
+        bodies.push(body);
+        reds.push((!red.is_empty()).then_some(red));
     }
-    w.finish().unwrap();
+    // `sources` is written anew, as arrow-rs names the inside of a list; pyarrow and DuckDB name it otherwise (#143)
+    let from = from.finish();
+    let schema = Arc::new(Schema::new(b.schema().fields().iter().map(|f| {
+        if f.name() == "sources" { Arc::new(f.as_ref().clone().with_data_type(from.data_type().clone())) } else { f.clone() }
+    }).collect::<Vec<_>>()));
+    let from: ArrayRef = Arc::new(from);
+    let cols = schema.fields().iter().zip(b.columns()).map(|(f, c)| match f.name().as_str() {
+        "engine" => Arc::new(StringArray::from_iter_values(&engines)),
+        "body" => Arc::new(StringArray::from_iter(&bodies)),
+        "red" => Arc::new(StringArray::from_iter(&reds)),
+        "sources" => from.clone(),
+        _ => c.clone(),
+    }).collect();
+    RecordBatch::try_new(schema, cols).unwrap()
+}
+
+/// These rows of a month of OLD as raw rows of this run.
+fn write_part(old: &Path, rows: &[usize], agent: &str, to: &Path) {
+    let mut w: Option<FileWriter<fs::File>> = None;
+    for b in pick(old, rows.iter().copied()) {
+        let b = today(&b, agent);
+        w.get_or_insert_with(|| FileWriter::try_new(fs::File::create(to).unwrap(), &b.schema()).unwrap()).write(&b).unwrap();
+    }
+    w.unwrap().finish().unwrap();
 }
 
 pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Carried, String> {
@@ -217,7 +238,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         let near = (0..times.len()).filter(|&i| asked.contains(&times[i]));
         let mut said: HashSet<[u8; 16]> = if asked.is_empty() || times.is_empty() { HashSet::new() }
             else { pick(&out.join(&file), near).flat_map(|b| parse::merge::says(&b)).collect() };
-        let mine: Vec<[u8; 16]> = pick(&old.join(&file), lost[first..].iter().map(|l| l.row)).flat_map(|b| parse::merge::says(&b)).collect();
+        let mine: Vec<[u8; 16]> = pick(&old.join(&file), lost[first..].iter().map(|l| l.row)).flat_map(|b| parse::merge::says(&today(&b, ""))).collect();
         let mut news = mine.into_iter().map(|k| said.insert(k));
         lost.retain(|l| l.month != m || news.next().unwrap());
     }

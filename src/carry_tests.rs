@@ -1,7 +1,7 @@
 use super::*;
 use crate::{RunArgs, run_inner};
 use arrow::array::BooleanArray;
-use arrow::datatypes::Field;
+use arrow::datatypes::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
 fn uuid(n: u32) -> String {
@@ -103,10 +103,8 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     let old = h.index("old", "old@name", &[], &[]);
     // an index from before #118 calls every one of them Claude
     edit(&old, |b| {
-        let at = b.schema().index_of("engine").unwrap();
-        let mut cols = b.columns().to_vec();
-        cols[at] = Arc::new(StringArray::from(vec!["claude"; b.num_rows()]));
-        RecordBatch::try_new(b.schema(), cols).unwrap()
+        let claude = StringArray::from(vec!["claude"; b.num_rows()]);
+        put(b, "engine", claude)
     });
 
     fs::remove_file(h.path(&f(2))).unwrap();
@@ -207,6 +205,79 @@ fn an_old_month_another_tool_wrote_is_carried_over_too() {
     let new = h.index("new", "t@x", &[], &[]);
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
     assert_eq!(h.rows(&new), [format!("claude gone t@x:{}:1", f(2)), format!("claude stays t@x:{}:1", f(1))]);
+}
+
+fn put(b: RecordBatch, name: &str, c: StringArray) -> RecordBatch {
+    let at = b.schema().index_of(name).unwrap();
+    let mut cols = b.columns().to_vec();
+    cols[at] = Arc::new(c);
+    RecordBatch::try_new(b.schema(), cols).unwrap()
+}
+
+/// The tool results: call, body and what was taken out of it.
+fn results(out: &Path) -> Vec<String> {
+    let mut v: Vec<String> = columns(&out.join("2026-12.parquet"), &["kind", "call_id", "body", "red"]).flat_map(|b| {
+        (0..b.num_rows()).filter(|&i| text(&b, "kind", i) == "result").map(|i| ["call_id", "body", "red"].map(|c| text(&b, c, i)).join(" | ")).collect::<Vec<_>>()
+    }).collect();
+    v.sort();
+    v
+}
+
+/// An index from before #105 holds a Codex result that is a list of blocks as JSON, with its images (#155).
+#[test]
+fn old_codex_results_come_along_as_the_text_they_are_today() {
+    let h = Home::new("blocks");
+    let codex = |n: u32, lines: &[(&str, &str)]| -> Vec<String> {
+        let at = |min: usize, typ: &str, payload: String| format!(r#"{{"timestamp":"2026-12-01T{n:02}:{min:02}:00.000Z","type":"{typ}","payload":{payload}}}"#) + "\n";
+        let mut v = vec![at(0, "session_meta", format!(r#"{{"id":"{}","cwd":"/w"}}"#, uuid(n)))];
+        v.extend(lines.iter().enumerate().map(|(i, (call, out))| at(i + 1, "response_item", format!(r#"{{"type":"custom_tool_call_output","call_id":"{call}","output":{out}}}"#))));
+        v
+    };
+    let f = |dir: &str, n: u32| format!("{dir}/sessions/2026/12/01/rollout-2026-12-01T00-00-00-{}.jsonl", uuid(n));
+    let blocks = [
+        ("image", r#"[{"type":"input_text","text":"seen"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]"#),
+        ("ids", r#"[{"id":1}]"#),
+        ("secret", r#"[{"type":"input_text","text":"password = \"hunter2hunter2\""}]"#),
+        ("cut", r#"[{"type":"input_text","text":"whole"}]"#),
+        ("server", r#""[{\"type\":\"text\",\"text\":\"an MCP answer is a string\"}]""#),
+    ];
+    h.write(&f(".codex", 1), &codex(1, &blocks));
+    // the same message in two files whose lines differ: the one goes whose line the old row has, the first by its path
+    let both = codex(2, &[("both", r#"[{"type":"input_text","text":"said once"}]"#)]);
+    h.write(&f(".codex-b", 2), &both);
+    h.write(&f(".codex", 2), &both.iter().map(|l| l.replace(r#","payload""#, r#","ordinal":1,"payload""#)).collect::<Vec<_>>());
+    // a Claude result that only looks like one is what the tool printed
+    let printed = r#"[{\"type\":\"text\",\"text\":\"printed\"}]"#;
+    h.write(&format!("{P}/{}.jsonl", uuid(3)), &[format!(
+        r#"{{"type":"user","sessionId":"{}","timestamp":"2026-12-01T03:01:00.000Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"printed","content":"{printed}"}}]}}}}"#, uuid(3)) + "\n"]);
+    h.write(&format!("{P}/{}.jsonl", uuid(4)), &[line(4, 1, "stays")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    edit(&old, |b| {
+        let raw = |i: usize| match text(&b, "call_id", i) {
+            "both" => Some(r#"[{"type":"input_text","text":"said once"}]"#),
+            "cut" => Some(r#"[{"type":"input_text","text":"wh"#),
+            "server" => Some(text(&b, "body", i)),
+            call => blocks.iter().find(|x| x.0 == call).map(|x| x.1).or(col::<StringArray>(&b, "body").is_valid(i).then(|| text(&b, "body", i))),
+        };
+        let body = StringArray::from_iter((0..b.num_rows()).map(raw));
+        let red = StringArray::from_iter((0..b.num_rows()).map(|i| (text(&b, "call_id", i) == "image").then_some("jwt")));
+        put(put(b, "body", body), "red", red)
+    });
+    for p in [f(".codex", 1), f(".codex-b", 2), format!("{P}/{}.jsonl", uuid(3))] {
+        fs::remove_file(h.path(&p)).unwrap();
+    }
+    let new = h.index("new", "t@x", &[], &[]);
+    assert_eq!(results(&new), ["both | said once | "]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 6, sessions: 2, files: 3, ..Default::default() });
+    assert_eq!(results(&new), [
+        "both | said once | ",
+        r#"cut | [{"type":"input_text","text":"wh | "#,
+        r#"ids | [{"id":1}] | "#,
+        "image | seen | jwt",
+        r#"printed | [{"type":"text","text":"printed"}] | "#,
+        r#"secret | password = "[password:hunt…14]" | password"#,
+        r#"server | [{"type":"text","text":"an MCP answer is a string"}] | "#,
+    ]);
 }
 
 /// meta/sessions.parquet: session, files on disk, title and project of each.
