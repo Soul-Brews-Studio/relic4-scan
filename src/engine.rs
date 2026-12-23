@@ -139,6 +139,12 @@ pub fn session_in_name(path: &str) -> &str {
     if uuid { id } else { "" }
 }
 
+/// The same, for the agents that name a file for its session: there the name says whose it is, whatever id its lines name. The
+/// name of any other chat is what someone called it.
+pub fn session_named(path: &str) -> &str {
+    if matches!(engine_of(path), "claude" | "codex" | "omp" | "pi") { session_in_name(path) } else { "" }
+}
+
 /// The session of a stored row. A release before v26.12.23 left it empty for a line that names none and stands before the one
 /// that does, or in a file that has lost it: the name of its file has the id, as for a line read today (#147).
 pub fn session_or_named<'a>(sid: &'a str, file: &'a str) -> &'a str {
@@ -163,7 +169,11 @@ pub fn extract(r: &Map<String, Value>) -> Extract {
         sess = gstr(get(payload, "id"));
     } else if typ == "session" || typ == "header" {
         sess = gstr(r.get("id"));
-    } else if typ == "summary" {
+    }
+    if sess.contains(['\t', '\n', '\r']) {
+        sess = sess.replace(['\t', '\n', '\r'], " "); // the state is tab- and line-separated, and says the id of the next rows
+    }
+    if typ == "summary" {
         let text = gstr(r.get("summary"));
         return Extract { typ, role: String::new(), sess, ts, text };
     }

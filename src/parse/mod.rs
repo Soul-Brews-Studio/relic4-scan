@@ -132,6 +132,12 @@ pub struct Ctx {
     pub model: String,
     /// where the session ran, its name, branch and version, as far as the lines read say (meta/sessions.parquet)
     pub meta: engine::SessMeta,
+    /// Claude: the last id a line named. A resumed session can begin with the lines of another one, and `session` is that one's
+    pub last_session: String,
+    /// the newest time of a line (the last line of a file can be older than one before it), and the oldest. None in a state of an
+    /// older version
+    pub newest_ms: Option<i64>,
+    pub oldest_ms: Option<i64>,
 }
 
 impl Ctx {
@@ -139,34 +145,41 @@ impl Ctx {
     pub fn says(&self) -> bool {
         !self.model.is_empty() || self.meta != Default::default()
     }
-}
-
-/// What a line says of its session, for meta/sessions.parquet.
-fn tell(meta: &mut engine::SessMeta, r: &serde_json::Map<String, serde_json::Value>, x: &engine::Extract) {
-    meta.take(engine::sess_meta_of(r));
-    if x.role == "user" && x.text.contains("<channel source=\"") {
-        meta.take(engine::channel_of(&x.text));
+    /// What one more line says of its session, for meta/sessions.parquet.
+    fn tell(&mut self, eng: &str, r: &serde_json::Map<String, serde_json::Value>, x: &engine::Extract) {
+        self.meta.take(engine::sess_meta_of(r));
+        if x.role == "user" && x.text.contains("<channel source=\"") {
+            self.meta.take(engine::channel_of(&x.text));
+        }
+        if let Some(m) = engine::turn_model(r) {
+            self.model = m;
+        }
+        if eng == "claude" && !x.sess.is_empty() {
+            self.last_session.clone_from(&x.sess);
+        }
+        self.newest_ms = self.newest_ms.max(x.ts);
+        self.oldest_ms = self.oldest_ms.into_iter().chain(x.ts).min();
+    }
+    /// Left at this line, with what `o` says of the session.
+    pub fn saying(self, o: Ctx) -> Ctx {
+        Ctx { model: o.model, meta: o.meta, last_session: o.last_session, newest_ms: o.newest_ms, oldest_ms: o.oldest_ms, ..self }
     }
 }
 
-/// What the first `lines` lines of a file say of its session, as a parse would have left it: the model of the last turn and
-/// the rest. None when the file cannot be read.
-pub(crate) fn told(path: &str, lines: i64) -> Option<(String, engine::SessMeta)> {
-    let (mut n, mut turn, mut meta) = (0, String::new(), engine::SessMeta::default());
+/// What the first `lines` lines of a file say of its session, as a parse would have left it. None when the file cannot be read.
+pub(crate) fn told(path: &str, lines: i64) -> Option<Ctx> {
+    let (mut n, mut said, eng) = (0, Ctx::default(), engine::engine_of(path));
     each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line| {
         n += 1;
         if n > lines {
             return false;
         }
         if let Some(serde_json::Value::Object(r)) = engine::parse(line) {
-            tell(&mut meta, &r, &engine::extract(&r));
-            if let Some(m) = engine::turn_model(&r) {
-                turn = m;
-            }
+            said.tell(eng, &r, &engine::extract(&r));
         }
         true
     })?;
-    Some((turn, meta))
+    Some(said)
 }
 
 /// Every complete line of a file from `from`, in chunks of `want` bytes, cut exactly as a whole-file read would
@@ -229,10 +242,11 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let eng = engine::engine_of(path);
     let file: Arc<str> = Arc::from(path);
     let (mut nline, mut session, mut last) = (ctx.lines, ctx.session.clone(), ctx.last_ms);
-    let (mut first, mut chain, mut turn) = (ctx.first, ctx.chain, ctx.model.clone());
+    let (mut first, mut chain) = (ctx.first, ctx.chain);
+    // what the lines say of the session so far
+    let mut said = Ctx { newest_ms: ctx.newest_ms.or(ctx.last_ms), ..ctx.clone() };
     // a file whose first line is lost, the one that names its session (Codex, omp), still has the id in its name (#147)
     let named = engine::session_in_name(path);
-    let mut smeta = ctx.meta.clone();
     let mut unknown = Drift::default();
     // Codex: the rows of a response wait for its token line (codex.rs)
     let codex = eng == "codex";
@@ -248,7 +262,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         // did a row wait for the record these lines begin with?
         for line in split_lines(&head) {
             let Some(serde_json::Value::Object(r)) = engine::parse(line) else { continue };
-            let p = At { eng, file: &file, line: 0, h: 0, ts: None, session: if session.is_empty() { named } else { &session }, turn: &turn };
+            let p = At { eng, file: &file, line: 0, h: 0, ts: None, session: if session.is_empty() { named } else { &session }, turn: &said.model };
             rows_of(line, &r, engine::extract(&r), &p, &mut |_, wait| if wait { held.waited() });
         }
         // lines an earlier run read: only the rows still waiting are made again; the ledger, the counts and the
@@ -262,11 +276,11 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
                 held.mark(m, line, emit); // a line that stood alone has its row from the run that read it
             }
             if let Some(m) = engine::turn_model(&r) {
-                turn = m;
+                said.model = m;
             }
             let x = engine::extract(&r);
             when = x.ts.or(when);
-            let p = At { eng, file: &file, line: at, h: engine::key(line), ts: when, session: if session.is_empty() { named } else { &session }, turn: &turn };
+            let p = At { eng, file: &file, line: at, h: engine::key(line), ts: when, session: if session.is_empty() { named } else { &session }, turn: &said.model };
             rows_of(line, &r, x, &p, &mut |raw, wait| if wait { held.push(raw, true) });
         }
     }
@@ -278,7 +292,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     }
     // a fork's file starts with its parent's session_meta and token lines (codex.rs): how many session_meta so far, asked
     // of the lines an earlier run read only while no turn has begun
-    let mut metas = if codex && ctx.offset > 0 && turn.is_empty() { codex::metas(path, ctx.offset) } else { 0 };
+    let mut metas = if codex && ctx.offset > 0 && said.model.is_empty() { codex::metas(path, ctx.offset) } else { 0 };
     // the last line can have been read before its end was written: that end is no line of its own
     let mut open = ctx.offset > 0 && !path.ends_with(".zst") && byte_at(path, ctx.offset - 1).is_some_and(|b| b != b'\n');
     // read a chunk, parse up to its last "\n", carry the rest into the next chunk; at the end of the file the rest
@@ -310,11 +324,8 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             }
         };
         let x = engine::extract(&r);
-        tell(&mut smeta, &r, &x);
+        said.tell(eng, &r, &x);
         let alone = if codex { codex::mark_of(&r).and_then(|m| held.mark(m, line, emit)) } else { None };
-        if let Some(m) = engine::turn_model(&r) {
-            turn = m;
-        }
         if !x.sess.is_empty() && session.is_empty() {
             session = x.sess.clone();
         }
@@ -324,9 +335,9 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         } else if last.is_some() {
             ts = last; // a line without its own time takes the file's last one
         }
-        let p = At { eng, file: &file, line: nline, h, ts, session: if session.is_empty() { named } else { &session }, turn: &turn };
+        let p = At { eng, file: &file, line: nline, h, ts, session: if session.is_empty() { named } else { &session }, turn: &said.model };
         metas += usize::from(codex && x.typ == "session_meta");
-        if let Some(usage) = alone.filter(|_| metas < 2 || !turn.is_empty()) {
+        if let Some(usage) = alone.filter(|_| metas < 2 || !said.model.is_empty()) {
             emit(codex::alone(&p, &x.typ, usage));
         }
         if claude {
@@ -356,7 +367,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     }
     // an archived (.zst) rollout was read whole: its offset is its size on disk, so an unchanged file is "unchanged"
     let offset = if path.ends_with(".zst") { fs::metadata(path).map(|m| m.len()).unwrap_or(0) } else { ctx.offset + used };
-    Some(Ctx { offset, lines: nline, session, last_ms: last, first, chain, model: turn, meta: smeta })
+    Some(Ctx { offset, lines: nline, session, last_ms: last, first, chain, ..said })
 }
 
 fn byte_at(path: &str, at: u64) -> Option<u8> {

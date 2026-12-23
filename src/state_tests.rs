@@ -9,10 +9,10 @@ use std::path::Path;
 const P: &str = ".claude/projects/-w";
 
 /// A Claude line of session `n` that says where it ran.
-fn said(n: u32, min: u32, cwd: &str) -> String {
+pub(super) fn said(n: u32, min: u32, cwd: &str) -> String {
     format!(r#"{{"type":"user","sessionId":"{}","timestamp":"2026-12-01T02:{min:02}:00.000Z","cwd":"{cwd}","gitBranch":"b{n}","version":"2.1.9","message":{{"role":"user","content":"m{min}"}}}}"#, uuid(n)) + "\n"
 }
-fn claude(n: u32) -> String {
+pub(super) fn claude(n: u32) -> String {
     format!("{P}/{}.jsonl", uuid(n))
 }
 fn codex(min: u32, typ: &str, payload: &str) -> String {
@@ -30,13 +30,13 @@ fn rollout(n: u32) -> String {
 }
 
 /// session (its last digits), files on disk, rows, title, cwd, branch, version
-fn sessions(out: &Path) -> Vec<String> {
+pub(super) fn sessions(out: &Path) -> Vec<String> {
     let mut v = table(&out.join("meta/sessions.parquet"), &["sid", "copies", "n_rows", "title", "cwd", "branch", "version"]);
     v.iter_mut().for_each(|s| *s = s.replace("-0000-4000-8000-000000000000", "").trim_start_matches('0').to_string());
     v.sort();
     v
 }
-fn rows(out: &Path) -> Vec<String> {
+pub(super) fn rows(out: &Path) -> Vec<String> {
     let mut v = table(&out.join("2026-12.parquet"), &["ts", "text", "sid", "model", "out_tokens"]);
     v.sort();
     v

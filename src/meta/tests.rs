@@ -36,6 +36,9 @@ fn repos_and_projects() {
     assert_eq!(parent_of(&format!("/h/p/{U}/subagents/agent-1.jsonl")).as_deref(), Some(U));
     assert_eq!(parent_of(&format!("/Users/x/.omp/agent/sessions/p/2026-10-13T02-07-20-692Z_{U}/GqlShapes.jsonl")).as_deref(), Some(U));
     assert_eq!(home_of(&p), "/h/.claude");
+    // `claude --session-id` takes what uuidgen gives, and on a Mac that is in capitals
+    let p = p.replace(U, &U.to_uppercase());
+    assert_eq!((tier_of(&p), cat_of("claude", proj_of(&p).as_deref()).as_str()), ("main", "relic4-scan"));
 }
 
 /// The id in a file's name is its session's, wherever it lies; a name without one leaves it to the rows.
@@ -48,7 +51,8 @@ fn whose_file_it_is() {
         assert_eq!(of(&p), U, "{p}");
     }
     assert_eq!(of(&format!("/h/.claude/projects/-w/{U}/subagents/agent-a1.jsonl")), "a1", "not the one it works for, which its rows carry");
-    for p in [format!("{omp}/Task.jsonl"), "/h/.gemini/tmp/x/chats/session-1.jsonl".into(), "/h/.grokbot/sessions/a/chat.jsonl".into(), "/h/.claude/projects/-w/kept.jsonl".into()] {
+    for p in [format!("{omp}/Task.jsonl"), "/h/.gemini/tmp/x/chats/session-1.jsonl".into(), "/h/.grokbot/sessions/a/chat.jsonl".into(), "/h/.claude/projects/-w/kept.jsonl".into(),
+              format!("/h/.grokbot/sessions/a/{U}.jsonl"), format!("/h/.thclaws/{U}.jsonl")] {
         assert_eq!(of(&p), "said", "{p}");
     }
     assert_eq!(of("/h/.claude/projects/-w/agent-5e6f7a8b.jsonl"), "", "an agent of an older Claude Code is no copy of the session it works for");
@@ -121,8 +125,12 @@ fn usage_adds_ranks_and_survives_the_cache() {
     let cut = whole[..whole.len() - 1].iter().rposition(|&c| c == b'\n').unwrap() + 1;
     fs::write(&p, &whole[..cut]).unwrap();
     assert!(load_cache(&p, "1\t2.3", "t@x").is_none());
-    fs::write(&p, whole.iter().map(|&c| if c == b'2' { 0xff } else { c }).collect::<Vec<u8>>()).unwrap();
-    assert!(load_cache(&p, "1\t2.3", "t@x").is_none());
+    for damaged in [0xff, b'3'] {
+        let (first, rest) = whole.split_at(whole.iter().position(|&c| c == b'\n').unwrap());
+        let rest = rest.iter().map(|&c| if c == b'2' { damaged } else { c });
+        fs::write(&p, first.iter().copied().chain(rest).collect::<Vec<u8>>()).unwrap();
+        assert!(load_cache(&p, "1\t2.3", "t@x").is_none(), "another digit is another count");
+    }
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -141,10 +149,10 @@ fn a_session_that_only_other_files_name_has_its_row() {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, lines.concat()).unwrap();
     };
-    // 1: only its subagents are left, in two months; 2: a session with a subagent; 3: a line of it stands in the file of 2
+    // 1: only its subagents are left, in two months; 2: a session with a subagent; 3: 2 was resumed from it, and went on elsewhere
     put(format!("{}/subagents/agent-a1.jsonl", id(1)), &[line(1, "07-05", r#","agentId":"a1""#)]);
     put(format!("{}/subagents/agent-a2.jsonl", id(1)), &[line(1, "08-02", r#","agentId":"a2""#)]);
-    put(format!("{}.jsonl", id(2)), &[line(3, "07-01", ""), line(2, "07-02", "")]);
+    put(format!("{}.jsonl", id(2)), &[line(3, "07-01", "").replace("2.1.9", "2.1.1").replace("fix", "old"), line(2, "07-02", "")]);
     put(format!("{}/subagents/agent-a3.jsonl", id(2)), &[line(2, "07-03", r#","agentId":"a3""#)]);
     // 4: a Codex session, whose file is not named for its id alone
     let codex = d.join(format!("root/.codex/sessions/2026/07/06/rollout-2026-07-06T09-00-00-{}.jsonl", id(4)));
@@ -173,7 +181,7 @@ fn a_session_that_only_other_files_name_has_its_row() {
         row("a2".into(), "subagent", "1|1", "08-02", "08-02", "2026-08"),
         row(id(2), "main", "1|2", "07-01", "07-02", "2026-07"),
         row("a3".into(), "subagent", "1|1", "07-03", "07-03", "2026-07"),
-        row(id(3), "main", "0|0", "07-01", "07-01", "2026-07"),
+        row(id(3), "main", "0|0", "07-01", "07-01", "2026-07").replace("|fix|2.1.9|", "|||"),
         row(id(4), "main", "1|1", "07-06", "07-06", "2026-07").replace("|shop|", "|codex (no cwd in path)|").replace("|fix|2.1.9|", "|||"),
     ];
     want.sort();

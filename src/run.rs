@@ -468,8 +468,8 @@ fn ask_once(st: &mut HashMap<String, state::FileState>, threads: usize) {
     let t = std::time::Instant::now();
     let said = ledger::each_path(&old, threads, |_, p| {
         let s = &st[p];
-        let (model, meta) = s.is_start_of(p).then(|| parse::told(p, s.ctx.lines)).flatten()?;
-        Some(state::FileState::of(p, (s.dev, s.ino, s.size), parse::Ctx { model, meta, ..s.ctx.clone() }, s.copy_of.clone()))
+        let said = s.is_start_of(p).then(|| parse::told(p, s.ctx.lines)).flatten()?;
+        Some(state::FileState::of(p, (s.dev, s.ino, s.size), s.ctx.clone().saying(said), s.copy_of.clone()))
     });
     let n = said.iter().flatten().count();
     old.into_iter().zip(said).for_each(|(p, s)| { s.and_then(|s| st.insert(p, s)); });

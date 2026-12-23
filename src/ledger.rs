@@ -14,8 +14,9 @@
 //!                 (old rows stay, as everywhere in relic-scan)
 //!   never         its first line was never seen: read it all
 //! Only a file whose first line is known is hashed through, so a never-seen file costs one line to answer.
-//! A version is of the session that its file is named for. A resumed session or a fork begins with the lines of another one, or
-//! with all of them: they are its own too, so it is read whole, and its rows name both files.
+//! A version is of the session that its file is named for, or that its first lines name when the name says none. A resumed session
+//! or a fork begins with the lines of another one, or with all of them: they are its own too, so it is read whole, and its rows
+//! name both files.
 //! A version holds no more of the session than its id. What its lines said (folder, title, branch, version, the model of the
 //! last turn) is in the state that was left at it, or is read from the file again (`resume`).
 //! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
@@ -72,14 +73,16 @@ impl Version {
         Version { first: c.first, lines: c.lines, bytes: c.offset, chain: c.chain, session: c.session.clone(), last_ms: c.last_ms,
                   path: path.to_string() }
     }
-    /// The ctx a parse of a file holding this version goes on from; `told`: what its lines say of the session.
-    fn ctx(&self, (model, meta): (String, crate::engine::SessMeta)) -> crate::parse::Ctx {
+    /// The ctx a parse of a file holding this version goes on from; `said`: what its lines say of the session.
+    fn ctx(&self, said: crate::parse::Ctx) -> crate::parse::Ctx {
         crate::parse::Ctx { offset: self.bytes, lines: self.lines, session: self.session.clone(), last_ms: self.last_ms,
-                            first: self.first, chain: self.chain, model, meta }
+                            first: self.first, chain: self.chain, ..Default::default() }.saying(said)
     }
-    /// Can the file at `path` be a later or another copy of this one? Not when the names of both say that they are of two sessions.
+    /// Can the file at `path` be a later or another copy of this one? Not when it is named for another session than this one is;
+    /// a version whose file has no session in its name is of the one that its lines began with.
     fn may_be(&self, path: &str) -> bool {
-        let (a, b) = (crate::engine::session_in_name(&self.path), crate::engine::session_in_name(path));
+        let (a, b) = (crate::engine::session_named(&self.path), crate::engine::session_named(path));
+        let a = if a.is_empty() { &self.session } else { a };
         a == b || a.is_empty() || b.is_empty()
     }
     /// Did this state end where the version does?
@@ -97,7 +100,7 @@ pub fn resume<'a>(known: &[(String, Version)], states: impl Fn(&str) -> Vec<&'a 
     each_path(&paths, threads, |i, p| {
         let v = &known[i].1;
         let left = [p, &v.path].into_iter().flat_map(&states).find(|s| v.is_of(s) && s.tail_hash.is_some() && s.ctx.says());
-        v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines).unwrap_or_default(), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
+        v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines).unwrap_or_default(), |s| s.ctx.clone()))
     })
 }
 
