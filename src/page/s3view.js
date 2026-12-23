@@ -6,6 +6,7 @@ const S3ACT = { same: ["identical in S3", "ok"], upload: ["sent", "ok"], "would 
   missing: ["not in S3", "warn"], outdated: ["older in S3: Send updates it", "warn"], refused: ["differs from S3: not replaced", "bad"],
   "no hash": ["its copy has no hash: not compared", "bad"], changed: ["not the file that was sealed: not sent", "bad"],
   "no copy": ["not in S3, and changed here: not sent", "bad"], gone: ["gone from S3, though its lists name it", "bad"],
+  cut: ["damaged in S3, and no whole file here", "bad"],
   part: ["only a part of the month: not sent", "warn"] };
 function s3Card() {
   return `<div class="card" id="s3card"><h3>S3 copy <span class="muted" style="font-weight:400;font-size:13px">the sealed months, compared with the store</span></h3>
@@ -19,12 +20,13 @@ function s3Words(j) {
   if (j.error) return `<div class="note bad">${esc(j.error)}</div>`;
   if (!m) return j.running ? "" : `<div class="note">Check compares each sealed month with the store and sends nothing. Send uploads what is missing and never replaces a month that differs.</div>`;
   const months = items.filter(i => i.key.endsWith(".parquet")), whole = months.filter(i => i.action === "same").length;
-  const bad = n("differs", "refused", "no hash", "changed"), gone = n("missing", "gone", "no copy"), same = n("same"), sent = n("upload");
+  const bad = n("differs", "refused", "no hash", "changed", "cut"), gone = n("missing", "gone", "no copy"), same = n("same"), sent = n("upload");
   const said = [], kept = bad ? `; <b>${fmt(bad)} not replaced</b>` : "", differ = n("no hash") ? "differ or could not be compared" : "differ";
   if (j.job === "send") said.push(`Sent ${fmt(sent)} ${sent === 1 ? "file" : "files"} (${human(m.bytes || 0)}); ${fmt(same)} already there${kept}.`);
   else if (bad || gone) said.push(`${fmt(bad)} ${differ}, ${fmt(gone)} not in S3, ${fmt(same)} identical (${fmt(items.length)} files).`);
   else said.push(whole && (whole === 1 ? "The one sealed month is identical in S3." : `All ${fmt(whole)} sealed months are identical in S3.`), n("outdated") && "Its lists there are older than this index: Send updates them.");
-  if (!months.length) said.push("No sealed month yet: a month is sealed when it is over.");
+  // the total counts the two lists and each sealed month, also one whose file is not here
+  if (!months.length) said.push(j.total > 2 ? "The files of the sealed months are not here." : "No sealed month yet: a month is sealed when it is over.");
   said.push(...(m.notes || []).map(t => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>")));
   return `<div class="note${j.job !== "send" && (bad || gone) ? " bad" : ""}">${said.filter(Boolean).join("<br>")}</div>`;
 }

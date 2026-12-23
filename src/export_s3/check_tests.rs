@@ -95,6 +95,60 @@ fn a_seal_of_another_file_of_the_same_size_is_not_taken() {
     assert_eq!(says[1], ("2026-07".into(), None, Some(s.object("2026-07"))));
 }
 
+/// --overwrite sent another July and its seal, and was cut off before the manifest. Then July changes here, or its file goes away:
+/// the seal in the store is the right one.
+#[test]
+fn a_seal_that_was_sent_without_its_manifest_stays() {
+    let s = Sent::new("export-s3-half-lists");
+    let manifest = s.json("export-manifest.json");
+    s.june_goes_and_july_grows();
+    go(&s, "overwrite");
+    let sent = s.says();
+    assert_eq!((sent[1].0.as_str(), sent[1].1), ("2026-07", Some(3)));
+    for gone in [false, true] {
+        s.put("export-manifest.json", Some(manifest.to_string().as_bytes()));
+        if gone {
+            fs::remove_file(s.d.join("out/2026-07.parquet")).unwrap();
+        } else {
+            damage(&s, "2026-07");
+        }
+        s.export().unwrap();
+        assert_eq!(s.says(), sent);
+    }
+}
+
+/// The store has the only whole copies: June is gone here, July is damaged. Then both are cut there, with the hash they had. The
+/// lists must not take the new size for the right one: every export and every --verify says it.
+#[test]
+fn a_month_with_no_whole_copy_left_is_said_every_time() {
+    let s = Sent::new("export-s3-cut-last");
+    let (says, manifest) = (s.says(), s.json("export-manifest.json"));
+    fs::remove_file(s.d.join("out/2026-06.parquet")).unwrap();
+    damage(&s, "2026-07");
+    let keys = ["2026-06.parquet", "2026-07.parquet"];
+    let good = keys.map(|key| s.store.lock().unwrap()[&at(key)].0.clone());
+    let set = |i: usize, len: usize| s.store.lock().unwrap().get_mut(&at(keys[i])).unwrap().0 = good[i][..len].to_vec();
+    (0..2).for_each(|i| set(i, good[i].len() / 2));
+    for how in ["verify", "", "overwrite", "verify"] {
+        let (acts, r) = go(&s, how);
+        assert!(keys.iter().all(|key| acts.contains(&format!("cut p/{key}"))), "{how}: {acts:?}");
+        assert_eq!((r.differs, r.refused, r.changed, r.uploaded), if how == "verify" { (2, 0, 0, 0) } else { (0, 2, 0, 0) }, "{how}");
+        assert!(r.notes.len() == 2 && r.notes.iter().all(|n| n.contains("damaged in the store")), "{:?}", r.notes);
+        assert_eq!((s.says(), s.json("export-manifest.json")), (says.clone(), manifest.clone()), "{how}");
+    }
+    // put back there
+    (0..2).for_each(|i| set(i, good[i].len()));
+    let (acts, v) = go(&s, "verify");
+    assert_eq!((v.differs, v.refused, v.changed), (0, 0, 1), "{acts:?}");
+    // a manifest that is wrong about the size only: the seal says that the object is whole
+    let mut wrong = manifest.clone();
+    wrong["objects"]["p/2026-06.parquet"]["size"] = serde_json::json!(1);
+    s.put("export-manifest.json", Some(wrong.to_string().as_bytes()));
+    assert!(go(&s, "verify").0.contains(&"differs p/export-manifest.json".to_string()));
+    s.export().unwrap();
+    assert_eq!((s.says(), s.json("export-manifest.json")), (says, manifest));
+}
+
 /// The store has lost its seals. June's file is gone here and July's is damaged, but their seals are here, of files of the size
 /// that the objects have.
 #[test]
@@ -207,7 +261,8 @@ fn one_list_is_enough_for_the_table() {
     let (all, note) = list_now().unwrap();
     assert_eq!((all.len(), note), (3, None));
     for key in ["meta/months.json", "export-manifest.json"] {
-        for bad in [None, Some(&b"{"[..])] {
+        // `null` and an error page of the store are JSON too
+        for bad in [None, Some(&b"{"[..]), Some(&b"null"[..]), Some(&b"{\"error\": \"no\"}"[..])] {
             s.put(key, bad);
             let (rows, note) = list_now().unwrap();
             assert_eq!(sizes(&rows), sizes(&all), "{key}");
@@ -249,7 +304,7 @@ fn a_part_of_a_month_is_not_sent_as_the_month() {
         ("2026-02-01", "2026-02-27", "2026-02", false), ("2028-02-01", "2028-02-28", "2028-02", false),
     ] {
         let r = crate::range::Range { from: from.into(), to: to.into(), label: String::new() };
-        assert_eq!(holds_whole(&r, month), whole, "{r:?}");
+        assert_eq!(r.holds_month(month), whole, "{r:?}");
     }
 }
 

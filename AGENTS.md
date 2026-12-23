@@ -209,11 +209,13 @@ copy of a transcript, or a newer version packs the rows otherwise. Plain http is
 prefix at the same moment can replace each other's month. On AWS the key needs `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`:
 without the last one AWS answers 403, not 404, for a month that is not there yet, and the export stops.
 
-Three more words at the start of a line: `no hash`, the copy there has none in its metadata and cannot be compared (it counts as refused,
+Four more words at the start of a line: `no hash`, the copy there has none in its metadata and cannot be compared (it counts as refused,
 or as differing with `--verify`; `--overwrite` sends the month again); `gone`, the lists there name a month that the store no longer has
-and that is not here either (exit code 1; an export takes it out of the lists, so it says so once); `part`, this folder was made with a range
-(`run --day`) that does not cover the whole month, so it is not sent. With `--verify` a list there is `outdated` when it is only older, and
-`differs` when it cannot be read or says another thing of a month than its object. The lines that begin with `export:` give the reasons,
+and that is not here either (exit code 1; an export takes it out of the lists, so it says so once); `cut`, the object there has the hash of the
+file that was sent and another size, and no whole file is here (it counts as `no hash` does, and is said every time, until a whole file is back
+there or here, or the object is deleted there); `part`, this folder was made with a range (`run --day`) that does not cover the whole month, so it
+is not sent. With `--verify` a list there is `outdated` when it is only older, and
+`differs` when it cannot be read, or when the manifest says another thing of a month than its object. The lines that begin with `export:` give the reasons,
 also when the store did not answer for a month that no list names; the last one has the counts. `--list` works with one of the two lists
 when the other is missing or damaged, and says so.
 

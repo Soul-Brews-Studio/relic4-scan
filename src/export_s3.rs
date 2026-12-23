@@ -31,7 +31,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::num;
-use list::{differ, is_seal, months_of, notes, object, rows_sealed, seal_of, seals_of_store, stored_list};
+use list::{differ, is_seal, month_of, months_of, notes, object, rows_sealed, seal_of, seals_of_store, stored_list, three_years};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -248,7 +248,7 @@ fn plan(o: &Opts, prefix: &str) -> Result<(Vec<Target>, Vec<Item>), String> {
         if !p.is_file() {
             continue;
         }
-        if range.as_ref().is_none_or(|r| holds_whole(r, name)) {
+        if range.as_ref().is_none_or(|r| r.holds_month(name)) {
             t.push(Target { key, path: Some(p), body: None, month: true });
         } else {
             parts.push(Item { key, size: m["bytes"].as_u64().unwrap_or(0), action: "part" });
@@ -258,18 +258,14 @@ fn plan(o: &Opts, prefix: &str) -> Result<(Vec<Target>, Vec<Item>), String> {
     Ok((t, parts))
 }
 
-/// Does an index of these days hold every day of the month?
-fn holds_whole(r: &crate::range::Range, month: &str) -> bool {
-    (1..=31).map(|d| format!("{month}-{d:02}")).filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()).all(|d| r.keeps(&d))
-}
-
 /// One object as the export handled it.
 #[derive(Clone, Debug)]
 pub struct Item {
     pub key: String,
     pub size: u64,
-    /// same | upload | would send | refused | changed | differs | outdated | missing, and four that count as one or two of
-    /// these: no hash (refused or differs), no copy (changed and missing), gone (missing), part (none). `notes` says what each is
+    /// same | upload | would send | refused | changed | differs | outdated | missing, and five that count as one or two of
+    /// these: no hash and cut (refused or differs), no copy (changed and missing), gone (missing), part (none). `notes` says
+    /// what each is
     pub action: &'static str,
 }
 
@@ -313,17 +309,6 @@ fn bad_answer(method: &str, key: &str, status: u16) -> String {
     })
 }
 
-/// The month of an object, by its file name: a copy that was moved has a manifest with the prefix it had before.
-fn month_of(key: &str) -> Option<String> {
-    key.rsplit('/').next()?.strip_suffix(".parquet").map(str::to_string)
-}
-
-/// The last three years up to `now` ("YYYY-MM"), month by month.
-fn three_years(now: &str) -> Vec<String> {
-    let n = now.split_once('-').and_then(|(y, m)| Some(y.parse::<u32>().ok()? * 12 + m.parse::<u32>().ok()? - 1)).unwrap_or(0);
-    (n.saturating_sub(35)..=n).map(|n| format!("{:04}-{:02}", n / 12, n % 12 + 1)).collect()
-}
-
 pub fn run(o: &Opts) -> Result<Summary, String> {
     run_with(o, &mut |i| println!("{:<9} {:>12}  {}", i.action, i.size, i.key))
 }
@@ -365,26 +350,40 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
     let ask: Vec<String> = ask.into_iter().collect();
     let list = o.out.join("meta").join("months.json");
     let seals_here = || fs::read(&list).map_err(|e| format!("{}: {e}", list.display()));
-    // The seal of an object that is not the file here: the store's own. Not when its manifest has another hash than HEAD: a seal
-    // names its file only by the size, and two files can have the same. Then the one `here`, if the file it was made of is gone
-    // or damaged: nothing can compare that file with the object any more, but the size must fit.
+    // The seal of an object that is not the file here: the store's own. Not when its manifest has another hash than HEAD, and the
+    // size of the seal: a seal names its file only by the size, so it can be of the file before this one. Then the one `here`, if
+    // the file it was made of is gone or damaged: nothing can compare that file with the object any more, but the size must fit.
     let seal_there = |here: Option<&serde_json::Value>, month: &str, sha: Option<&str>, size: Option<u64>| {
-        let was = named.get(month).and_then(|e| e["sha256"].as_str());
-        let own = seal_of(&theirs, month, size).filter(|_| was.is_none() || sha.is_none() || was == sha);
+        let was = named.get(month).filter(|e| sha.is_some_and(|h| e["sha256"].as_str().is_some_and(|w| w != h)));
+        let own = seal_of(&theirs, month, size).filter(|m| was.is_none_or(|e| e["size"].as_u64().is_some_and(|n| m["bytes"] != n)));
         own.or_else(|| seal_of(here?, month, Some(size?)))
+    };
+    // The size that an object had before it was cut in the store: HEAD gives the hash of the manifest and another size, and that
+    // is not the one of its seal. The lists keep the size of the whole one, or no later export and no --verify would know.
+    let whole = |month: &str, sha: Option<&str>, size: Option<u64>| {
+        let was = named.get(month).filter(|e| sha.is_some() && e["sha256"].as_str() == sha)?["size"].as_u64();
+        was.filter(|_| size.is_some() && size != was && seal_of(&theirs, month, size).is_none())
     };
     let here: serde_json::Value = serde_json::from_slice(&seals_here()?).unwrap_or_default();
     let key_of = |month: &str| format!("{prefix}{month}.parquet");
     // asked again when the connection drops: one of these many questions must not end the export
     let head = |key: &str| client.head(key).or_else(|_| client.head(key));
     let answers = crate::ledger::each_path(&ask, 8, |_, m| head(&key_of(m)));
+    // why a month is not sent
+    let (lost, mut why) = (std::cell::LazyCell::new(|| crate::manifest::still_lost(&o.out)), BTreeMap::new());
     let mut unasked = vec![];
     for (month, answer) in ask.into_iter().zip(answers) {
         let key = key_of(&month);
-        let why = match answer {
+        let no_answer = match answer {
             Ok((200, sha, size)) => {
-                there.insert(month.clone(), seal_there(Some(&here), &month, sha.as_deref(), size));
-                holds.insert(key.clone(), object(sha, size, before(&key)));
+                let cut = whole(&month, sha.as_deref(), size);
+                there.insert(month.clone(), seal_there(Some(&here), &month, sha.as_deref(), cut.or(size)));
+                holds.insert(key.clone(), object(sha, cut.or(size), before(&key)));
+                if cut.is_some() {
+                    *if o.verify { &mut s.differs } else { &mut s.refused } += 1;
+                    why.insert(month, "there is no whole file here".to_string());
+                    tell(Item { key, size: size.unwrap_or(0), action: "cut" });
+                }
                 continue;
             }
             Ok((404, ..)) if sent.contains(&month) => {
@@ -397,12 +396,10 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             Err(e) => e,
         };
         if sent.contains(&month) {
-            return Err(why);
+            return Err(no_answer);
         }
-        unasked.push(why);
+        unasked.push(no_answer);
     }
-    // why a month is not sent
-    let (lost, mut why) = (std::cell::LazyCell::new(|| crate::manifest::still_lost(&o.out)), BTreeMap::new());
     let mut i = 0;
     while i < targets.len() {
         if targets[i].key == seals {
@@ -441,16 +438,18 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
             };
             crate::manifest::as_sealed(&o.out, m).err().or_else(fewer)
         });
+        let cut = bad.as_ref().and_then(|_| whole(month.as_deref()?, remote.as_deref(), held));
         let action = match bad {
             Some(_) if status == 404 => "no copy",
+            Some(_) if cut.is_some() => "cut",
             Some(_) => "changed",
             None => action,
         };
         why.extend(month.clone().zip(bad));
         match action {
             "same" => s.same += 1,
-            "no hash" if o.verify => s.differs += 1,
-            "refused" | "no hash" => s.refused += 1,
+            "no hash" | "cut" if o.verify => s.differs += 1,
+            "refused" | "no hash" | "cut" => s.refused += 1,
             "changed" => s.changed += 1,
             "no copy" => {
                 s.changed += 1;
@@ -469,10 +468,10 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
         tell(Item { key: t.key.clone(), size, action: if o.dry_run && action == "upload" { "would send" } else { action } });
         let as_here = matches!(action, "same" | "upload");
         if as_here || status == 200 {
-            let (sha, size) = if as_here { (Some(sha), Some(size)) } else { (remote, held) };
+            let (sha, size) = if as_here { (Some(sha), Some(size)) } else { (remote, cut.or(held)) };
             if let Some(month) = month {
                 let mine = if as_here { seal_of(&ours, &month, size) } else { None };
-                let seal = mine.or_else(|| seal_there((action == "changed").then_some(&ours), &month, sha.as_deref(), size));
+                let seal = mine.or_else(|| seal_there(matches!(action, "changed" | "cut").then_some(&ours), &month, sha.as_deref(), size));
                 there.insert(month, seal);
             }
             holds.insert(t.key.clone(), object(sha, size, before(&t.key)));

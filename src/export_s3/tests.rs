@@ -365,7 +365,9 @@ fn the_lists_follow_the_object_when_they_were_wrong_or_lost() {
     let here: serde_json::Value = serde_json::from_slice(&fs::read(s.d.join("out/meta/months.json")).unwrap()).unwrap();
     seals["months"][1] = here["months"][0].clone();
     assert_eq!((seals["months"][1]["month"].as_str(), seals["months"][1]["rows"].as_u64()), (Some("2026-07"), Some(3)));
-    manifest["objects"]["p/2026-07.parquet"] = serde_json::json!({"size": 1, "sha256": "of a file that was never sent"});
+    for m in ["06", "07"] {
+        manifest["objects"][format!("p/2026-{m}.parquet")] = serde_json::json!({"size": 1, "sha256": "of a file that was never sent"});
+    }
     s.put("meta/months.json", Some(seals.to_string().as_bytes()));
     s.put("export-manifest.json", Some(manifest.to_string().as_bytes()));
     for _ in 0..2 {

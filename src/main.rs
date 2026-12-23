@@ -77,7 +77,7 @@ enum Cmd {
         /// only look (HEAD, and GET for the two lists): say what would be sent, send nothing
         #[arg(long)]
         dry_run: bool,
-        /// replace a sealed month that differs in the store (it was sealed again after a late row)
+        /// replace a sealed month that differs in the store (sealed again after a late row, written again by a newer version, or damaged there)
         #[arg(long)]
         overwrite: bool,
         /// compare the store with the local files; send nothing; exit 1 when they differ

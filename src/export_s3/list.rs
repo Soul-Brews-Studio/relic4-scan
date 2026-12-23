@@ -45,6 +45,17 @@ pub(super) fn stored_list(client: &Client, key: &str) -> Result<Option<serde_jso
     }
 }
 
+/// The month of an object, by its file name: a copy that was moved has a manifest with the prefix it had before.
+pub(super) fn month_of(key: &str) -> Option<String> {
+    key.rsplit('/').next()?.strip_suffix(".parquet").map(str::to_string)
+}
+
+/// The last three years up to `now` ("YYYY-MM"), month by month.
+pub(super) fn three_years(now: &str) -> Vec<String> {
+    let n = now.split_once('-').and_then(|(y, m)| Some(y.parse::<u32>().ok()? * 12 + m.parse::<u32>().ok()? - 1)).unwrap_or(0);
+    (n.saturating_sub(35)..=n).map(|n| format!("{:04}-{:02}", n / 12, n % 12 + 1)).collect()
+}
+
 /// The months a manifest names, with its entries.
 pub(super) fn months_of(manifest: &serde_json::Value) -> BTreeMap<String, &serde_json::Value> {
     manifest["objects"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((month_of(k)?, v))).collect()
@@ -104,15 +115,19 @@ pub fn list(o: &Opts) -> Result<(Vec<Row>, Option<String>), String> {
     }
     let prefix = if prefix.is_empty() || prefix.ends_with('/') { prefix.to_string() } else { format!("{prefix}/") };
     let client = Client::new(o, bucket)?;
-    // the list, or what is wrong with it
-    let fetch = |key: String| -> Result<Result<serde_json::Value, String>, String> {
+    // the list, or what is wrong with it: `field` holds its months
+    let fetch = |key: String, field: &str| -> Result<Result<serde_json::Value, String>, String> {
         match client.get(&key)? {
-            (200, b) => Ok(serde_json::from_slice(&b).map_err(|e| format!("{key}: {e}"))),
+            (200, b) => Ok(match serde_json::from_slice::<serde_json::Value>(&b) {
+                Ok(v) if v[field].is_array() || v[field].is_object() => Ok(v),
+                Ok(_) => Err(format!("{key} is not such a list")),
+                Err(e) => Err(format!("{key}: {e}")),
+            }),
             (404, _) => Ok(Err(format!("{key} is not in the store"))),
             (c, _) => Err(bad_answer("GET", &key, c)),
         }
     };
-    let (months, manifest) = (fetch(format!("{prefix}meta/months.json"))?, fetch(format!("{prefix}export-manifest.json"))?);
+    let (months, manifest) = (fetch(format!("{prefix}meta/months.json"), "months")?, fetch(format!("{prefix}export-manifest.json"), "objects")?);
     let missing = match (&months, &manifest) {
         (Err(a), Err(b)) => return Err(format!("{a}, {b}: nothing was exported to s3://{bucket}/{prefix} yet, or it is damaged there")),
         (Err(e), _) | (_, Err(e)) => Some(format!("{e}: this is what the other list says. The next export writes both")),
@@ -157,6 +172,7 @@ pub(super) fn notes(items: &[Item], why: &BTreeMap<String, String>, closed: bool
             "no hash" => "the copy in the store has no hash: not compared. `relic-scan export --overwrite` sends the month again".into(),
             "changed" => format!("{why}: not sent, and what the store has stays"),
             "no copy" => format!("not in the store, and {why}: not sent"),
+            "cut" => format!("damaged in the store (its size is not that of the file that was sent), and {why}. Put the whole file back, there or here"),
             "gone" => "the lists in the store name it, but the store no longer has it, and there is no whole file here to send".into(),
             _ => continue,
         };

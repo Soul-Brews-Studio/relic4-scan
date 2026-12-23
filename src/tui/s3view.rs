@@ -17,6 +17,7 @@ pub(super) fn act(a: &str) -> (&'static str, Color) {
         "changed" => ("not the file that was sealed: not sent", RED),
         "no copy" => ("not in S3, and changed here: not sent", RED),
         "gone" => ("gone from S3, though its lists name it", RED),
+        "cut" => ("damaged in S3, and no whole file here", RED),
         "part" => ("only a part of the month: not sent", AMBER),
         _ => ("?", DIM),
     }
@@ -28,7 +29,7 @@ fn said(j: &serde_json::Value) -> Vec<(String, Color)> {
     let acts: Vec<&str> = j["items"].as_array().into_iter().flatten().filter_map(|i| i["action"].as_str()).collect();
     let n = |of: &[&str]| acts.iter().filter(|a| of.contains(a)).count();
     let counts = format!("{} same · {} sent · {} missing · {} outdated · {} differ", n(&["same"]), n(&["upload"]), n(&["missing", "gone", "no copy"]),
-        n(&["outdated"]), n(&["differs", "refused", "no hash", "changed"]));
+        n(&["outdated"]), n(&["differs", "refused", "no hash", "changed", "cut"]));
     let mut v = vec![(counts, if acts.iter().any(|a| act(a).1 == RED) { RED } else { CYAN })];
     v.extend(j["summary"]["notes"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| (t.to_string(), AMBER)));
     v
@@ -60,9 +61,9 @@ impl App {
         } else {
             top.push(kv("", "press c to check against S3, s to send what is missing".into(), DIM));
         }
-        // a long note takes more than one row, and it breaks between words: a row is not full to its end
+        // a long note takes more than one row, and it breaks between words: a row is not full to its end, one more may be needed
         let room = (a.width as usize).saturating_sub(12).max(1);
-        let high: usize = top.iter().map(|l| l.width().div_ceil(room).max(1)).sum();
+        let high = top.iter().map(|l| l.width().div_ceil(room).max(1)).sum::<usize>() + usize::from(top.iter().any(|l| l.width() + 2 > a.width as usize));
         let [h, rest] = Layout::vertical([Constraint::Length(high as u16 + 2), Constraint::Min(3)]).areas(a);
         f.render_widget(Paragraph::new(top).block(self.frame("S3 copy of the sealed months".into())).wrap(Wrap { trim: false }), h);
         let items = j["items"].as_array().cloned().unwrap_or_default();
@@ -93,7 +94,7 @@ mod tests {
 
     #[test]
     fn every_action_has_words() {
-        for a in ["same", "upload", "would send", "differs", "missing", "outdated", "refused", "changed", "no hash", "no copy", "gone", "part"] {
+        for a in ["same", "upload", "would send", "differs", "missing", "outdated", "refused", "changed", "no hash", "no copy", "gone", "cut", "part"] {
             assert_ne!(act(a).0, "?", "{a}");
         }
         assert_eq!(act("nope").0, "?");
