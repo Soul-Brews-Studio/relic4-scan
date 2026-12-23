@@ -24,8 +24,9 @@ pub fn query_url(base: &str, view: &str, query: &str) -> String {
     format!("{base}/{view}#{}", enc(query))
 }
 
-pub fn session_url(base: &str, sid: &str) -> String {
-    query_url(base, "tree", &format!("sid:{sid}"))
+/// A session's own view: the tree goes by folder, so a session without a file is on the map only.
+pub fn session_url(base: &str, sid: &str, on_disk: bool) -> String {
+    query_url(base, if on_disk { "tree" } else { "map" }, &format!("sid:{sid}"))
 }
 
 /// `text` as a clickable link (OSC 8; iTerm2, Ghostty, kitty, WezTerm, Terminal.app). Unknown terminals show `text` only.
@@ -70,7 +71,8 @@ mod tests {
     #[test]
     fn urls() {
         assert_eq!(view_url("http://127.0.0.1:8787", "ops"), "http://127.0.0.1:8787/ops");
-        assert_eq!(session_url("http://x:1", "0a1b"), "http://x:1/tree#sid%3A0a1b");
+        assert_eq!(session_url("http://x:1", "0a1b", true), "http://x:1/tree#sid%3A0a1b");
+        assert_eq!(session_url("http://x:1", "0a1b", false), "http://x:1/map#sid%3A0a1b");
     }
 
     #[test]

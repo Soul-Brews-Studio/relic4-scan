@@ -21,6 +21,13 @@ const MONTH: &[(&str, &str)] = &[
     ("out_tokens", "Int64"), ("in_tokens", "Int64"), ("cache_read", "Int64"), ("cache_write", "Int64"),
 ];
 
+/// The site serves a copy of AGENTS.md: `just seo` writes it, and it is easily forgotten.
+#[test]
+fn the_sites_copy_of_the_agents_file_is_up_to_date() {
+    let at = |p: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
+    assert!(at("AGENTS.md") == at("site/public/scan/agents.md"), "AGENTS.md changed: run `just seo` (cd site && node seo.mjs)");
+}
+
 /// A run keeps its progress and its refused folders in statics: one run at a time.
 static ONE: Mutex<()> = Mutex::new(());
 

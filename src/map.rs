@@ -172,6 +172,7 @@ pub fn build(out: &Path, agent: &str) {
         "range": crate::range::Range::read(out).map(|g| json!({"from": g.from, "to": g.to, "label": g.label, "human": g.human()})),
         "built": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         "cats": cats.words, "projs": projs.words, "engines": engines.words,
+        "resume": crate::engine::RESUME.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
         "homes": homes.iter().map(|(p, f, b, r)| json!({"path": p, "origin": crate::scan::origin(p), "agent": agent_of(p), "files": f, "bytes": b, "rows": r}))
             .collect::<Vec<_>>(),
         "s": cols,

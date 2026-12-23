@@ -18,7 +18,7 @@ impl App {
                 let proj = get(proj, k).unwrap_or("").to_string();
                 let find = format!("{sid} {repo} {proj} {}", ["main", "subagent", "workflow"][t]).to_lowercase();
                 sess.push(Sess {
-                    sid, tier: t, repo, t0: epoch(get(f, k)), t1: epoch(get(l, k)), rows: rows.value(k),
+                    sid, engine: get(scol(&b, "engine"), k).unwrap_or("").to_string(), tier: t, repo, t0: epoch(get(f, k)), t1: epoch(get(l, k)), rows: rows.value(k),
                     by: std::array::from_fn(|j| by[j].value(k)), copies: copies.value(k), bytes: sz.value(k), proj, find,
                 });
             }

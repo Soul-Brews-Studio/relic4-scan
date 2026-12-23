@@ -1,8 +1,10 @@
 // ---------- tree: jsonl home -> repo -> session -> satellites ----------
 // a session sits under every home that holds a copy of it; counts are over the sessions the query matches
-const roots = new Map(); // "home|cat" -> root sessions (mains, and satellites whose parent is unknown)
-for (let k = 0; k < N; k++) if (!(S.tier[k] > 0 && S.parent[k] >= 0))
-  for (const h of S.homes[k]) { const key = h + "|" + S.cat[k]; (roots.get(key) || roots.set(key, []).get(key)).push(k); }
+const roots = new Map(); // "home|cat" -> root sessions (mains, and satellites whose main session has no file in that home and repo)
+for (let k = 0; k < N; k++) {
+  const p = S.tier[k] > 0 ? S.parent[k] : -1;
+  for (const h of S.homes[k]) if (!(p >= 0 && S.homes[p].includes(h) && S.cat[p] === S.cat[k])) { const key = h + "|" + S.cat[k]; (roots.get(key) || roots.set(key, []).get(key)).push(k); }
+}
 const open = new Set(), cap = new Map();
 let treeFirst = false;
 let treeAuto = false;

@@ -106,19 +106,33 @@ fn is_view(p: &str) -> bool {
     p == "/" || p == "/map.html" || (p.len() > 1 && p[1..].bytes().all(|b| b.is_ascii_lowercase()))
 }
 
+/// A table of OUT/meta, batch by batch; nothing when it is not there or cannot be read.
+fn table(out: &Path, name: &str) -> impl Iterator<Item = arrow::array::RecordBatch> {
+    let f = std::fs::File::open(out.join("meta").join(name)).ok();
+    let r = f.and_then(|f| parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f).ok()?.build().ok());
+    r.into_iter().flat_map(|r| r.flatten())
+}
+
+fn words<'a>(b: &'a arrow::array::RecordBatch, name: &str) -> Option<&'a arrow::array::StringArray> {
+    b.column_by_name(name)?.as_any().downcast_ref()
+}
+
 /// Every .jsonl the last scan saw (OUT/meta/jsonl.parquet), indexed or not.
 fn seen_paths(out: &Path) -> Vec<String> {
-    use arrow::array::{Array, StringArray};
-    let Ok(f) = std::fs::File::open(out.join("meta").join("jsonl.parquet")) else { return vec![] };
-    let Ok(b) = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f) else { return vec![] };
-    let Ok(r) = b.build() else { return vec![] };
-    let mut v = vec![];
-    for batch in r.flatten() {
-        if let Some(a) = batch.column_by_name("path").and_then(|c| c.as_any().downcast_ref::<StringArray>()) {
-            v.extend((0..a.len()).filter(|&i| !a.is_null(i)).map(|i| a.value(i).to_string()));
-        }
-    }
-    v
+    table(out, "jsonl.parquet").flat_map(|b| words(&b, "path").into_iter().flatten().flatten().map(str::to_string).collect::<Vec<_>>()).collect()
+}
+
+/// The transcripts of a session, by the id the page has for it: only a Claude main session has it for its file's whole name.
+fn files_of(out: &Path, sid: &str) -> Vec<String> {
+    let of = |b: &arrow::array::RecordBatch| {
+        let (path, base, tier, file_sid) = (words(b, "path")?, words(b, "base")?, words(b, "tier")?, words(b, "file_sid")?);
+        let is = |i: &usize| {
+            let named = crate::map::get(file_sid, *i);
+            crate::meta::sid_of(base.value(*i), tier.value(*i), named).as_deref().unwrap_or(base.value(*i)) == sid
+        };
+        Some((0..b.num_rows()).filter(is).map(|i| path.value(i).to_string()).collect::<Vec<_>>())
+    };
+    table(out, "files.parquet").filter_map(|b| of(&b)).flatten().collect()
 }
 
 /// An export the page made (CSV or JSON), written to ~/Downloads under a plain name; the page cannot save files
@@ -163,13 +177,11 @@ fn reveal_target(out: &Path, q: &std::collections::HashMap<String, String>) -> O
         Some("vault") => return crate::vault::reveal_target(out, q.get("path")?),
         _ => {}
     }
-    let st = crate::state::load(out);
-    if let Some(sid) = q.get("sid").filter(|s| !s.is_empty() && !s.contains('/')) {
-        let tail = format!("/{sid}.jsonl");
-        let mut hits: Vec<&String> = st.keys().filter(|k| k.ends_with(&tail)).collect();
-        hits.sort_by_key(|k| (k.contains("mirror") || k.contains("archive") || k.contains("_bak"), k.len()));
-        return hits.first().map(|p| (p.to_string(), true));
+    if let Some(sid) = q.get("sid") {
+        let copy = |k: &String| k.contains("mirror") || k.contains("archive") || k.contains("_bak");
+        return files_of(out, sid).into_iter().filter(|p| Path::new(p).exists()).min_by_key(|k| (copy(k), k.len())).map(|p| (p, true));
     }
+    let st = crate::state::load(out);
     let p = q.get("path")?.trim_end_matches('/').to_string();
     if p.is_empty() || p.contains("/../") || p.ends_with("/..") {
         return None;
@@ -478,6 +490,21 @@ mod tests {
         }
         for v in ["/api/status", "/paths.json", "/favicon.ico", "/Scan", "/../etc", "/a-b"] {
             assert!(!super::is_view(v), "{v}");
+        }
+    }
+
+    /// "open folder" finds the file of every session, not only of those whose id is the whole name of it.
+    #[test]
+    fn a_session_is_shown_by_its_own_file() {
+        use crate::carry::tests::{four_sessions, uuid};
+        let (h, out) = four_sessions("reveal");
+        let file = |sid: &str| super::reveal_target(&out, &std::collections::HashMap::from([("sid".to_string(), sid.to_string())])).map(|t| t.0);
+        let at = |p: String| Some(h.path(&p).display().to_string());
+        assert_eq!(file(&uuid(1)), at(format!(".claude/projects/-w/{}.jsonl", uuid(1))));
+        assert_eq!(file("a0123456789abcdef"), at(format!(".claude/projects/-w/{}/subagents/agent-a0123456789abcdef.jsonl", uuid(1))));
+        assert_eq!(file(&uuid(2)), at(format!(".codex/sessions/2026/12/01/rollout-2026-12-01T01-00-00-{}.jsonl", uuid(2))));
+        for none in [uuid(3), String::new(), "../../etc/passwd".into()] {
+            assert_eq!(file(&none), None, "{none}");
         }
     }
 

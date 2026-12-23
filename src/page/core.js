@@ -114,6 +114,13 @@ function overlay(id, label, box, onClose) {
   return el;
 }
 
+// the command that goes on with a session: one whose agent has such a command, and whose file is there
+const resumeOf = k => { const c = S.tier[k] === 0 && S.copies[k] && (D.resume || {})[D.engines[S.engine[k]]]; return c ? `${c} ${S.sid[k]}` : ""; };
+// why a session has no file: it is gone and its rows are kept, or it was never seen and other files name the session
+const noFile = k => S.rows[k] ? "its file is gone, its rows are kept" : "only the files of other sessions name it";
+// a session's own view: the tree goes by folder, so one without a file is on the map only
+const sessHref = k => kHref(S.homes[k].length ? "tree" : "map", "sid:" + S.sid[k]);
+
 // ---------- query ----------
 const match = new Uint8Array(N).fill(1);
 let active = false;
@@ -145,10 +152,12 @@ function parseQuery(q) {
   }).filter(t => t.word !== "");
 }
 const cmp = (x, op, n) => op === ">" ? x > n : op === "<" ? x < n : op === ">=" ? x >= n : op === "<=" ? x <= n : x === n;
+let picked = false; // the open session was picked by the query, not by a click
 function run(q) {
   if (VIEW === "paths") return prun(q);
   const terms = parseQuery(q);
   active = terms.length > 0;
+  let n = 0, last = -1;
   for (let k = 0; k < N; k++) {
     let ok = true;
     for (const t of terms) {
@@ -156,7 +165,12 @@ function run(q) {
       if (r === t.neg) { ok = false; break; }
     }
     match[k] = ok && tierOn[S.tier[k]] ? 1 : 0;
+    if (match[k]) { n++; last = k; }
   }
+  // one session asked for by its id: open it
+  if (picked) sel = -1;
+  picked = n === 1 && terms.length === 1 && terms[0].key === "sid" && !terms[0].neg;
+  if (picked) { sel = last; if (S.parent[last] >= 0) open.add("s:" + S.parent[last]); }
   history.replaceState(null, "", location.pathname + location.search + (q ? "#" + encodeURIComponent(q) : ""));
   summary(); tabs();
   if (VIEW === "tree") renderTree(); else draw();
