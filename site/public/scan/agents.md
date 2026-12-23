@@ -46,7 +46,7 @@ Paths are relative to `~/.relic-scan`. Month files hold the rows; `meta/` holds 
 | file | one row per | useful columns |
 |---|---|---|
 | `YYYY-MM.parquet` | message, thinking block, tool call or result | `sid`, `engine`, `ts`, `ts_th` (Bangkok), `role` (user, assistant, thinking), `kind` (call, result), `name` (tool), `text`, `body`, `err`, `sources`, `model`, `msg_id`, `out_tokens`, `in_tokens`, `cache_read`, `cache_write` |
-| `meta/sessions.parquet` | session | `sid`, `parent_sid`, `tier` (main, subagent, workflow-agent), `cat` (repo), `proj`, `first_ts`, `last_ts`, `last_ms`, `n_rows`, `user_text`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`, `tool_errors`, `cwd` (where the session began), `title` (its newest `custom-title`), `branch`, `version` (the agent's own, on its newest line that names one; NULL where none does), `via`, `chat`, `from_user` (the channel plugin, room and sender of the session's first channel message, e.g. `plugin:discord:discord`), `models` (the models that answered, most answers first) and `model_msgs` (their answer counts), `in_tokens`, `out_tokens`, `cache_read_tokens`, `cache_write_tokens` (summed over the session's API responses, each once; 0 where the transcript records none) |
+| `meta/sessions.parquet` | session | `sid`, `parent_sid`, `tier` (main, subagent, workflow-agent), `cat` (repo), `proj`, `first_ts`, `last_ts`, `last_ms`, `n_rows`, `user_text`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`, `tool_errors`, `cwd` (where the session began), `title` (its newest `custom-title`), `branch`, `version` (the agent's own, on its newest line that names one; NULL where none does), `via`, `chat`, `from_user` (the channel plugin, room and sender of the session's first channel message, e.g. `plugin:discord:discord`), `models` (the models that answered, most answers first) and `model_msgs` (their answer counts), `in_tokens`, `out_tokens`, `cache_read_tokens`, `cache_write_tokens` (summed over the session's API responses, each once; 0 where the transcript records none), `copies` (transcripts of it on disk; 0 when they were deleted) |
 | `meta/files.parquet`, `meta/jsonl.parquet` | transcript file | path, home, size, verdict |
 | `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only; `relic-scan seals --verify` reads each sealed month again and checks it) |
 | `meta/vaults.json`, `meta/vaults/<id>.json` | ψ vault, and its notes | plain JSON: name, path, kind, notes, sections; notes as `[path, section, title, bytes, mtime_ms]` |
@@ -73,7 +73,8 @@ even when the copies differ in metadata such as the recorded cwd; `sources` list
 
 **Sessions.** Every row's `sid` is in `meta/sessions.parquet` except rows written with no session id at all (49 of
 5.35 M on one Mac). A Claude session's id is its file name; omp subagents (a task's transcript inside its parent session's
-folder) are sessions of tier `subagent` with `parent_sid` set.
+folder) are sessions of tier `subagent` with `parent_sid` set. A session whose file was deleted keeps its row, with `copies`
+and `size` 0: its messages are still in the months, and `_gone.tsv` keeps what only the file said (cwd, title, branch, version).
 
 A message that reached Claude Code while it worked is `role = 'user'` like any other. Some versions also write it as a user
 row (`api-request-blob`: "… while you were working: <message>", or a plain `user` line); then that row is the message. If no
@@ -100,21 +101,26 @@ and omp subagents were missing from `meta/sessions.parquet`. Indexes written by 
 `model`, `msg_id` or `out_tokens` (the columns read as NULL), and `meta/sessions.parquet` has no `cwd`, `title`, `branch` or `version` until the files are read again. Before #106 the `version` of an omp session was `3`, its file format's number: the next
 `relic-scan run` puts omp's own version there. Months written before the input and cache token columns (`in_tokens`, `cache_read`, `cache_write`) read them as NULL, and the
 token columns of `meta/sessions.parquet` count only the months that have them. Codex rows indexed before #107 have no `msg_id` or
-tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121. A run
+tokens until their file is read again from its start; the same goes for the rows of their own that token lines get since #121.
+Before #146 a session left `meta/sessions.parquet` when its file was deleted. The first run after that brings it back, without
+cwd, title, branch and version if the file was deleted earlier. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
-Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows of the files that
-are gone, and leaves out what is still on disk (`--dry-run` only counts):
+Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
+files that are gone, and leaves out what is still on disk (`--dry-run` only counts):
 
 ```
-mkdir NEW && cp ~/.relic-scan/_config.json NEW/   # the folders to scan and to skip, if you set any
-relic-scan run --out NEW
-relic-scan carry ~/.relic-scan --out NEW
-mv ~/.relic-scan ~/.relic-scan.old && mv NEW ~/.relic-scan   # while no pass runs
+NEW=~/.relic-scan.new                             # not in /tmp: macOS deletes what lies there for 3 days
+mkdir $NEW && cp ~/.relic-scan/_config.json $NEW/ # the folders to scan and to skip, if you set any
+relic-scan run --out $NEW
+relic-scan carry ~/.relic-scan --out $NEW
+mv ~/.relic-scan ~/.relic-scan.old && mv $NEW ~/.relic-scan   # while no pass runs
 touch ~/.relic-scan/*.parquet                     # or relic-extract skips the months it cut after NEW was made
 ```
 
-The touch matters because relic-extract cuts a month again only when its file is newer than the part it has. Seals stay as they
-are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`.
+If the old index was used after `carry`, do `run` and `carry` once more right before the two `mv`: what it read since then may be
+deleted by now. Indexes made with `--kind` or for some days lie inside the old folder (`ls -d ~/.relic-scan.old/*/_state.tsv`):
+move them back. The touch matters because relic-extract cuts a month again only when its file is newer than the part it has.
+Seals stay as they are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`.
 
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next

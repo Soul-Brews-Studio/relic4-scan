@@ -120,7 +120,7 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     without(&new, "read early");
     let fresh = h.rows(&new);
 
-    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1 };
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3 };
     let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
     let (old_was, new_was) = (bytes(&old), bytes(&new));
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
@@ -159,10 +159,10 @@ fn a_fresh_index_of_one_kind_or_of_some_days_takes_no_other_rows() {
     fs::remove_file(h.path(&a)).unwrap();
 
     let claude = h.index("claude", "t@x", &["claude"], &[]);
-    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, read: 0, unread: 1 });
+    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, read: 0, unread: 1, files: 1 });
     let day = h.index("day", "t@x", &[], &[]);
     fs::write(day.join("_range"), "2026-12-01\t2026-12-01\t2026-12-01\n").unwrap();
-    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, read: 0, unread: 1 });
+    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, read: 0, unread: 1, files: 2 });
 }
 
 /// The old index may go on while the fresh one is made and compared: what it read since is no loss, the next run reads it.
@@ -176,7 +176,7 @@ fn rows_the_fresh_index_has_not_read_yet_are_no_loss() {
     std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(h.path(&f(1))).unwrap(), line(1, 2, "grown since").as_bytes()).unwrap();
     h.write(&f(2), &[line(2, 1, "a new file")]);
     let old = h.index("old", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 0, sessions: 0, read: 0, unread: 2 });
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { unread: 2, ..Default::default() });
     h.index("new", "t@x", &[], &[]);
     assert_eq!(h.rows(&new), h.rows(&old));
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default());
@@ -205,8 +205,77 @@ fn an_old_month_another_tool_wrote_is_carried_over_too() {
     });
     fs::remove_file(h.path(&f(2))).unwrap();
     let new = h.index("new", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, read: 0, unread: 0 });
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
     assert_eq!(h.rows(&new), [format!("claude gone t@x:{}:1", f(2)), format!("claude stays t@x:{}:1", f(1))]);
+}
+
+/// meta/sessions.parquet: session, files on disk, title and project of each.
+fn sessions(out: &Path) -> Vec<String> {
+    let mut v: Vec<String> = columns(&out.join("meta/sessions.parquet"), &["sid", "copies", "title", "proj"]).flat_map(|b| {
+        (0..b.num_rows()).map(|i| {
+            let n = col::<Int64Array>(&b, "copies").value(i);
+            format!("{} {n} {} {}", &text(&b, "sid", i)[7..8], text(&b, "title", i), text(&b, "proj", i))
+        }).collect::<Vec<_>>()
+    }).collect();
+    v.sort();
+    v
+}
+fn title(n: u32, t: &str) -> String {
+    format!(r#"{{"type":"ai-title","aiTitle":"{t}","sessionId":"{}"}}"#, uuid(n)) + "\n"
+}
+
+/// A session whose file is gone keeps its row, with the title that only OLD has: also in an index that took its rows over
+/// before that was so (#146).
+#[test]
+fn sessions_of_deleted_files_come_along_with_what_only_the_old_index_knows() {
+    let h = Home::new("sessions");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "stays"), title(1, "One")]);
+    h.write(&f(2), &[line(2, 1, "gone"), title(2, "Two")]);
+    h.write(&f(3), &[line(3, 1, "gone since"), title(3, "Three")]);
+    let old = h.index("old", "old@name", &[], &[]);
+    fs::remove_file(h.path(&f(2))).unwrap();
+    h.index("old", "old@name", &[], &[]);
+    fs::remove_file(h.path(&f(3))).unwrap();
+    assert_eq!(sessions(&old), ["1 1 One -w", "2 0 Two -w", "3 1 Three -w"], "OLD has not run since the last one was deleted");
+
+    let new = h.index("new", "t@x", &[], &[]);
+    let want = Carried { gone: 2, sessions: 2, files: 2, ..Default::default() };
+    assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
+    assert!(!new.join("_gone.tsv").exists(), "a dry run writes nothing");
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), want);
+    let all = ["1 1 One -w", "2 0 Two -w", "3 0 Three -w"];
+    assert_eq!(sessions(&new), all);
+
+    // as the version before left it: every row is there, the sessions are not
+    fs::remove_file(new.join("_gone.tsv")).unwrap();
+    fs::remove_file(new.join("meta/sessions.parquet")).unwrap();
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { files: 2, ..Default::default() });
+    assert_eq!(sessions(&new), all);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default(), "nothing is left to take over");
+    assert_eq!(sessions(&new), all);
+
+    // a file that comes back is not read again: its lines are known, its title is the one it had
+    h.write(&f(3), &[line(3, 1, "gone since"), title(3, "Three")]);
+    h.index("new", "t@x", &[], &[]);
+    assert_eq!(sessions(&new), ["1 1 One -w", "2 0 Two -w", "3 1 Three -w"]);
+}
+
+/// The project folder of a session is renamed: its lines are known, so its file is not read again, and the file that said
+/// its title is gone. Another is written anew without the line that said it (#146).
+#[test]
+fn a_session_that_moved_or_was_rewritten_keeps_its_title() {
+    let h = Home::new("moved");
+    let f = |dir: &str, n: u32| format!(".claude/projects/{dir}/{}.jsonl", uuid(n));
+    let body = [line(1, 1, "hello"), title(1, "One")];
+    h.write(&f("-w", 1), &body);
+    h.write(&f("-w", 2), &[line(2, 1, "hello"), title(2, "Two")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    fs::remove_file(h.path(&f("-w", 1))).unwrap();
+    h.write(&f("-new", 1), &body);
+    h.write(&f("-w", 2), &[line(2, 2, "written anew")]);
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), ["1 1 One -new", "2 1 Two -w"]);
 }
 
 #[test]

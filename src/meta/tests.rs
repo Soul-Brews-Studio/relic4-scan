@@ -55,12 +55,26 @@ fn months_and_cache_round_trip() {
     assert_eq!(month_of("undated.parquet"), Some("undated"));
     assert_eq!(month_of(".parquet"), None);
     assert_eq!(month_of("_state.tsv"), None);
-    let a = Agg { n_rows: 5, text_rows: 2, text_msgs: 1, by: [1, 1, 0, 2, 1, 1], first_ts: Some(String::new()), last_ts: None };
+    let a = Agg { n_rows: 5, text_rows: 2, text_msgs: 1, by: [1, 1, 0, 2, 1, 1], first_ts: Some(String::new()), last_ts: None, sid: String::new() };
     let line = format!("F\tp\t{}", agg_tsv(&a));
     let c: Vec<&str> = line.split('\t').collect();
     assert_eq!(c.len(), 13);
     let b = agg_from(&c[2..]);
     assert_eq!((b.n_rows, b.by, b.first_ts, b.last_ts), (5, [1, 1, 0, 2, 1, 1], Some(String::new()), None));
+}
+
+/// The id a file's rows carry is its session's: a subagent's rows carry the id of the session it works for.
+#[test]
+fn a_file_is_of_the_session_its_rows_name() {
+    let of = |path: &str, sids: &[&str]| {
+        let mut a = Agg::default();
+        sids.iter().for_each(|s| a.says(s, path));
+        a.sid
+    };
+    assert_eq!(of("/w/_u1/Task.jsonl", &["", "a", "u1", "b"]), "a", "the first, when the name holds none of them");
+    assert_eq!(of("/w/rollout-u2.jsonl", &["u1", "u2", "u1"]), "u2", "a fork begins with the rows of the session it came from");
+    assert_eq!(of("/w/rollout-u2.jsonl", &["u1"]), "u1");
+    assert_eq!(of("/w/x.jsonl", &[""]), "");
 }
 
 #[test]
@@ -74,10 +88,12 @@ fn usage_adds_ranks_and_survives_the_cache() {
     fs::create_dir_all(&d).unwrap();
     let mut m = MonthAgg::default();
     m.usage.insert(("b".into(), "main".into()), a.clone());
+    m.files.insert("/p".into(), Agg { n_rows: 1, sid: "a\tb\n\"".into(), ..Agg::default() });
     let p = d.join("2026-07.tsv");
     save_cache(&p, "1\t2.3", "t@x", &m);
     let back = load_cache(&p, "1\t2.3", "t@x").expect("cache reads back");
     assert_eq!(back.usage[&("b".to_string(), "main".to_string())], a);
+    assert_eq!((back.files["/p"].n_rows, back.files["/p"].sid.as_str()), (1, "a\tb\n\""), "an id is text from a transcript");
     let _ = fs::remove_dir_all(&d);
 }
 

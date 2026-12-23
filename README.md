@@ -72,7 +72,7 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 | `relic-scan run --month 2026-10` | Only rows of those Bangkok days, in a folder of their own. Also `--day 2026-10-22`, or `--from` and `--to` (each a day or a month, either one optional). See [Only some days](#only-some-days). |
 | `relic-scan serve [--kind K]` | Serves `/map`, `/tree` and `/paths` on 127.0.0.1 only. The page is read on every request, so a `run` in another shell shows up on reload. The page's **⟳ index** button runs an incremental run in the server (`POST /api/run`, which needs an `X-Relic: 1` header; progress at `GET /api/status`). **Check changes** on Smart Scan is the same scan as a dry run (`POST /api/check`, same header): it shows what Index now would read and writes nothing. Before the first run, every view shows a welcome page with the same button. |
 | `relic-scan tui [--kind K]` | The terminal browser (below). |
-| `relic-scan carry OLD [--out DIR] [--dry-run]` | After indexing from scratch: add the rows that only the older index `OLD` still has, because their files are gone or were rewritten. |
+| `relic-scan carry OLD [--out DIR] [--dry-run]` | After indexing from scratch: add the rows and sessions that only the older index `OLD` still has, because their files are gone or were rewritten. |
 | `relic-scan meta` / `map` | Rebuild only the meta tables, or only the page. |
 | `relic-scan scan [--full] [--index F]` / `parse --index F --out DIR` | The two phases alone, for debugging and benchmarks. |
 
@@ -116,9 +116,9 @@ cargo build --release && cargo test --release
 |---|---|---|
 | unchanged | same inode, size = offset | nothing is read |
 | grown | same inode, size > offset, same prefix | parse from the offset with the saved line count, session and last ts |
-| rewritten | other inode, size < offset, or the prefix changed | parse from 0 again; old rows stay, truth is append-only |
+| rewritten | other inode, size < offset, or the prefix changed | parse from 0 again; old rows stay, truth is append-only, and the old state goes to `_gone.tsv` |
 | new | not in the state | parse from 0 |
-| gone | in the state, not on disk | dropped from the state; its rows stay |
+| gone | in the state, not on disk | moved from the state to `_gone.tsv`; its rows and its session stay |
 
 Only months that received rows are rewritten; every other month file is left untouched. The state file is written last, so after a crash the next run re-reads and the line hash folds the duplicates.
 
@@ -199,7 +199,7 @@ Verified against truth: **0 lost**. No file that produced a truth row was called
 `--jt-compat` stops a file at a line over 8 MB, as jt does. By default `parse` skips files the scan called not-transcript; `--all` includes them.
 
 ## meta
-The last step of `run`, or `relic-scan meta --out DIR` on its own. It reads the month files and `_state.tsv` and writes two tables. It is a Rust port of agent-relic-v4's `relic4 meta --from-scan`, with the same columns and path rules (`sql.py` MACROS), and needs no truth import, Python or DuckDB.
+The last step of `run`, or `relic-scan meta --out DIR` on its own. It reads the month files, `_state.tsv` and `_gone.tsv` and writes two tables. It is a Rust port of agent-relic-v4's `relic4 meta --from-scan`, with the same columns and path rules (`sql.py` MACROS), and needs no truth import, Python or DuckDB.
 
 | file | one row per | columns |
 |---|---|---|
@@ -211,7 +211,7 @@ Rows by type are six columns: user_text, assistant_text, thinking, tool_calls, t
 - **Location:** the tables sit in `meta/`, not next to the months, because `relic4 truth import --from-scan` reads every `DIR/*.parquet` as a month.
 - **Incremental:** each month's per-file and per-session counts are cached in `meta/cache/YYYY-MM.tsv`. A month is aggregated again only when its Parquet file changed (size or mtime).
 - **text_msgs:** a distinct count of (role, ts, text) over the text rows. relic4 counts `msgkey` there; the two counts are the same.
-- **One known difference:** a session also counts rows whose only source file has since been deleted. Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.
+- **One known difference:** a session also counts rows whose only source file has since been deleted, and it stays in the table when its last file is deleted (`copies` and `size` are 0 then). Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.
 
 **Every `.jsonl` on the machine:** `run` also writes `meta/jsonl.parquet`, with one row per `.jsonl` file the walk saw. Columns: path, place, home, home_kind, origin, vault, agent, verdict, tier, size, mtime_ms and parsed. `place` is one of three values:
 - **home:** the file is in an agent home and is parsed into the months.

@@ -9,6 +9,8 @@
 //!   unread  it is there, but OUT has not read it: newer than its last run, or not of its files, kinds or days (--exclude,
 //!           --kind, --month …)                                        -> left out: the next run reads it, or none is to
 //! OLD is only read. A carried row has the agent of today's rule (engine_of asks only the path); all else is as OLD read it.
+//! What OLD knows of the files that are gone goes into OUT's _gone.tsv, and the tables are made again, also when no row is
+//! missing: so every session with rows has its row in meta/sessions.parquet (#146).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -33,6 +35,8 @@ pub struct Carried {
     pub sessions: u64,
     pub read: u64,
     pub unread: u64,
+    /// files that are gone, whose last state only OLD had: taken over
+    pub files: u64,
 }
 
 /// A row that OUT has not: which month, which row of it, its line's hash, its session, when it was, and its files.
@@ -242,7 +246,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         }
     }
     r.sessions = sessions.len() as u64;
-    if dry_run || r.gone == 0 {
+    let had = state::load_gone(out);
+    let left: HashMap<String, state::FileState> = state::load_gone(old).into_iter().chain(state::load(old)).filter(|(p, s)| {
+        s.copy_of.is_none() && !st.contains_key(p) && !had.contains_key(p) && (kinds.is_empty() || kinds.iter().any(|k| k == kind(p)))
+            && fs::File::open(p).is_err()
+    }).collect();
+    r.files = left.len() as u64;
+    if dry_run {
         return Ok(r);
     }
     let agent = agent.unwrap_or_else(crate::default_agent);
@@ -255,6 +265,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         parse::merge_month(&parts, name, out, &agent);
     }
     let _ = fs::remove_dir_all(&parts);
+    state::keep_gone(out, left);
     meta::build(out, &agent, &st, threads);
     manifest::build(out);
     map::build(out, &agent);
@@ -270,6 +281,10 @@ pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
     }];
     if r.sessions > 0 {
         v.push(format!("{} sessions had no row in this index", num(r.sessions)));
+    }
+    if r.files > 0 {
+        v.push(format!("{} deleted files: the folder, title and branch of their sessions {}", num(r.files),
+                       if dry_run { "would be taken over as well" } else { "are taken over as well" }));
     }
     if r.read > 0 {
         v.push(format!("{} rows left out: their line is still in its file, and today's rules give no such row", num(r.read)));

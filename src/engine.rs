@@ -64,7 +64,7 @@ fn join_nl<I: IntoIterator<Item = String>>(parts: I, sep: &str) -> String {
 const MONTHS: [&str; 13] = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September",
                             "October", "November", "December"];
 
-fn parse_iso(t: &str) -> Option<i64> {
+pub fn parse_iso(t: &str) -> Option<i64> {
     // Python datetime.fromisoformat, tz-aware only (Go RFC3339 needs a zone)
     let d = DateTime::parse_from_rfc3339(t)
         .or_else(|_| DateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f%z"))

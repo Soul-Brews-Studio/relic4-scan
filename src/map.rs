@@ -113,13 +113,13 @@ pub fn build(out: &Path, agent: &str) {
             homes[hi].2 += size.value(k) as u64;
             homes[hi].3 += rows.value(k);
             rows_of.insert(path.value(k).to_string(), rows.value(k));
-            let v = sess_homes.entry((base.value(k).to_string(), tier.value(k).to_string())).or_default();
+            let v = sess_homes.entry((base.value(k).trim_end_matches(".zst").to_string(), tier.value(k).to_string())).or_default();
             if !v.contains(&hi) {
                 v.push(hi);
             }
         }
     }
-    let (mut cats, mut projs) = (Dict::default(), Dict::default());
+    let (mut cats, mut projs, mut engines) = (Dict::default(), Dict::default(), Dict::default());
     let mut cols: HashMap<&str, Vec<Value>> = HashMap::new();
     let mut sid_main: HashMap<String, usize> = HashMap::new();
     let mut parents: Vec<Option<String>> = vec![];
@@ -141,6 +141,7 @@ pub fn build(out: &Path, agent: &str) {
             push("tier", json!(match t { "main" => 0, "subagent" => 1, _ => 2 }));
             push("cat", cats.id(get(cat, k)));
             push("proj", projs.id(get(proj, k)));
+            push("engine", engines.id(get(s(&b, "engine"), k)));
             push("t0", epoch(get(f, k)));
             push("t1", epoch(get(l, k)));
             push("rows", json!(rows.value(k)));
@@ -151,7 +152,7 @@ pub fn build(out: &Path, agent: &str) {
             for (j, ty) in crate::meta::TYPES.iter().enumerate() {
                 push(["user", "asst", "think", "calls", "results", "errors"][j], json!(i(&b, ty).value(k)));
             }
-            push("homes", json!(sess_homes.get(&(base.value(k).to_string(), t.to_string())).cloned().unwrap_or_default()));
+            push("homes", json!(sess_homes.get(&(base.value(k).trim_end_matches(".zst").to_string(), t.to_string())).cloned().unwrap_or_default()));
             n += 1;
         }
     }
@@ -167,7 +168,7 @@ pub fn build(out: &Path, agent: &str) {
         "unreadable": fs::read(out.join("meta").join("unreadable.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()), "home": std::env::var("HOME").unwrap_or_default(),
         "range": crate::range::Range::read(out).map(|g| json!({"from": g.from, "to": g.to, "label": g.label, "human": g.human()})),
         "built": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-        "cats": cats.words, "projs": projs.words,
+        "cats": cats.words, "projs": projs.words, "engines": engines.words,
         "homes": homes.iter().map(|(p, f, b, r)| json!({"path": p, "origin": crate::scan::origin(p), "agent": agent_of(p), "files": f, "bytes": b, "rows": r}))
             .collect::<Vec<_>>(),
         "s": cols,

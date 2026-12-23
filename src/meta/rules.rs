@@ -84,6 +84,12 @@ pub(super) fn base_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The file's name, the same for a rollout and its archive: Codex makes x.jsonl.zst of x.jsonl when it is done with it.
+pub(super) fn name_of(path: &str) -> &str {
+    let b = base_of(path);
+    b.strip_suffix(".zst").unwrap_or(b)
+}
+
 pub(super) fn proj_of(path: &str) -> Option<String> {
     Some(extract(&rx().proj, path, 1)).filter(|s| !s.is_empty())
 }

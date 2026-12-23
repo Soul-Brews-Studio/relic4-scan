@@ -25,7 +25,7 @@ impl App {
             match code {
                 KeyCode::Char('c') => {
                     let s = &self.sess[self.open.unwrap()];
-                    let t = if s.tier == 0 { format!("claude --resume {}", s.sid) } else { s.sid.clone() };
+                    let t = if s.tier == 0 && s.copies > 0 { format!("claude --resume {}", s.sid) } else { s.sid.clone() };
                     self.copy(&t);
                 }
                 KeyCode::Char('o') => self.open_page(),

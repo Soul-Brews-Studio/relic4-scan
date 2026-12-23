@@ -141,6 +141,10 @@ impl Case {
         out
     }
 
+    fn sessions(&self) -> Vec<Row> {
+        read(&self.dir.join("out/meta/sessions.parquet")).0
+    }
+
     fn list(&self, key: &str) -> Vec<Row> {
         self.want[key].as_array().unwrap().iter().map(|r| r.as_object().unwrap().clone()).collect()
     }
@@ -198,7 +202,7 @@ fn contract(agent: &'static str) {
     assert_eq!(json!(r.unknown_types), unknown, "{agent}: the record types nobody looked at");
     assert_eq!(log.last().unwrap()["unknown_types"], unknown, "{agent}: they are in the run's line of _scans.jsonl");
 
-    let mut sessions = read(&c.dir.join("out/meta/sessions.parquet")).0;
+    let mut sessions = c.sessions();
     for s in &mut sessions {
         // bytes on disk and the clock of the last line: facts of the file, not of the format
         assert!(s.remove("size").is_some() && s.remove("last_ms").is_some());
@@ -212,6 +216,53 @@ fn contract(agent: &'static str) {
     assert!(r.unknown_types.is_empty(), "{agent}: a line is counted by the run that reads it, once");
     want.extend(c.list("rows_when_the_cut_line_is_complete"));
     c.check("rows after the cut line was completed", c.diff(&c.rows(), &want, &row), &gaps("rows"));
+
+    // the files are deleted: their rows stay, and so does every session, as it was but for the files on disk (#146)
+    let mut sessions = c.sessions();
+    c.files().iter().for_each(|(_, to)| fs::remove_file(c.dir.join("home").join(to)).unwrap());
+    assert_eq!(c.index().gone, c.files().len() as u64);
+    for s in &mut sessions {
+        s.insert("copies".into(), json!(0));
+        s.insert("size".into(), json!(0));
+    }
+    c.check("sessions whose file was deleted", c.diff(&c.sessions(), &sessions, &["base"]), &[]);
+    c.check("rows whose file was deleted", c.diff(&c.rows(), &want, &row), &gaps("rows"));
+
+    // deleted before an index kept _gone.tsv: only what no row says is missing
+    fs::remove_file(c.dir.join("out/_gone.tsv")).unwrap();
+    c.index();
+    let mut left = c.sessions();
+    for s in left.iter_mut().chain(&mut sessions) {
+        ["cwd", "title", "branch", "version"].iter().for_each(|k| { s.remove(*k); });
+        assert!(s.remove("last_ms").is_some_and(|x| x.is_i64()));
+    }
+    c.check("sessions whose file was deleted long ago", c.diff(&left, &sessions, &["base"]), &[]);
+    let _ = fs::remove_dir_all(&c.dir);
+}
+
+/// Codex compresses a rollout it is done with. Its lines are known, so it is not read; its session stays the one it was (#146).
+#[test]
+fn an_archived_rollout_stays_one_session() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = Case::new("codex");
+    c.write(true);
+    c.write(false);
+    c.index();
+    let mut sessions = c.sessions();
+    let live = c.dir.join("home").join(c.files()[0].1);
+    let name = format!("{}.zst", live.file_name().unwrap().to_str().unwrap());
+    fs::write(c.dir.join("home/.codex/archived_sessions").join(&name), zstd::stream::encode_all(&fs::read(&live).unwrap()[..], 3).unwrap()).unwrap();
+    fs::remove_file(&live).unwrap();
+    let r = c.index();
+    assert_eq!((r.gone, r.copies, r.files), (1, 1, 0), "a known version, nothing read");
+    let mut after = c.sessions();
+    for s in sessions.iter_mut().chain(&mut after) {
+        s.remove("size");
+        if s["base"] == json!(live.file_name().unwrap().to_str().unwrap()) {
+            s.insert("base".into(), json!(name));
+        }
+    }
+    c.check("sessions after the archive", c.diff(&after, &sessions, &["base"]), &[]);
     let _ = fs::remove_dir_all(&c.dir);
 }
 
