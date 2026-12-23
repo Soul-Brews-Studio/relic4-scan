@@ -154,9 +154,11 @@ fn an_index_that_reads_everything_again_misses_only_what_does_not_come_back() {
     assert_eq!((rows_now(&f), lacks(&out)), (had, vec![]));
     // another file was there in the meantime, and went away as well: nobody misses its rows when the right ones are back
     assert_eq!((without(None), lacks(&out)), ((true, 1), vec![had]));
-    fs::write(d.join("c.jsonl"), lines(4, 9)).unwrap();
-    merge(&d.join("other"), &[&d.join("c.jsonl")]);
-    put(&fs::read(d.join("other/2026-07.parquet")).unwrap(), &f);
+    let c = d.join("c.jsonl");
+    fs::write(&c, lines(4, 9)).unwrap();
+    merge(&d.join("other"), &[&c]);
+    let other = fs::read(d.join("other/2026-07.parquet")).unwrap();
+    put(&other, &f);
     let more = rows_now(&f);
     begin(&out);
     assert!(more > had && lacks(&out) == [had]);
@@ -164,6 +166,15 @@ fn an_index_that_reads_everything_again_misses_only_what_does_not_come_back() {
     merge(&out, &[&a, &b]);
     placed(&out, "test", true, &|| Ok(())).unwrap();
     assert_eq!((rows_now(&f), lacks(&out)), (had, vec![]));
+    // a run has put rows there when the other file takes its place, and what they were read from is gone when all is read again
+    merge(&out, &[&c]);
+    let all = rows_now(&f);
+    put(&other, &f);
+    placed(&out, "test", false, &|| Ok(())).unwrap();
+    assert_eq!((lacks(&out), without(None), lacks(&out)), (vec![all - more], (true, 1), vec![all]));
+    merge(&out, &[&a, &b]);
+    placed(&out, "test", true, &|| Ok(())).unwrap();
+    assert_eq!((rows_now(&f), lacks(&out)), (had, vec![all - had]), "the file from before that run is not all of it");
     let _ = fs::remove_dir_all(&d);
 }
 
