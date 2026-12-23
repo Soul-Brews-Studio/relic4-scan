@@ -90,6 +90,37 @@ fn a_run_skips_copies_reads_updates_from_the_known_version_and_keeps_the_rows() 
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A copy whose last line is not whole yet has the rows of the file it is a copy of, after each run, until a line comes in.
+#[test]
+fn a_copy_with_half_a_line_at_its_end_stays_a_copy() {
+    let d = tmp("half-line");
+    let (root, out) = (d.join("root"), d.join("out"));
+    let (home, name) = (root.join(".claude/projects/-tmp-x"), "0b867d73-405b-4b03-8c46-aee7648f1bd7.jsonl");
+    let copy = root.join("mirror/.claude/projects/-tmp-x").join(name);
+    [home.as_path(), copy.parent().unwrap()].iter().for_each(|p| fs::create_dir_all(p).unwrap());
+    fs::write(home.join(name), body(5, "hello")).unwrap();
+    let run = || crate::run::run_inner(crate::RunArgs {
+        out: out.display().to_string(), roots: vec![root.display().to_string()], depth: 8, threads: 2, exclude: vec![], full: false,
+        agent: Some("t@x".into()), jt_compat: false, only: vec![], kind: vec![], month: None, day: None, from: None, to: None, dry_run: false,
+    }, None, false);
+    run();
+    let (six, half) = (line(5, "hello"), 40);
+    fs::write(&copy, body(5, "hello") + &six[..half]).unwrap();
+    let is = || {
+        let rows = crate::parse::tests::table(&out.join("meta/files.parquet"), &["path", "lines", "n_rows"]);
+        let of = crate::state::load(&out)[copy.to_str().unwrap()].copy_of.clone();
+        (of, rows.into_iter().filter(|r| r.contains("mirror")).map(|r| r.split_once('|').unwrap().1.to_string()).collect::<Vec<_>>())
+    };
+    for _ in 0..3 {
+        run();
+        assert_eq!(is(), (Some(home.join(name).display().to_string()), vec!["5|5".to_string()]));
+    }
+    fs::write(&copy, body(6, "hello")).unwrap();
+    run();
+    assert_eq!(is().0, None, "now it has a line that the other one has not");
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// The versions a run loads for its new files answer as the whole ledger does (#96).
 #[test]
 fn a_partial_load_answers_like_the_whole_ledger() {

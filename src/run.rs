@@ -400,7 +400,9 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
         read.push((ledger::Version::of(&p, &c), "read"));
-        let s = state::FileState::of(&p, sizes.get(&p).copied().unwrap_or_default(), c, None);
+        // a copy with a last line that is not whole yet is asked each time, and stays the copy it was
+        let of = st.get(&p).filter(|s| (s.ctx.lines, s.ctx.chain) == (c.lines, c.chain)).and_then(|s| s.copy_of.clone());
+        let s = state::FileState::of(&p, sizes.get(&p).copied().unwrap_or_default(), c, of);
         st.insert(p, s);
     }
     // a copy the ledger recognised: its state is the version it matched; its rows are that file's
