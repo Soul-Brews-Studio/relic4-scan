@@ -110,7 +110,7 @@ mkdir NEW && cp ~/.relic-scan/_config.json NEW/   # the folders to scan and to s
 relic-scan run --out NEW
 relic-scan carry ~/.relic-scan --out NEW
 mv ~/.relic-scan ~/.relic-scan.old && mv NEW ~/.relic-scan   # while no pass runs
-touch ~/.relic-scan/2*.parquet                    # or relic-extract skips the months it cut after NEW was made
+touch ~/.relic-scan/*.parquet                     # or relic-extract skips the months it cut after NEW was made
 ```
 
 The touch matters because relic-extract cuts a month again only when its file is newer than the part it has. Seals stay as they

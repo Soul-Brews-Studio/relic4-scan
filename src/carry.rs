@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, Int64Array, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder};
+use arrow::datatypes::{DataType, Schema};
 use arrow::ipc::writer::FileWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
@@ -128,7 +129,11 @@ fn look(path: &str, want: &HashSet<i64>, end: Option<u64>) -> Look {
 
 /// These rows of a month of OLD as raw rows of this run: today's agent, and the sources under OUT's own name.
 fn write_part(old: &Path, rows: &[usize], agent: &str, to: &Path) {
-    let schema = open(old).schema().clone();
+    // `sources` is written anew, as arrow-rs names the inside of a list; pyarrow and DuckDB name it otherwise (#143)
+    let list = DataType::new_list(DataType::Utf8, true);
+    let schema = Arc::new(Schema::new(open(old).schema().fields().iter().map(|f| {
+        if f.name() == "sources" { Arc::new(f.as_ref().clone().with_data_type(list.clone())) } else { f.clone() }
+    }).collect::<Vec<_>>()));
     let mut w = FileWriter::try_new(fs::File::create(to).unwrap(), &schema).unwrap();
     for b in pick(old, rows.iter().copied()) {
         let mut engines = vec![];
