@@ -243,7 +243,7 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     for how in ["", "overwrite", "verify"] {
         let (acts, r) = go(&s, how);
         assert_eq!((acts[0].as_str(), r.changed, r.refused + r.differs, s.says()), ("changed p/2026-07.parquet", 1, 0, first.clone()), "{how}: {r:?}");
-        assert!(r.notes.contains(&"2026-07: it lacks 7 rows here that it had: not sent, and what the store has stays".to_string()), "{r:?}");
+        assert!(r.notes.contains(&"2026-07: it lacks 7 rows here that were lost: not sent, and what the store has stays".to_string()), "{r:?}");
     }
     // without a copy there it is the best there is. That copy lacks the same rows, so the next one can replace it
     s.put("2026-07.parquet", None);
@@ -254,6 +254,11 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
     assert_eq!((go(&s, "").0[0].as_str(), go(&s, "overwrite").0[0].as_str()), ("no hash p/2026-07.parquet", "upload p/2026-07.parquet"));
     assert_eq!(s.store.lock().unwrap().get(&at("2026-07.parquet")).unwrap().1, good);
+    // a new index has some of them again
+    seals["months"][july]["lacks"] = serde_json::json!({"rows": 5, "at": 1, "older": 5});
+    fs::write(&list, seals.to_string()).unwrap();
+    s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
+    assert_eq!(go(&s, "overwrite").0[0], "upload p/2026-07.parquet");
     // more are missed here
     seals["months"][july]["lacks"] = serde_json::json!({"rows": 8, "at": 2});
     fs::write(&list, seals.to_string()).unwrap();

@@ -148,7 +148,7 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     without(&new, "read early");
     let fresh = h.rows(&new);
 
-    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0, renamed: renamed(), unread_in: folder(&h, &format!("mirror/{P}")) };
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0, renamed: renamed(), unread_in: folder(&h, &format!("mirror/{P}")), lacks: vec![] };
     let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
     let (old_was, new_was) = (bytes(&old), bytes(&new));
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
@@ -581,3 +581,5 @@ fn a_wrong_folder_is_an_error() {
 
 #[path = "carry_known_tests.rs"]
 mod known;
+#[path = "carry_lost_tests.rs"]
+mod lost;

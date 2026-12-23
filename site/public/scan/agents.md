@@ -154,6 +154,8 @@ mkdir -p "$NEW" && { cp ~/.relic-scan/_config.json "$NEW"/ || true; } &&
   and `relic-scan log` begins anew. The old ones are in `$OLD`.
 - Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after `carry`, as the copies there can
   hold rows of transcripts that are deleted by now.
+- If the old index had lost rows of a month, the new one lacks those that no transcript gives any more. `carry` says how many, and no
+  export replaces the copy of that month until you carry a copy of its file too (see below) or `seals --accept` the month.
 
 **A month file that is gone, cut or damaged.** A run reads a transcript again only when it changed, so what the file held does not
 come back by itself. If you have the file as the last run left it, and no run has been since, put it back, and nothing is missing.

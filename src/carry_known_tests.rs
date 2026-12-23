@@ -238,7 +238,7 @@ fn a_new_name_of_this_machine_is_said() {
         for dry_run in [true, false] {
             let r = carry(&old, &new, 2, dry_run).unwrap();
             assert_eq!(r.renamed, says.then(|| (vec!["old@name".to_string()], to.to_string())));
-            assert_eq!(say(&r, "old", dry_run).iter().any(|l| l.contains("`relic-scan run --agent old@name`")), says);
+            assert_eq!(say(&r, "old", "new", dry_run).iter().any(|l| l.contains("`relic-scan run --agent old@name`")), says);
         }
         assert_eq!(h.rows(&new), [format!("claude gone {to}:{}:1", f(1)), format!("claude here {to}:{}:1", f(2))]);
     }
@@ -301,7 +301,7 @@ fn every_other_name_of_the_rows_is_said() {
     fs::copy(before.join("2026-11.parquet"), old.join("2026-11.parquet")).unwrap();
     for to in ["t@x", "t@y"] {
         let r = carry(&old, &h.index(to, to, &[], &[]), 2, true).unwrap();
-        let said = say(&r, "old", true).join(" ");
+        let said = say(&r, "old", "new", true).join(" ");
         assert!(said.contains(&format!("are of first@name and of t@x. Those that come over would be of {to}, as this index is")), "{said}");
         assert!(!said.contains("--agent"), "no name of this index keeps both");
     }

@@ -308,7 +308,7 @@ fn main() {
             let out = std::path::Path::new(&out);
             let _lock = (!dry_run && out.exists()).then(|| lock_out(out));
             match relic_scan::carry::carry(std::path::Path::new(&old), out, threads, dry_run) {
-                Ok(r) => relic_scan::carry::say(&r, &old, dry_run).iter().for_each(|l| eprintln!("carry: {l}")),
+                Ok(r) => relic_scan::carry::say(&r, &old, &out.display().to_string(), dry_run).iter().for_each(|l| eprintln!("carry: {l}")),
                 Err(e) => {
                     eprintln!("carry: {e}");
                     std::process::exit(1);
@@ -480,7 +480,7 @@ fn agent_or_exit(out: &str, asked: Option<String>) -> String {
 /// `relic-scan seals`: the months with their seals, as the last run left them. With --verify each is read again and compared with
 /// its entry. Nothing is written: a new seal for a month that is not as it was would hide it.
 fn seals_cmd(out: &std::path::Path, check: bool, accept: &[String]) {
-    use relic_scan::manifest::{list, lost, months_in, packed, path, rows, verify, Entry, Now};
+    use relic_scan::manifest::{advice, list, lost, months_in, packed, path, rows, verify, Entry, Now};
     fn or_exit<T>(r: Result<T, String>) -> T {
         r.unwrap_or_else(|e| {
             eprintln!("seals: {e}");
@@ -559,11 +559,7 @@ fn seals_cmd(out: &std::path::Path, check: bool, accept: &[String]) {
         }
     }
     let lost = lost(out);
-    lost.iter().for_each(|l| eprintln!("seals: {l}"));
-    if let Some(l) = lost.first() {
-        eprintln!("seals: {}", l.advice());
-        eprintln!("seals: if they are gone for good, `relic-scan seals --accept {}` takes the month as it is", l.month);
-    }
+    lost.iter().map(|l| l.to_string()).chain(advice(&out.display().to_string(), &lost)).for_each(|l| eprintln!("seals: {l}"));
     if check && bad + lost.len() > 0 {
         std::process::exit(1);
     }

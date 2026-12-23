@@ -17,6 +17,7 @@
 //! is a source of the row, and its version is in OUT's ledger, for the next index that takes this one over.
 //! What OLD knows of the files that are gone, and of what a rewritten one said before, goes into OUT's _gone.tsv, and the
 //! tables are made again, also when no row is missing: so every session with rows has its row in meta/sessions.parquet (#146).
+//! Rows that OLD had lost before are missing in OUT too, but for those that a transcript still gives: that stays known.
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -59,6 +60,8 @@ pub struct Carried {
     pub renamed: Option<(Vec<String>, String)>,
     /// where most of the unread ones are
     pub unread_in: Option<String>,
+    /// the months that lack rows then, which OLD or an index carried before had lost
+    pub lacks: Vec<manifest::Lacks>,
 }
 
 /// A row that OUT has not: which month, which row of it, its line's hash, its session, when it was, and its files.
@@ -223,22 +226,28 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         by_ino.get(&ino).copied().filter(|x| x.1.is_start_of(p))
     });
     // a row that OUT lost with a month's file would pass for one that today's rules do not give
-    let found = manifest::check(out, true)?;
-    let missing = |found: &[manifest::Changed], of: &Path| -> Vec<String> {
-        found.iter().filter(|c| c.lost()).map(|c| c.to_string()).chain(manifest::still_lack(of, found).iter().map(|l| l.to_string())).collect()
+    let (found, theirs_found) = (manifest::check(out, true)?, manifest::check(old, false)?);
+    let missing = |found: &[manifest::Changed], of: &Path, older: bool| -> Vec<String> {
+        let still = manifest::still_lack(of, found).into_iter().filter(|l| older || l.had()).map(|l| l.to_string());
+        found.iter().filter(|c| c.lost()).map(|c| c.to_string()).chain(still).collect()
     };
-    if let Some(l) = missing(&found, out).first() {
+    if let Some(l) = missing(&found, out, false).first() {
         return Err(format!("{}: {l}. Make a new index and carry this one into it, and what else you have of it", out.display()));
     }
     manifest::say_unread("carry", old);
-    for l in missing(&manifest::check(old, false)?, old) {
+    for l in missing(&theirs_found, old, true) {
         eprintln!("carry: {}: {l}. What no transcript on disk gives any more cannot be carried over", old.display());
     }
     manifest::say("carry", &found, false);
+    let lacked = manifest::lack(out, &found);
     if !dry_run {
         manifest::take(out, "carry", &found, Some(old), &|| Ok(()))?;
     }
     let (kinds, days) = (kinds(out)?, range::Range::read(out));
+    // of what kind or day the rows were that OLD had lost, nobody knows: they are missed where all of them would be
+    let same_kinds = || self::kinds(old).is_ok_and(|k| !k.is_empty() && k.iter().all(|k| kinds.contains(k)));
+    let all_of_it = days.as_ref().is_none_or(|d| Some(d) == range::Range::read(old).as_ref()) && (kinds.is_empty() || same_kinds());
+    let theirs_lost = if all_of_it { manifest::lack(old, &theirs_found) } else { manifest::All::new() };
     // the home of an agent can lie in that of another one: a run goes by the outer one, and its --root says which that is
     let of_kinds = |p: &str| kinds.is_empty() || {
         let mut homes = p.rsplit('/').skip(1).filter_map(scan::agent_kind).peekable();
@@ -255,13 +264,19 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     let mut lent: Vec<Lent> = vec![];
     let mut whose = meta::Sessions::default();
     let all: Vec<&String> = theirs.union(&ours).collect();
+    // of a month that OLD has lost rows of: those here that OLD has not, and that are from before the loss was found
+    let mut besides: Vec<HashSet<Key>> = vec![HashSet::new(); all.len()];
     for (m, name) in all.iter().enumerate() {
         let month = format!("{name}.parquet");
         let mut has = Has::default();
+        let found = theirs_lost.get(*name).and_then(|l| chrono::DateTime::from_timestamp(l.at, 0)).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         if ours.contains(*name) {
             let more = if theirs.contains(*name) { &["sources", "machines"][..] } else { &[] };
             for b in columns(&out.join(&month), &[&["s", "h", "idx", "sid", "ts"], more, &RESPONSE].concat()) {
                 known.extend(col::<StringArray>(&b, "sid").iter().flatten().map(str::to_string));
+                if let Some(found) = &found {
+                    besides[m].extend((0..b.num_rows()).filter(|&i| text(&b, "ts", i) <= found.as_str()).map(|i| key(&b, i)));
+                }
                 if more.is_empty() {
                     continue;
                 }
@@ -287,6 +302,7 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
                 let (k, row) = (key(&b, i), at + i);
                 let had = text(&b, "sid", i);
                 if has.rows.contains_key(&k) {
+                    besides[m].remove(&k);
                     lent.extend(has.lacks(k, (&b, i), &mut whose, &mut file).map(|(files, of)| Lent { month: m, row, h: k.1, files, of }));
                     continue;
                 }
@@ -315,8 +331,13 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         for b in pick(&old.join(&month), rows.into_iter()) {
             for (i, (says, l)) in parse::merge::says(&today(&b, "", |_, _| true)).into_iter().zip(&mut mine).enumerate() {
                 match said.entry(says) {
-                    Entry::Occupied(o) => lent.extend(o.get().and_then(|k| has.lacks(k, (&b, i), &mut whose, &mut file))
-                        .map(|(files, of)| Lent { month: m, row: l.row, h: l.h, files, of })),
+                    Entry::Occupied(o) => {
+                        if let Some(k) = o.get() {
+                            besides[m].remove(k);
+                        }
+                        lent.extend(o.get().and_then(|k| has.lacks(k, (&b, i), &mut whose, &mut file))
+                            .map(|(files, of)| Lent { month: m, row: l.row, h: l.h, files, of }));
+                    }
                     Entry::Vacant(v) => {
                         v.insert(None);
                         lost.push(l);
@@ -367,6 +388,10 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         }
     }
     r.sessions = sessions.len() as u64;
+    let lacks = manifest::after_carry(lacked, theirs_lost, old, &|name| {
+        all.iter().position(|n| *n == name).map_or((0, 0), |m| (besides[m].len() as u64, gone[m].len() as u64))
+    });
+    r.lacks = manifest::as_list(lacks.clone());
     r.unread_in = unread_in.most();
     let is_gone = |f: usize, h: i64| match &looks[f] {
         Look::Gone => true,
@@ -449,7 +474,8 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     }
     parse::publish(out, &merged);
     drop(scratch);
-    manifest::placed(out, "carry", false, &|| Ok(())).map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
+    manifest::placed(out, "carry", false, &|| Ok(())).and_then(|_| manifest::keep(out, lacks))
+        .map_err(|e| format!("{e}. Give this carry again: what is here already stays"))?;
     state::keep_gone(out, left, &st, state::both);
     manifest::end_carry(out, old);
     meta::build(out, &agent, &st, threads);

@@ -2,7 +2,7 @@ use super::Carried;
 use crate::num;
 
 /// What `carry` did, for people.
-pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
+pub fn say(r: &Carried, old: &str, out: &str, dry_run: bool) -> Vec<String> {
     let rows = |n: u64| format!("{} row{}", num(n), if n == 1 { "" } else { "s" });
     let them = |n: u64| if n == 1 { "it" } else { "them" };
     let mut v = vec![match (r.gone, dry_run) {
@@ -33,5 +33,10 @@ pub fn say(r: &Carried, old: &str, dry_run: bool) -> Vec<String> {
         let most = r.unread_in.as_ref().map(|d| format!(", most of them in {}", crate::tilde(d))).unwrap_or_default();
         v.push(format!("{} left out: this index has not read {} (newer than its last run, or not of its --root, --exclude, --kind or range){most}", rows(r.unread), them(r.unread)));
     }
+    for l in &r.lacks {
+        let l = l.to_string();
+        v.push(if dry_run { l.replacen(" lacks ", " would lack ", 1) } else { l });
+    }
+    v.extend(crate::manifest::advice(out, &r.lacks));
     v
 }

@@ -40,7 +40,8 @@ use crate::parse::merge::{open_month, unreadable};
 mod check;
 mod loss;
 pub use check::{check, packed, placed, say, say_unread, settled, take, verify, Changed, Now};
-pub use loss::{accept, lost, still_lack, Lacks, Lost};
+pub use loss::{accept, advice, lost, still_lack, Lacks, Lost};
+pub(crate) use loss::{after_carry, as_list, keep, lack, All};
 use loss::{copy_of, kept};
 pub(crate) use check::{announce, as_sealed, before_merge, begin_carry, end_carry, meanwhile, way_on};
 
@@ -77,7 +78,14 @@ struct File {
     out: String,
     months: Vec<Entry>,
     /// always written, so that a list without it is one of an older version
-    lost: Option<loss::All>,
+    lost: Option<All>,
+}
+
+impl File {
+    fn lacks(&mut self, lost: All) {
+        self.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).map(|l| Lost { rows: l.rows, at: l.at, older: l.older, ..Default::default() }));
+        self.lost = Some(lost);
+    }
 }
 
 pub fn path(out: &Path) -> PathBuf {
@@ -282,8 +290,8 @@ fn renew(out: &Path, now: &str, found: &[Changed], again: bool, still: Still) ->
     all.months = entries(out, now, &before)?;
     check::as_found(out, found, &before, &all.months)?;
     let lost = loss::count(all.lost.take().unwrap_or_default(), found, (&before, &all.months), again);
-    all.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).map(|l| Lost { rows: l.rows, at: l.at, ..Default::default() }));
-    (all.version, all.out, all.lost) = (1, out.display().to_string(), Some(lost));
+    all.lacks(lost);
+    (all.version, all.out) = (1, out.display().to_string());
     write(out, &all, still)
 }
 
