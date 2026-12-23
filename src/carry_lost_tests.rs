@@ -43,7 +43,7 @@ fn lossy(name: &str) -> (Home, PathBuf, PathBuf, PathBuf) {
 
 #[test]
 fn what_the_older_index_had_lost_stays_known() {
-    let (h, old, ..) = lossy("lost");
+    let (h, old, _, whole) = lossy("lost");
     let new = h.index("new", "t@x", &[], &[]);
     assert_eq!(lacks(&new), []);
     let dry = carry(&old, &new, 2, true).unwrap();
@@ -70,6 +70,10 @@ fn what_the_older_index_had_lost_stays_known() {
     assert!(carry(&old, &new, 2, false).unwrap_err().contains("Make a new index"));
     fs::copy(month(&kept), month(&new)).unwrap();
     assert_eq!((lacks(&new), carry(&old, &new, 2, false).is_ok()), (vec![(3, 3)], true));
+    // a file with one row more than this one had is put there: no more are missing from before than are missing at all
+    fs::remove_file(month(&new)).unwrap();
+    fs::copy(month(&whole), month(&new)).unwrap();
+    assert_eq!((had, lacks(&new)), (4, vec![(2, 2)]));
     manifest::accept(&new, MONTH).unwrap();
     assert_eq!(lacks(&new), []);
 }
