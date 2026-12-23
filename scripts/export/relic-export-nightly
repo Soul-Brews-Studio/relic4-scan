@@ -5,7 +5,7 @@ M=${1:?machine label}
 export RELIC_S3_ENDPOINT=http://black.follow-rankine.ts.net:9200 RELIC_S3_REGION=black-ssd-rustfs
 export PATH="$HOME/.local/bin:$PATH"
 echo "$(date '+%F %T') export $M start"
-relic-scan export --to "s3://relic-scan-sealed-months/$M" 2>&1 | tail -3
-RC=$?
-relic-scan export --to "s3://relic-scan-sealed-months/$M" --verify 2>&1 | tail -1
+# the counts, and why a month was not sent; what was sent is not listed
+relic-scan export --to "s3://relic-scan-sealed-months/$M" 2>&1 | grep '^export:'
+relic-scan export --to "s3://relic-scan-sealed-months/$M" --verify 2>&1 | grep '^export:' | tail -1
 echo "$(date '+%F %T') export $M end"
