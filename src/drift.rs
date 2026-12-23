@@ -36,19 +36,6 @@ const PART: usize = 48;
 pub const MORE: &str = "(more types)";
 const NO_TYPE: &str = "(no type)";
 
-/// The agent whose format a file has: its innermost agent home. A copy in a folder whose name says nothing was found by
-/// its file name (scan.rs shape_root): rollout-* is Codex, also in a claude-backup folder, the rest is Claude. Not
-/// engine_of: it looks for a name anywhere in the path, so a Claude project about codex is "codex" to it, and every one
-/// of its lines would be unknown here.
-pub fn agent_of(path: &str) -> &'static str {
-    let mut parts = path.rsplit('/');
-    let rollout = parts.next().is_some_and(|name| name.starts_with("rollout-"));
-    match parts.find_map(crate::scan::agent_kind) {
-        None | Some("claude") => if rollout { "codex" } else { "claude" },
-        Some(k) => k,
-    }
-}
-
 fn typ(v: Option<&Value>) -> &str {
     v.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("")
 }
@@ -132,6 +119,7 @@ pub fn say(m: &BTreeMap<String, u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::engine_of;
 
     fn count(agent: &str, lines: &[&str]) -> Vec<(String, u64)> {
         let mut d = Drift::default();
@@ -182,12 +170,12 @@ mod tests {
 
     #[test]
     fn the_agent_is_the_innermost_home_or_the_file_name_not_a_name_in_the_project() {
-        assert_eq!(agent_of("/u/x/.claude/projects/-u-x-codex-tools/s.jsonl"), "claude");
-        assert_eq!(agent_of("/u/x/.claude/jobs/j/.codex/sessions/2026/rollout-1.jsonl"), "codex");
-        assert_eq!(agent_of("/u/x/.omx/sessions/rollout-1.jsonl"), "omx");
+        assert_eq!(engine_of("/u/x/.claude/projects/-u-x-codex-tools/s.jsonl"), "claude");
+        assert_eq!(engine_of("/u/x/.claude/jobs/j/.codex/sessions/2026/rollout-1.jsonl"), "codex");
+        assert_eq!(engine_of("/u/x/.omx/sessions/rollout-1.jsonl"), "omx");
         // copies in folders that are no agent's home by name, or by the name of another agent
-        assert_eq!(agent_of("/data/kept/rollout-1.jsonl"), "codex");
-        assert_eq!(agent_of("/data/claude-backup/codex/sessions/rollout-1.jsonl.zst"), "codex");
-        assert_eq!(agent_of("/data/codex-box/projects/-u-x-codex-tools/s.jsonl"), "claude");
+        assert_eq!(engine_of("/data/kept/rollout-1.jsonl"), "codex");
+        assert_eq!(engine_of("/data/claude-backup/codex/sessions/rollout-1.jsonl.zst"), "codex");
+        assert_eq!(engine_of("/data/codex-box/projects/-u-x-codex-tools/s.jsonl"), "claude");
     }
 }

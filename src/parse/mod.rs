@@ -28,7 +28,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
-use crate::drift::{self, Drift};
+use crate::drift::Drift;
 use crate::engine::{self, Tool};
 
 const JT_CHUNK: usize = 8 << 20;
@@ -196,7 +196,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
     let (mut nline, mut session, mut last) = (ctx.lines, ctx.session.clone(), ctx.last_ms);
     let (mut first, mut chain, mut turn) = (ctx.first, ctx.chain, ctx.model.clone());
     let mut smeta = ctx.meta.clone();
-    let (format, mut unknown) = (drift::agent_of(path), Drift::default());
+    let mut unknown = Drift::default();
     // Codex: the rows of a response wait for its token line (codex.rs)
     let codex = eng == "codex";
     let mut held = codex::Held::default();
@@ -245,7 +245,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
         let r = match engine::parse(line) {
             Some(v) => {
                 let m = if let serde_json::Value::Object(m) = v { m } else { serde_json::Map::new() };
-                unknown.line(format, &m);
+                unknown.line(eng, &m);
                 m
             }
             None => {
