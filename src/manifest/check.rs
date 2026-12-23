@@ -240,20 +240,20 @@ pub(crate) fn before_merge(out: &Path, month: &str) -> Result<bool, String> {
     Ok(same)
 }
 
-/// Is the month's file, if it has a seal, still the one that was sealed? If not, why.
+/// Is the month's file, if it has a seal, still the one that was sealed? If not, why, and who says more or helps.
 pub(crate) fn as_sealed(out: &Path, month: &str) -> Result<(), String> {
     let f = file(out, month);
     if stamp(&f).is_ok_and(|now| Left::of(out).wrote(month, now)) {
-        return Err("a run wrote it and has not sealed it yet: `relic-scan run` does".into());
+        return Err("a run wrote it and has not sealed it yet (`relic-scan run` does)".into());
     }
     let sealed = list(out)?.into_iter().find(|e| e.month == month && !e.sealed_at.is_empty());
     let Some(e) = sealed else { return Ok(()) };
     if !e.file_hash.is_empty() {
-        return if hash_of(&f)? == e.file_hash { Ok(()) } else { Err("it is not the file that was sealed".into()) };
+        return if hash_of(&f)? == e.file_hash { Ok(()) } else { Err("it is not the file that was sealed (`relic-scan seals --verify` says more)".into()) };
     }
     // the seal of an older version covers the rows, and not what they say
     read_whole(&f)?;
-    if read_month(&f, month, None)?.keys == e.sealed_keys { Ok(()) } else { Err("its rows are not those that were sealed".into()) }
+    if read_month(&f, month, None)?.keys == e.sealed_keys { Ok(()) } else { Err("its rows are not those that were sealed (`relic-scan seals --verify` says more)".into()) }
 }
 
 /// A month as it is now, against its entry.

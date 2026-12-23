@@ -59,6 +59,11 @@ impl Range {
         (self.from.is_empty() || d >= self.from.as_str()) && (self.to.is_empty() || d <= self.to.as_str())
     }
 
+    /// Does an index of these days hold every day of the month ("2026-10")?
+    pub fn holds_month(&self, month: &str) -> bool {
+        (1..=31).map(|d| format!("{month}-{d:02}")).filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()).all(|d| self.keeps(&d))
+    }
+
     /// Can a file last modified at `mtime_ms` hold a row on or after `from`? A line is written when it happens, so a
     /// file untouched since before `from` cannot; one day of slack covers clocks and late writes.
     pub fn may_hold(&self, mtime_ms: i64) -> bool {
