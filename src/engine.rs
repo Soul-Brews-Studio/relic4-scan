@@ -289,14 +289,16 @@ impl SessMeta {
             self.version.clear();
         }
     }
-    /// Only what `known` says nothing about.
-    pub fn beyond(mut self, known: &SessMeta) -> SessMeta {
-        for (a, b) in [(&mut self.cwd, &known.cwd), (&mut self.title, &known.title), (&mut self.branch, &known.branch), (&mut self.version, &known.version)] {
-            if !b.is_empty() {
+    /// Only what `known` says nothing about; and when this began `earlier`, its folder and channel: those are the session's first.
+    pub fn beyond(mut self, known: &SessMeta, earlier: bool) -> SessMeta {
+        for (a, b, first) in [(&mut self.cwd, &known.cwd, true), (&mut self.title, &known.title, false), (&mut self.branch, &known.branch, false),
+                              (&mut self.version, &known.version, false)] {
+            if !b.is_empty() && !(first && earlier && a != b) {
                 a.clear();
             }
         }
-        if !known.via.is_empty() {
+        let same = (&self.via, &self.chat, &self.from_user) == (&known.via, &known.chat, &known.from_user);
+        if !known.via.is_empty() && (same || !earlier) {
             (self.via, self.chat, self.from_user) = Default::default();
         }
         self

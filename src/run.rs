@@ -142,10 +142,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         r.loose.retain(|f| kind.contains(&f.agent));
     }
     let t_scan = t0.elapsed().as_secs_f64();
+    if !dry_run {
+        state::keep_unreadable(outp);
+    }
     let mut st = state::load(outp);
     if !dry_run {
-        reread_versions(&mut st);
-        reread_mute(&mut st, threads);
+        ask_once(&mut st, threads);
     }
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
@@ -178,7 +180,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         }
         seen.insert(f.path.clone());
         let mut status = "new";
-        let start = match st.get(&f.path) {
+        let start = match st.get_mut(&f.path) {
             None => {
                 if full && sniff::sniff(&f.path).verdict == "not-transcript" {
                     continue;
@@ -194,6 +196,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
             // st_dev is not compared: macOS gives the Data volume a new one after some reboots, which made every
             // file "rewritten" and re-read the whole store (issue #93). The path is the key; inode + prefix decide.
             Some(s) if s.ino == f.ino && f.size == s.ctx.offset => {
+                s.size = f.size; // it could end in half a line when it was read, and that is gone
                 unchanged += 1;
                 None
             }
@@ -355,7 +358,10 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // where a known version goes on, or stands for the file: with all its lines said of the session
     let resumes = known.len();
     known.extend(copies.iter().cloned());
-    let mut ctxs = if known.is_empty() { vec![] } else { ledger::resume(&known, &[&left, &st, &state::load_gone(outp)], threads) };
+    let mut ctxs = if known.is_empty() { vec![] } else {
+        let gone = state::load_gone(outp);
+        ledger::resume(&known, |p| left.get(p).into_iter().chain(st.get(p)).chain(gone.get(p).into_iter().flatten()).collect(), threads)
+    };
     let copied = ctxs.split_off(resumes);
     let mut ctxs: HashMap<&String, parse::Ctx> = known.iter().map(|x| &x.0).zip(ctxs).collect();
     for j in jobs.iter_mut() {
@@ -395,7 +401,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         read.push((ledger::Version { path: p.clone(), ..v.clone() }, "copy"));
         st.insert(p.clone(), state::FileState::of(p, file, c, (v.path != *p).then(|| v.path.clone())));
     }
-    state::keep_gone(outp, left, &st, state::then); // before the state forgets them
+    state::keep_gone(outp, left.into_iter().map(|(p, s)| (p, vec![s])).collect(), &st, state::then); // before the state forgets them
     state::save(outp, &st);
     // after the state: a version that is known while its file is new would keep the file from being read
     ledger::append(outp, &read);
@@ -435,37 +441,26 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     finish(report, changes, Some((m.rows, m.sessions)))
 }
 
-/// States written before #106 hold the file-format number of omp's `session` line as the version. An unchanged file is not
-/// read again, and one read from its start is a copy to the ledger, so those files are asked for their version here. Once:
-/// no agent's own version is a bare number, and what is found (or nothing) replaces it. A file that cannot be read waits.
-/// Any line with a version is asked, not only omp's: a number on a later line had also replaced a version written as a string.
-fn reread_versions(st: &mut HashMap<String, state::FileState>) {
-    let version = memchr::memmem::Finder::new("\"version\"");
-    for (p, s) in st.iter_mut().filter(|(_, s)| s.ctx.meta.version.parse::<u64>().is_ok()) {
-        let mut m = engine::SessMeta::default();
-        let read = parse::each_line(p, 0, 8 << 20, &Default::default(), &mut |line: &[u8]| {
-            if version.find(line).is_some() && let Some(serde_json::Value::Object(r)) = engine::parse(line) {
-                m.take(engine::sess_meta_of(&r));
-            }
-            true
-        });
-        if read.is_some() {
-            s.ctx.meta.version = m.version;
-        }
-    }
-}
-
-/// Until v26.12.23 a file that was put back as it was, or moved, had nothing in its state of what it says of its session (title,
-/// folder, branch, version). Such a file is asked for it here, once: no real transcript says nothing. A copy of a file that
-/// is still there needs none of its own.
-fn reread_mute(st: &mut HashMap<String, state::FileState>, threads: usize) {
-    let mute: Vec<String> = st.iter().filter(|(_, s)| {
-        s.ctx.lines > 0 && !s.ctx.says() && s.copy_of.as_ref().is_none_or(|o| !st.contains_key(o))
-    }).map(|(p, _)| p.clone()).collect();
-    let said = ledger::each_path(&mute, threads, |_, p| parse::told(p, st[p].ctx.lines));
-    for (p, (model, meta)) in mute.iter().zip(said) {
-        let c = &mut st.get_mut(p).expect("a file of the state").ctx;
-        (c.model, c.meta) = (model, meta);
+/// What the state of a file says of its session can be wrong when an older version left it: a file that was put back, moved or
+/// replaced had lost what its lines before that said (title, first folder, branch, version), and before #106 the version of omp
+/// was the number of its file format. The files of such states (they have no tail_hash) are asked once, as far as they were read;
+/// one that has changed is read again anyway, and one that cannot be opened waits.
+fn ask_once(st: &mut HashMap<String, state::FileState>, threads: usize) {
+    let old: Vec<String> = st.iter().filter(|(_, s)| s.ctx.lines > 0 && s.tail_hash.is_none()).map(|(p, _)| p.clone()).collect();
+    let t = std::time::Instant::now();
+    let said = ledger::each_path(&old, threads, |_, p| {
+        let s = &st[p];
+        let as_it_was = std::fs::metadata(p).is_ok_and(|m| m.ino() == s.ino && m.len() == s.ctx.offset) || s.is_start_of(p);
+        as_it_was.then(|| {
+            let (model, meta) = parse::told(p, s.ctx.lines);
+            state::FileState::of(p, (s.dev, s.ino, s.size), parse::Ctx { model, meta, ..s.ctx.clone() }, s.copy_of.clone())
+        })
+    });
+    let n = said.iter().flatten().count();
+    old.into_iter().zip(said).for_each(|(p, s)| { s.and_then(|s| st.insert(p, s)); });
+    if n > 0 {
+        eprintln!("run: this index is of an older version: its {} files were asked again what they say of their session, once, in {:.1}s",
+                  num(n as u64), t.elapsed().as_secs_f64());
     }
 }
 
@@ -651,7 +646,7 @@ mod tests {
         }
         run_inner(args(&root, &out, false), None, false);
         let mut st = state::load(&out);
-        st.values_mut().for_each(|s| s.ctx.meta.version = "3".into());
+        st.values_mut().for_each(|s| (s.ctx.meta.version, s.tail_hash) = ("3".into(), None));
         state::save(&out, &st);
         std::fs::OpenOptions::new().append(true).open(file(2)).unwrap().write_all(line("e", "").as_bytes()).unwrap();
 

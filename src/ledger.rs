@@ -14,6 +14,8 @@
 //!                 (old rows stay, as everywhere in relic-scan)
 //!   never         its first line was never seen: read it all
 //! Only a file whose first line is known is hashed through, so a never-seen file costs one line to answer.
+//! A version is of the session that its file is named for. A resumed session or a fork begins with the lines of another one, or
+//! with all of them: they are its own too, so it is read whole, and its rows name both files.
 //! A version holds no more of the session than its id. What its lines said (folder, title, branch, version, the model of the
 //! last turn) is in the state that was left at it, or is read from the file again (`resume`).
 //! A run asks only about files it would read from the start, so it loads the ledger only when there is one, and of the
@@ -74,6 +76,11 @@ impl Version {
         crate::parse::Ctx { offset: self.bytes, lines: self.lines, session: self.session.clone(), last_ms: self.last_ms,
                             first: self.first, chain: self.chain, model, meta }
     }
+    /// Can the file at `path` be a later or another copy of this one? Not when the names of both say that they are of two sessions.
+    fn may_be(&self, path: &str) -> bool {
+        let (a, b) = (crate::engine::session_in_name(&self.path), crate::engine::session_in_name(path));
+        a == b || a.is_empty() || b.is_empty()
+    }
     /// Did this state end where the version does?
     pub fn is_of(&self, s: &crate::state::FileState) -> bool {
         s.ctx.lines == self.lines && s.ctx.chain == self.chain
@@ -81,18 +88,18 @@ impl Version {
 }
 
 /// The ctx of each of these files at the version it was found to hold, in their order. What the version's lines say of the
-/// session is looked for in `states`; when none was left at it (a copy that came later than the file it copies went on, or
-/// a run that was cut off), those lines are read again.
-pub fn resume(known: &[(String, Version)], states: &[&HashMap<String, crate::state::FileState>], threads: usize) -> Vec<crate::parse::Ctx> {
+/// session is looked for in the `states` of the two files; when none was left at it (a copy that came later than the file it
+/// copies went on, or a run that was cut off), those lines are read again.
+pub fn resume<'a>(known: &[(String, Version)], states: impl Fn(&str) -> Vec<&'a crate::state::FileState> + Sync, threads: usize) -> Vec<crate::parse::Ctx> {
     let paths: Vec<String> = known.iter().map(|x| x.0.clone()).collect();
     each_path(&paths, threads, |i, p| {
         let v = &known[i].1;
-        let left = states.iter().flat_map(|m| [m.get(p), m.get(&v.path)]).flatten().find(|s| v.is_of(s) && s.ctx.says());
+        let left = [p, &v.path].into_iter().flat_map(&states).find(|s| v.is_of(s) && s.ctx.says());
         v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
     })
 }
 
-/// The loaded versions, by the hash of their first line; one entry per (first, lines, chain), the first path seen.
+/// The loaded versions, by the hash of their first line; one entry per (first, lines, chain) and session, the first path seen.
 #[derive(Default)]
 pub struct Ledger {
     pub by_first: HashMap<i64, Vec<Version>>,
@@ -103,9 +110,13 @@ pub struct Ledger {
 impl Ledger {
     fn add(&mut self, v: Version) {
         let vs = self.by_first.entry(v.first).or_default();
-        if !vs.iter().any(|x| x.lines == v.lines && x.chain == v.chain) {
+        if !vs.iter().any(|x| x.lines == v.lines && x.chain == v.chain && x.may_be(&v.path)) {
             vs.push(v); // load() sorts once, at the end
         }
+    }
+    /// Shortest first; versions of one length stay in the order they were written.
+    fn sort(&mut self) {
+        self.by_first.values_mut().for_each(|vs| vs.sort_by_key(|x| x.lines));
     }
 }
 
@@ -123,19 +134,35 @@ pub fn exists(out: &Path) -> bool {
 /// The ledger, or None when this index has none yet. With `only`, just the versions whose first line is one of those:
 /// of every other line only the first column is looked at.
 pub fn load(out: &Path, only: Option<&HashSet<i64>>) -> Option<Ledger> {
-    let mut r = BufReader::with_capacity(1 << 20, fs::File::open(path(out)).ok()?);
     let mut l = Ledger::default();
-    let mut buf = Vec::new();
+    l.entries = read(out, |first| only.is_none_or(|o| o.contains(&first)), |v| l.add(v))?;
+    l.sort();
+    Some(l)
+}
+
+/// All versions that the files at these paths have had.
+pub fn load_of(out: &Path, paths: &HashSet<&str>) -> Ledger {
+    let mut l = Ledger::default();
+    let all = |v: Version| if paths.contains(v.path.as_str()) { l.by_first.entry(v.first).or_default().push(v) };
+    l.entries = read(out, |_| true, all).unwrap_or(0);
+    l.sort();
+    l
+}
+
+/// Each version of the ledger whose first line is wanted. How many lines it has.
+fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Version)) -> Option<usize> {
+    let mut r = BufReader::with_capacity(1 << 20, fs::File::open(path(out)).ok()?);
+    let (mut buf, mut entries) = (Vec::new(), 0);
     r.read_until(b'\n', &mut buf).ok()?; // the header
     loop {
         buf.clear();
         if !r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-            break;
+            return Some(entries);
         }
         let end = memchr::memchr(b'\t', &buf).unwrap_or(buf.len());
         let Some(first) = std::str::from_utf8(&buf[..end]).ok().and_then(|x| x.parse::<i64>().ok()) else { continue };
-        l.entries += 1;
-        if only.is_some_and(|o| !o.contains(&first)) {
+        entries += 1;
+        if !wanted(first) {
             continue;
         }
         let Ok(line) = std::str::from_utf8(&buf) else { continue };
@@ -144,12 +171,8 @@ pub fn load(out: &Path, only: Option<&HashSet<i64>>) -> Option<Ledger> {
             continue; // a line torn by a crash: the rest of the ledger still holds
         }
         let (Ok(lines), Ok(bytes), Some(chain)) = (c[1].parse(), c[2].parse(), unhex(c[3])) else { continue };
-        l.add(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() });
+        version(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() });
     }
-    for vs in l.by_first.values_mut() {
-        vs.sort_by_key(|x| x.lines); // stable: versions of one length stay in the order they were written
-    }
-    Some(l)
 }
 
 /// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed.
@@ -196,17 +219,24 @@ impl Answer {
 
 /// What the file at `path` is, against the ledger (read only; see the module doc).
 pub fn answer(l: &Ledger, path: &str) -> Answer {
-    let quiet = AtomicU64::new(0);
-    let mut first: Option<i64> = None;
-    let mut versions: &[Version] = &[];
-    let (mut n, mut chain, mut bytes) = (0i64, Chain::default(), 0u64);
     let mut best: Option<(&Version, u64)> = None; // and the bytes to its end in this file: an archive's version has others
-    let mut next = 0usize;
-    let read = crate::parse::each_line(path, 0, 8 << 20, &quiet, &mut |line: &[u8]| {
+    let Some(n) = begins_with(l, path, &mut |v, bytes| best = Some((v, bytes))) else { return Answer::Never };
+    match best.map(|(v, bytes)| Version { bytes, ..v.clone() }) {
+        Some(v) if v.lines == n => Answer::Same(v),
+        Some(v) => Answer::Update(v),
+        None => Answer::PastChanged,
+    }
+}
+
+/// Each version of its session that the file at `path` begins with, the longest last, and where that ends in the file. How many
+/// lines the file has; None when no version has its first line, or it cannot be read.
+pub fn begins_with<'a>(l: &'a Ledger, path: &str, version: &mut dyn FnMut(&'a Version, u64)) -> Option<i64> {
+    let mut versions: &[Version] = &[];
+    let (mut n, mut chain, mut bytes, mut next) = (0i64, Chain::default(), 0u64, 0usize);
+    crate::parse::each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line: &[u8]| {
         let h = crate::engine::key(line);
-        if first.is_none() {
-            first = Some(h);
-            match l.by_first.get(&h) {
+        if n == 0 {
+            match l.by_first.get(&h).filter(|vs| vs.iter().any(|v| v.may_be(path))) {
                 Some(vs) => versions = vs,
                 None => return false, // never seen: one line was enough
             }
@@ -218,24 +248,14 @@ pub fn answer(l: &Ledger, path: &str) -> Answer {
             next += 1;
         }
         while next < versions.len() && versions[next].lines == n {
-            if versions[next].chain == chain {
-                best = Some((&versions[next], bytes));
+            if versions[next].chain == chain && versions[next].may_be(path) {
+                version(&versions[next], bytes);
             }
             next += 1;
         }
         true
-    });
-    if read.is_none() || first.is_none() {
-        return Answer::Never;
-    }
-    if versions.is_empty() {
-        return Answer::Never;
-    }
-    match best.map(|(v, bytes)| Version { bytes, ..v.clone() }) {
-        Some(v) if v.lines == n => Answer::Same(v),
-        Some(v) => Answer::Update(v),
-        None => Answer::PastChanged,
-    }
+    })?;
+    (n > 0).then_some(n)
 }
 
 /// The ctx of a file read from 0 to `offset` (the bytes a state entry covers), with its chain: None if the file no

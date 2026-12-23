@@ -223,8 +223,241 @@ fn a_run_that_was_cut_off_costs_no_title() {
 
     // a state of an older release that says nothing: asked once
     let mut st = super::load(&out);
-    st.values_mut().for_each(|s| s.ctx.meta = Default::default());
+    st.values_mut().for_each(|s| (s.ctx.meta, s.tail_hash) = Default::default());
     super::save(&out, &st);
     h.index("out", "t@x", &[], &[]);
     assert_eq!(sessions(&out), ["1|1|1|One|/w|b1|2.1.9", "2|1|1|Two|/w|b2|2.1.9"]);
+}
+
+/// A name with no id in it comes to hold another session (a chat that begins anew, a task's name used again): each of the two
+/// keeps its rows, title and folder, when the file is written anew, when it is deleted, and in an index that takes both over.
+#[test]
+fn two_sessions_that_had_one_file_stay_two() {
+    let omp = |n: u32, cwd: &str| vec![
+        format!(r#"{{"type":"session","version":3,"id":"{}","timestamp":"2026-12-01T02:00:00.000Z","cwd":"{cwd}"}}"#, uuid(n)) + "\n",
+        format!(r#"{{"type":"message","timestamp":"2026-12-01T02:0{n}:00.000Z","message":{{"role":"user","content":"omp {n}"}}}}"#) + "\n"];
+    let claude = |n: u32, cwd: &str| if n == 5 { vec![title(5, "Five"), said(5, 1, cwd)] } else { vec![said(n, 2, cwd)] };
+    let (five, six) = ("5|{}|1|Five|/one|b5|2.1.9", "6|{}|1||/two|b6|2.1.9");
+    let task = format!(".omp/agent/sessions/-w/2026-12-01T01-00-00-000Z_{}/0-Task.jsonl", uuid(9));
+    for (i, (file, omp_file)) in [(".grokbot/sessions/a/chat.jsonl", false), (".thclaws/sessions/chat.jsonl", false), (task.as_str(), true)].into_iter().enumerate() {
+        let h = Home::new(&format!("reused-{i}"));
+        let body = |n: u32, cwd: &str| if omp_file { omp(n, cwd) } else { claude(n, cwd) };
+        let want = |of: &str, copies: u32| {
+            let w = of.replace("{}", &copies.to_string());
+            if omp_file { w.replace("Five", "").replace("|b5|2.1.9", "||").replace("|b6|2.1.9", "||") } else { w }
+        };
+        h.write(file, &body(5, "/one"));
+        h.index("out", "t@x", &[], &[]);
+        h.write(file, &body(6, "/two"));
+        let out = h.index("out", "t@x", &[], &[]);
+        assert_eq!(sessions(&out), [want(five, 0), want(six, 1)], "{file}");
+        let new = h.index("new", "t@x", &[], &[]);
+        crate::carry::carry(&out, &new, 2, false).unwrap();
+        assert_eq!(sessions(&new), sessions(&out), "{file}");
+        // emptied, it is of the last one still
+        h.write(file, &[]);
+        h.index("out", "t@x", &[], &[]);
+        assert_eq!(sessions(&out), [want(five, 0), want(six, 1)], "{file}");
+        fs::remove_file(h.path(file)).unwrap();
+        h.index("out", "t@x", &[], &[]);
+        assert_eq!(sessions(&out), [want(five, 0), want(six, 0)], "{file}");
+        // no transcript is left on disk: the older index is all there is
+        let new = h.index("last", "t@x", &[], &[]);
+        crate::carry::carry(&out, &new, 2, false).unwrap();
+        assert_eq!(sessions(&new), sessions(&out), "{file}");
+    }
+}
+
+/// Of the copies of a session the one that goes on says what it is called: also when its last line has no time (a title has
+/// none), when another comes first by its name, and when one was put back as it was before.
+#[test]
+fn the_copy_that_goes_on_says_the_title() {
+    let h = Home::new("copies");
+    let backup = claude(1).replace(".claude/", ".claude-backup/");
+    let out = h.0.join("out");
+    let named = |t: &str, copies: u32, rows: u32| {
+        h.index("out", "t@x", &[], &[]);
+        assert_eq!(sessions(&out), [format!("1|{copies}|{rows}|{t}|/w|b1|2.1.9")]);
+        if copies > 0 {
+            let _ = fs::remove_dir_all(h.0.join("fresh"));
+            assert_eq!(table(&h.index("fresh", "t@x", &[], &[]).join("meta/sessions.parquet"), &["title"]), [t], "a new index");
+        }
+    };
+    let (a, b) = (vec![said(1, 1, "/w"), title(1, "A")], vec![said(1, 1, "/w"), title(1, "A"), said(1, 2, "/w"), title(1, "B")]);
+    for f in [&claude(1), &backup] {
+        h.write(f, &a);
+    }
+    named("A", 2, 1);
+    fs::OpenOptions::new().append(true).open(h.path(&claude(1))).unwrap().write_all(title(1, "New").as_bytes()).unwrap();
+    named("New", 2, 1);
+    h.write(&claude(1), &b);
+    named("B", 2, 2);
+    // the two change places
+    h.write(&claude(1), &a);
+    h.write(&backup, &b);
+    named("B", 2, 2);
+    // the last file that says it was a copy when it was read, and its original holds less by now
+    h.write(&claude(1), &b);
+    h.write(&backup, &b);
+    named("B", 2, 2);
+    h.write(&claude(1), &a);
+    named("B", 2, 2);
+    fs::remove_file(h.path(&claude(1))).unwrap();
+    named("B", 1, 2);
+    fs::remove_file(h.path(&backup)).unwrap();
+    named("B", 0, 2);
+}
+
+/// A resumed session's file begins with the lines of the one it came from, or holds nothing else yet: they are its own too. The
+/// same for a rollout: the id in its name is its session's.
+#[test]
+fn the_lines_of_another_session_are_read_as_its_own() {
+    let h = Home::new("resumed");
+    let body = |f: fn(u32) -> String| (1..5).map(f).collect::<Vec<_>>();
+    let step = |what: &str| {
+        let out = h.index("out", "t@x", &[], &[]);
+        let _ = fs::remove_dir_all(h.0.join("fresh"));
+        let fresh = h.index("fresh", "t@x", &[], &[]);
+        assert_eq!((rows(&out), sessions(&out)), (rows(&fresh), sessions(&fresh)), "{what}");
+        sessions(&out).iter().map(|s| s.split('|').take(3).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+    };
+    let ours = body(|m| said(1, m, "/w"));
+    h.write(&claude(1), &ours);
+    h.write(&rollout(3), &body(answer));
+    step("the first of each");
+    h.write(&claude(2), &ours);
+    h.write(&rollout(4), &body(answer));
+    assert_eq!(step("they hold nothing else"), ["1|1|4", "2|1|4", "3|1|4", "4|1|4"]);
+    h.write(&claude(2), &[&ours[..], &[said(2, 9, "/w")]].concat());
+    h.write(&rollout(4), &[&body(answer)[..], &[answer(9)]].concat());
+    assert_eq!(step("they go on"), ["1|1|4", "2|1|5", "3|1|4", "4|1|5"]);
+}
+
+/// What only a file that is gone said, its session has still: when that had no message of its own, and when an agent's file, in
+/// whose name there is no session, was emptied.
+#[test]
+fn what_a_session_said_stays_without_its_messages() {
+    let h = Home::new("mute");
+    let agent = |n: u32| format!("{P}/{}/subagents/agent-a000000000000000{n}.jsonl", uuid(n));
+    h.write(&claude(1), &[title(1, "One"), format!(r#"{{"type":"system","subtype":"x","sessionId":"{}","cwd":"/first","gitBranch":"main"}}"#, uuid(1)) + "\n"]);
+    h.write(&agent(1), &[said(1, 1, "/sub")]);
+    h.write(&agent(2), &[said(2, 1, "/w")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    let want = |one: u32| vec![format!("1|{one}|0|One|/first|main|2.1.9"), "2|0|0||/w|b2|2.1.9".into(), "a0000000000000001|1|1||/sub|b1|2.1.9".into(),
+                               "a0000000000000002|1|1||/w|b2|2.1.9".into()];
+    assert_eq!(sessions(&out), want(1));
+    fs::remove_file(h.path(&claude(1))).unwrap();
+    fs::write(h.path(&agent(2)), "").unwrap();
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), want(0));
+}
+
+/// A copy can begin later, or go on after the file it was made of was emptied: where the session began, the earliest one says.
+#[test]
+fn a_session_began_where_its_earliest_copy_did() {
+    let h = Home::new("began");
+    h.write(&claude(1), &[said(1, 1, "/first"), said(1, 2, "/w")]);
+    h.write(&format!(".claude-backup/projects/-w/{}.jsonl", uuid(1)), &[said(1, 5, "/later")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), ["1|2|3||/first|b1|2.1.9"]);
+    fs::write(h.path(&claude(1)), "").unwrap();
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(sessions(&out), ["1|2|3||/first|b1|2.1.9"]);
+}
+
+/// A line without a time has an empty one: it is not when the session began.
+#[test]
+fn a_line_without_a_time_is_no_beginning() {
+    let h = Home::new("undated");
+    h.write(&claude(1), &[r#"{"type":"summary","summary":"What was done","leafUuid":"x"}"#.to_string() + "\n", said(1, 1, "/w"), said(1, 3, "/w")]);
+    let out = h.index("out", "t@x", &[], &[]);
+    assert!(out.join("undated.parquet").exists());
+    for t in ["sessions", "files"] {
+        assert_eq!(table(&out.join(format!("meta/{t}.parquet")), &["n_rows", "first_ts", "last_ts"]), ["3|2026-12-01T02:01:00.000Z|2026-12-01T02:03:00.000Z"], "{t}");
+    }
+}
+
+/// The last line is read before its end is written: that end is no line, and the lines after it have the numbers they have.
+#[test]
+fn a_line_end_that_comes_later_is_not_a_line() {
+    let h = Home::new("end");
+    let body = [said(1, 1, "/w"), said(1, 2, "/w"), said(1, 3, "/w")];
+    h.write(&claude(1), &[body[0].clone(), body[1].trim_end().to_string()]);
+    h.index("out", "t@x", &[], &[]);
+    fs::write(h.path(&claude(1)), body.concat()).unwrap();
+    let out = h.index("out", "t@x", &[], &[]);
+    let fresh = h.index("fresh", "t@x", &[], &[]);
+    let told = |out: &Path| (table(&out.join("meta/files.parquet"), &["lines", "n_rows"]), table(&out.join("2026-12.parquet"), &["text", "sources"]));
+    assert_eq!(told(&out), told(&fresh));
+    assert_eq!(crate::scanlog::read(&out)[1]["bad_lines"], 0);
+
+    // half a line that is taken back: the file is as long as it is
+    let size = |out: &Path| table(&out.join("meta/files.parquet"), &["size"])[0].parse::<usize>().unwrap();
+    h.write(&claude(1), &[body[0].clone(), body[1][..30].to_string()]);
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(size(&out), body[0].len() + 30);
+    fs::write(h.path(&claude(1)), &body[0]).unwrap();
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(size(&out), body[0].len());
+}
+
+/// An older version lost what the first lines of a file say when it was replaced and went on. Its states have no hash of the end:
+/// the files are asked once, and never again.
+#[test]
+fn an_index_of_an_older_version_asks_its_files_once() {
+    let h = Home::new("older");
+    let archive = rollout(2) + ".zst";
+    h.write(&claude(1), &[title(1, "One"), said(1, 1, "/first"), said(1, 2, "/first/sub")]);
+    h.write(&archive, &[]);
+    fs::write(h.path(&archive), zstd::encode_all([codex(0, "session_meta", &format!(r#"{{"id":"{}","cwd":"/two"}}"#, uuid(2))), answer(1)].concat().as_bytes(), 3).unwrap()).unwrap();
+    // its last line has no end
+    h.write(&claude(3), &[title(3, "Three"), said(3, 1, "/w").trim_end().to_string()]);
+    let out = h.index("out", "t@x", &[], &[]);
+    let whole = sessions(&out);
+    assert_eq!(whole, ["1|1|2|One|/first|b1|2.1.9", "2|1|1||/two||", "3|1|1|Three|/w|b3|2.1.9"]);
+    let left = |old: bool| {
+        let mut st = super::load(&out);
+        for s in st.values_mut() {
+            s.ctx.meta = crate::engine::SessMeta { cwd: "/first/sub".into(), version: "3".into(), ..Default::default() };
+            if old {
+                s.tail_hash = None;
+            }
+        }
+        super::save(&out, &st);
+        h.index("out", "t@x", &[], &[]);
+        sessions(&out)
+    };
+    assert_eq!(left(true), whole);
+    assert!(super::load(&out).values().all(|s| s.tail_hash.is_some()), "asked");
+    assert_ne!(left(false), whole, "a state of today is taken as it is");
+}
+
+/// _gone.tsv is all there is of what a deleted file said. A line that is damaged costs what it holds, and a file that cannot be
+/// opened is kept.
+#[test]
+fn a_damaged_line_of_the_gone_costs_only_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new("damaged");
+    (1..=5).for_each(|n| h.write(&claude(n), &[title(n, "T"), said(n, 1, "/w")]));
+    h.index("out", "t@x", &[], &[]);
+    (1..=4).for_each(|n| fs::remove_file(h.path(&claude(n))).unwrap());
+    let out = h.index("out", "t@x", &[], &[]);
+    let titles = |out: &Path| sessions(out).iter().map(|s| s.split('|').nth(3).unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(titles(&out), ["T", "T", "T", "T", "T"]);
+    let gone = out.join("_gone.tsv");
+    let mut b = fs::read(&gone).unwrap();
+    let second = b.iter().enumerate().filter(|x| *x.1 == b'\n').nth(1).unwrap().0;
+    b[second + 9] = 0xff;
+    fs::write(&gone, &b).unwrap();
+    fs::remove_file(h.path(&claude(5))).unwrap();
+    h.index("out", "t@x", &[], &[]);
+    assert_eq!(titles(&out), ["T", "", "T", "T", "T"]);
+    assert_eq!(lines_of(gone.clone()), 1 + 4);
+
+    fs::set_permissions(&gone, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(crate::carry::carry(&out, &h.index("new", "t@x", &[], &[]), 2, false).unwrap_err().contains("_gone.tsv cannot be read"));
+    h.index("out", "t@x", &[], &[]);
+    let kept = out.join("_gone.tsv.bad");
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(lines_of(kept), 1 + 4);
 }
