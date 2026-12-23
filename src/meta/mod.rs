@@ -100,7 +100,7 @@ struct FileRow {
 }
 
 /// Every OUT/*.parquet is a month, as `relic4 truth import --from-scan` reads them: YYYY-MM, and `undated`.
-fn month_of(name: &str) -> Option<&str> {
+pub(crate) fn month_of(name: &str) -> Option<&str> {
     name.strip_suffix(".parquet").filter(|m| !m.is_empty() && !m.starts_with('.'))
 }
 

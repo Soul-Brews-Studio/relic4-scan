@@ -1,0 +1,194 @@
+use super::*;
+use crate::{RunArgs, run_inner};
+use arrow::array::BooleanArray;
+use parquet::arrow::ArrowWriter;
+
+fn uuid(n: u32) -> String {
+    format!("{n:08}-0000-4000-8000-000000000000")
+}
+fn line(n: u32, min: u32, text: &str) -> String {
+    let sid = uuid(n);
+    format!(r#"{{"type":"user","sessionId":"{sid}","timestamp":"2026-12-01T{n:02}:{min:02}:00.000Z","message":{{"role":"user","content":"{text}"}}}}"#) + "\n"
+}
+
+struct Home(std::path::PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Home {
+        let d = std::env::temp_dir().join(format!("relic-scan-test-{}-carry-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        Home(d)
+    }
+    fn path(&self, file: &str) -> std::path::PathBuf {
+        self.0.join("root").join(file)
+    }
+    /// A new file each time, as an agent rewrites one: another inode.
+    fn write(&self, file: &str, lines: &[String]) {
+        let p = self.path(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&p);
+        fs::write(p, lines.concat()).unwrap();
+    }
+    fn index(&self, out: &str, agent: &str, kind: &[&str], exclude: &[&str]) -> std::path::PathBuf {
+        let all = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let out = self.0.join(out);
+        run_inner(RunArgs {
+            out: out.display().to_string(), roots: vec![self.0.join("root").display().to_string()], depth: 8, threads: 2, exclude: all(exclude),
+            full: false, agent: Some(agent.into()), jt_compat: false, only: vec![], kind: all(kind), month: None, day: None, from: None, to: None,
+            dry_run: false,
+        }, None, false);
+        out
+    }
+    /// The text rows: engine, text, and the files they came from under the name of the index.
+    fn rows(&self, out: &Path) -> Vec<String> {
+        let root = format!("{}/", self.0.join("root").display());
+        let mut v: Vec<String> = columns(&out.join("2026-12.parquet"), &["engine", "text", "sources"]).flat_map(|b| {
+            let all = col::<ListArray>(&b, "sources").clone();
+            (0..b.num_rows()).map(|i| {
+                let from = all.value(i);
+                let from = from.as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(|s| s.replace(&root, "")).collect::<Vec<_>>();
+                format!("{} {} {}", col::<StringArray>(&b, "engine").value(i), col::<StringArray>(&b, "text").value(i), from.join(" "))
+            }).collect::<Vec<_>>()
+        }).collect();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Rewrite the month batch by batch.
+fn edit(out: &Path, f: impl Fn(RecordBatch) -> RecordBatch) {
+    let p = out.join("2026-12.parquet");
+    let b = open(&p);
+    let schema = b.schema().clone();
+    let all: Vec<RecordBatch> = b.build().unwrap().map(|b| b.unwrap()).collect();
+    let mut w = ArrowWriter::try_new(fs::File::create(&p).unwrap(), schema, None).unwrap();
+    for b in all {
+        w.write(&f(b)).unwrap();
+    }
+    w.close().unwrap();
+}
+
+/// Take the rows with this text out, as a rule does that no longer gives them.
+fn without(out: &Path, text: &str) {
+    edit(out, |b| {
+        let keep: BooleanArray = col::<StringArray>(&b, "text").iter().map(|t| Some(t != Some(text))).collect();
+        arrow::compute::filter_record_batch(&b, &keep).unwrap()
+    });
+}
+
+const P: &str = ".claude/projects/-w";
+
+#[test]
+fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
+    let h = Home::new("all");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    let backup = format!("claude-backup/projects/-w/{}.jsonl", uuid(6));
+    h.write(&f(1), &[line(1, 1, "stays")]);
+    h.write(&f(2), &[line(2, 1, "gone one"), line(2, 2, "gone two")]);
+    h.write(&f(3), &[line(3, 1, "before"), line(3, 2, "same")]);
+    h.write(&f(4), &[line(4, 1, "cut"), line(4, 2, "no row by today's rules")]);
+    h.write(&format!("mirror/{}", f(5)), &[line(5, 1, "left out")]);
+    // one message in two files that differ elsewhere: one row, whichever file is left
+    h.write(&f(6), &[line(6, 1, "twice").replace("\"message\"", "\"cwd\":\"/a\",\"message\"")]);
+    h.write(&backup, &[line(6, 1, "twice")]);
+    // the last line had no newline yet when it was read
+    h.write(&f(7), &[line(7, 1, "read early").trim_end().to_string()]);
+    h.write(".gemini/tmp/x/chats/session-8.jsonl", &[line(8, 1, "gone gemini")]);
+    let old = h.index("old", "old@name", &[], &[]);
+    // an index from before #118 calls every one of them Claude
+    edit(&old, |b| {
+        let at = b.schema().index_of("engine").unwrap();
+        let mut cols = b.columns().to_vec();
+        cols[at] = Arc::new(StringArray::from(vec!["claude"; b.num_rows()]));
+        RecordBatch::try_new(b.schema(), cols).unwrap()
+    });
+
+    fs::remove_file(h.path(&f(2))).unwrap();
+    h.write(&f(3), &[line(3, 1, "after"), line(3, 2, "same")]);
+    h.write(&f(4), &[line(4, 2, "no row by today's rules")]);
+    fs::remove_file(h.path(&f(6))).unwrap();
+    h.write(&f(7), &[line(7, 1, "read early")]);
+    fs::remove_file(h.path(".gemini/tmp/x/chats/session-8.jsonl")).unwrap();
+    let new = h.index("new", "t@x", &[], &["/mirror"]);
+    without(&new, "no row by today's rules");
+    without(&new, "read early");
+    let fresh = h.rows(&new);
+
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1 };
+    let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
+    let (old_was, new_was) = (bytes(&old), bytes(&new));
+    assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
+    assert_eq!(bytes(&new), new_was, "a dry run writes nothing");
+
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), want);
+    let mut all = fresh;
+    assert!(all.contains(&format!("claude twice t@x:{backup}:1")), "said by the copy that is left: not missing");
+    all.extend([format!("claude before t@x:{}:1", f(3)), format!("claude cut t@x:{}:1", f(4)), format!("claude gone one t@x:{}:1", f(2)),
+                format!("claude gone two t@x:{}:2", f(2)), "gemini gone gemini t@x:.gemini/tmp/x/chats/session-8.jsonl:1".into()]);
+    all.sort();
+    assert_eq!(h.rows(&new), all);
+    assert_eq!(bytes(&old), old_was, "the older index is only read");
+    assert!(!new.join("_parts").exists());
+
+    // once more: nothing is missing; and the next run of the index keeps the rows
+    assert_eq!(carry(&old, &new, 2, false).unwrap().gone, 0);
+    h.write(&f(9), &[line(9, 1, "later")]);
+    h.index("new", "t@x", &[], &["/mirror"]);
+    all.push(format!("claude later t@x:{}:1", f(9)));
+    all.sort();
+    assert_eq!(h.rows(&new), all);
+}
+
+/// What the fresh index leaves out by its own options is no loss: --kind, and the days it was made for.
+#[test]
+fn a_fresh_index_of_one_kind_or_of_some_days_takes_no_other_rows() {
+    let h = Home::new("scope");
+    let gemini = ".gemini/tmp/x/chats/session-1.jsonl";
+    let (a, b) = (format!("{P}/{}.jsonl", uuid(1)), format!("{P}/{}.jsonl", uuid(2)));
+    h.write(gemini, &[line(3, 1, "gone gemini")]);
+    h.write(&a, &[line(1, 1, "gone claude"), line(1, 2, "of the next day").replace("12-01T", "12-02T")]);
+    h.write(&b, &[line(2, 1, "stays")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(gemini)).unwrap();
+    fs::remove_file(h.path(&a)).unwrap();
+
+    let claude = h.index("claude", "t@x", &["claude"], &[]);
+    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, read: 0, unread: 1 });
+    let day = h.index("day", "t@x", &[], &[]);
+    fs::write(day.join("_range"), "2026-12-01\t2026-12-01\t2026-12-01\n").unwrap();
+    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, read: 0, unread: 1 });
+}
+
+/// The old index may go on while the fresh one is made and compared: what it read since is no loss, the next run reads it.
+#[test]
+fn rows_the_fresh_index_has_not_read_yet_are_no_loss() {
+    let h = Home::new("later");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "first")]);
+    h.index("old", "t@x", &[], &[]);
+    let new = h.index("new", "t@x", &[], &[]);
+    std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(h.path(&f(1))).unwrap(), line(1, 2, "grown since").as_bytes()).unwrap();
+    h.write(&f(2), &[line(2, 1, "a new file")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 0, sessions: 0, read: 0, unread: 2 });
+    h.index("new", "t@x", &[], &[]);
+    assert_eq!(h.rows(&new), h.rows(&old));
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default());
+}
+
+#[test]
+fn a_wrong_folder_is_an_error() {
+    let h = Home::new("errors");
+    h.write(&format!("{P}/{}.jsonl", uuid(1)), &[line(1, 1, "stays")]);
+    let new = h.index("new", "t@x", &[], &[]);
+    let err = |old: &Path, out: &Path| carry(old, out, 1, false).unwrap_err();
+    assert!(err(&h.0.join("nothing"), &new).starts_with("no month files in "));
+    assert!(err(&new, &h.0.join("nothing")).contains("_state.tsv"));
+    assert_eq!(err(&new, &h.0.join("root/../new")), "the older index and --out are the same folder");
+}

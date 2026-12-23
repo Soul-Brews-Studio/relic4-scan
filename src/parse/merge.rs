@@ -170,6 +170,13 @@ pub(super) fn content_key(c: &Cand) -> [u8; 16] {
     k
 }
 
+/// content_key of each row of a batch of month rows.
+pub(crate) fn says(b: &RecordBatch) -> Vec<[u8; 16]> {
+    let mut rows = vec![];
+    cands_from(b, &mut HashMap::new(), "", &mut rows);
+    rows.iter().map(content_key).collect()
+}
+
 /// Fold one month: the existing out/<month>.parquet (if any) + this run's raw parts -> out/<month>.parquet.
 /// Returns (rows, new copies read).
 pub fn merge_month(parts_dir: &Path, month: &str, out: &Path, agent: &str) -> (usize, usize) {

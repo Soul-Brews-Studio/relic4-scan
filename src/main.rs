@@ -156,6 +156,22 @@ enum Cmd {
         #[arg(long)]
         kind: Vec<String>,
     },
+    /// Add to a fresh index the rows only an older one still has, because their files are gone or were rewritten
+    Carry {
+        /// the older index; it is only read
+        old: String,
+        /// the fresh index `run` wrote
+        #[arg(long, default_value = DEFAULT_OUT)]
+        out: String,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// the --kind the run used: picks ~/.relic-scan/<kind> when --out is not given
+        #[arg(long)]
+        kind: Vec<String>,
+        /// only count, write nothing and take no lock
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// meta/sessions.parquet + meta/files.parquet -> meta/map.html: every session as a star, queryable in the browser
     Map {
         /// the directory `run` wrote
@@ -275,6 +291,18 @@ fn main() {
                 std::process::exit(1);
             }
             let _ = meta::build(outp, &agent.unwrap_or_else(default_agent), &st, threads);
+        }
+        Cmd::Carry { old, out, threads, kind, dry_run } => {
+            let (old, out) = (relic_scan::expand(&old), out_dir(&out, &kind));
+            let out = std::path::Path::new(&out);
+            let _lock = (!dry_run && out.exists()).then(|| lock_out(out));
+            match relic_scan::carry::carry(std::path::Path::new(&old), out, threads, dry_run) {
+                Ok(r) => relic_scan::carry::say(&r, &old, dry_run).iter().for_each(|l| eprintln!("carry: {l}")),
+                Err(e) => {
+                    eprintln!("carry: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Cmd::Parse { index, out, agent, threads, jt_compat, only, keep_parts, all } => {
             let agent = agent.unwrap_or_else(default_agent);
