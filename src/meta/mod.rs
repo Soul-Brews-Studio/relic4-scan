@@ -78,12 +78,12 @@ fn int_lists(rows: impl Iterator<Item = Vec<i64>>) -> ArrayRef {
 fn write_parquet(p: &Path, cols: Vec<(&str, ArrayRef)>) {
     let schema = Arc::new(Schema::new(cols.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect::<Vec<_>>()));
     let batch = RecordBatch::try_new(schema.clone(), cols.into_iter().map(|(_, a)| a).collect()).unwrap();
-    let tmp = p.with_extension("parquet.part");
+    let tmp = crate::parse::Scratch(p.with_extension("parquet.part"));
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap())).build();
-    let mut w = ArrowWriter::try_new(fs::File::create(&tmp).unwrap(), schema, Some(props)).unwrap();
+    let mut w = ArrowWriter::try_new(fs::File::create(&tmp.0).unwrap(), schema, Some(props)).unwrap();
     w.write(&batch).unwrap();
     w.into_inner().unwrap().sync_all().unwrap();
-    fs::rename(tmp, p).unwrap();
+    fs::rename(&tmp.0, p).unwrap();
 }
 
 /// A file on disk, or one that is gone, in a state it was left in.
@@ -109,9 +109,17 @@ struct FileRow {
     meta: crate::engine::SessMeta,
 }
 
-/// Every OUT/*.parquet is a month, as `relic4 truth import --from-scan` reads them: YYYY-MM, and `undated`.
+/// The month of a file OUT/YYYY-MM.parquet, or `undated`. (A time that a tool wrote in another unit gives a year of more digits.)
+/// Any other .parquet there is no month of the index, such as a copy of one that was kept under another name.
 pub(crate) fn month_of(name: &str) -> Option<&str> {
-    name.strip_suffix(".parquet").filter(|m| !m.is_empty() && !m.starts_with('.'))
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let is_month = |m: &str| m.rsplit_once('-').is_some_and(|(y, mm)| mm.len() == 2 && digits(mm) && y.len() >= 4 && digits(y.strip_prefix('-').unwrap_or(y)));
+    name.strip_suffix(".parquet").filter(|m| *m == "undated" || is_month(m))
+}
+
+/// Are there sums of this month as its file is now? Without them a run reads it.
+pub(crate) fn counted(out: &Path, month: &str) -> bool {
+    agg::is_of(&out.join("meta/cache").join(format!("{month}.tsv")), &stamp_of(&out.join(format!("{month}.parquet"))))
 }
 
 /// What `build` wrote, for the run's summary.

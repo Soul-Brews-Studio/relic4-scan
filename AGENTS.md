@@ -136,10 +136,20 @@ move them back. The touch matters because relic-extract cuts a month again only 
 Seals stay as they are. Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after
 `carry`, as the copies there can hold rows of transcripts that are deleted by now.
 
+**A month file that is gone, cut or damaged.** A run reads a transcript again only when it changed, so what the file held does not
+come back by itself. Put the file back from a copy, if there is one (an S3 copy, a backup): the rows that came after the copy are
+missing then. Make a new index and `carry` this one into it, as above: that brings them back, and every row whose transcript is still
+on disk. Without a copy only this second step is left, and the rows of that month whose transcripts are deleted are lost. A file that
+no program can read stops every run: move it out of the folder first. Keep no copy of a month in the folder itself (`relic-scan`
+passes over a name like `2026-10 copy.parquet`, but `'*.parquet'` in a query counts it). When `seals --verify` calls a month `not
+sealed yet`, a run did not come to its end: the next `relic-scan run` seals it, and nothing is to be put back.
+
 A month file is cut into row groups of at most 256 MiB of text. Months written by v26.12.18-alpha.848 or earlier are one
 group; when its `body` passes 2 GiB, DuckDB on macOS stops with "Invalid argument" (#89). The open month is cut on the next
 run that adds a row to it. A sealed month is not written again unless a late row arrives: while no index runs, rewrite it in
-`~/.relic-scan` (same rows and keys, so its seal holds), then `relic-scan run`. A copy already exported then needs `--overwrite`.
+`~/.relic-scan` (same rows and keys, so its seal holds), then `relic-scan run`, which says that another program wrote it. A copy
+already exported then needs `--overwrite`. The same command helps with a month that another tool packed with gzip or brotli, which
+`relic-scan` does not read.
 
 ```sh
 M=2026-10; uv run --with pyarrow python -c 'import sys, pyarrow.parquet as p; f = p.ParquetFile(sys.argv[1]); w = p.ParquetWriter(sys.argv[2], f.schema_arrow, compression="zstd"); [w.write_batch(b) for b in f.iter_batches(10000)]; w.close()' $M.parquet $M.new && mv -f $M.new $M.parquet

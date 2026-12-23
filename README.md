@@ -67,7 +67,7 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 |---|---|
 | `relic-scan up [--kind K] [--port 8787]` | `run`, then `serve` |
 | `relic-scan run [--kind K] [--out DIR]` | Scan, parse only new bytes, then write meta, map and paths. It ends with a summary card. |
-| `relic-scan seals [--verify]` | The months and their seals, as the last run left them. `--verify` reads each month again, compares it with its seal, writes nothing, and exits with 1 when one has changed, cannot be read or is gone. |
+| `relic-scan seals [--verify]` | The months and their seals, as the last run left them. `--verify` reads each month again, compares it with its seal, writes nothing, and exits with 1 when one has changed, cannot be read or is gone. A month that a run wrote and could not seal, because it was killed or the disk was full, is named and is no error: the next run seals it. |
 | `relic-scan log [--diff N]` | The scan log: every index and check, newest first; `--diff N` lists one entry's files. |
 | `relic-scan run --dry-run` | Only check: scan, compare with the state, and print what an index would read (new, grown, rewritten, gone, files, GB). It writes nothing and takes no lock. |
 | `relic-scan run --month 2026-10` | Only rows of those Bangkok days, in a folder of their own. Also `--day 2026-10-22`, or `--from` and `--to` (each a day or a month, either one optional). See [Only some days](#only-some-days). |
@@ -80,7 +80,8 @@ The first run reads everything: on an M5 Mac that is 83,673 files and 67.6 GB in
 **Defaults and safety:**
 - **`--out`:** defaults to `~/.relic-scan`. With `--kind` and no `--out` it is `~/.relic-scan/<kind>`, so a kind-only run never shares its state with a run over every agent. `serve`, `tui`, `meta` and `map` take the same `--kind` to find it.
 - **One writer:** a run takes a lock on `OUT/.lock`. A second `run`, `meta` or `map` on the same directory stops with a message instead of racing the first.
-- **Crash safety:** month files, meta tables and `_state.tsv` are written to a temporary file, fsynced, then renamed. The state goes last, so a crash costs a re-read, never a lost or doubled row.
+- **Crash safety:** month files, meta tables and `_state.tsv` are written to a temporary file, fsynced, then renamed. A run merges all its months before it puts the first one in its place (it needs the room for them twice), so one that cannot be merged leaves every month as it was. Then come the state, the ledger, the tables, the page and the scan log, and the seals last. A run that dies on the way costs a re-read, or leaves what comes after as it was, and the next one makes it anew; no row is lost or doubled. `OUT/_unsealed.tsv` tells that next run which months are written and not sealed.
+- **Months that another program changed:** before a run writes anything it compares each month's file with what the last run left. One that cannot be read stops the run. One that is gone, has fewer rows or is another file is named on stderr, in the scan log and on Health, and the run goes on; what to do is in AGENTS.md. A `carry` into an index that lost rows this way is refused.
 - **Peak memory:** files are read in 32 MiB chunks (`RELIC_SCAN_CHUNK` bytes to change it). The biggest files are parsed side by side, so reading them whole used to hold gigabytes at once. The merge holds the rows of a month at once: the biggest month goes first, and others are merged beside it as long as together they need no more than a quarter of the machine's memory, 1 GB at least and 8 GB at most (`RELIC_SCAN_MEM`, for example `16G`, to change it). A month that needs more than that is merged alone.
 - **Local only:** the server binds 127.0.0.1, and the page makes no network calls.
 
@@ -122,7 +123,7 @@ cargo build --release && cargo test --release
 | gone | in the state, not on disk | moved from the state to `_gone.tsv`; its rows and its session stay |
 | not met | on disk, but not where this run looked: another `--root` or `--kind`, `--exclude`, a folder it may not read | it stays as it was read |
 
-Only months that received rows are rewritten; every other month file is left untouched. The state file is written last, so after a crash the next run re-reads and the line hash folds the duplicates.
+Only months that received rows are rewritten; every other month file is left untouched. The state file is written after them, so after a crash the next run re-reads and the line hash folds the duplicates.
 
 **Proof: incremental equals cold** (`verify/incremental.py`). The test takes real transcripts and:
 1. cuts them at random lines, some mid-line;
@@ -255,11 +256,11 @@ The same walk that finds the homes collects the loose files, so they add no extr
 - **Export** (⇩ export, top right): the metadata of what the view shows, one line each, as CSV or JSON: the matched sessions on the map or tree (id, tier, repo, project, first and last time in Bangkok, rows by kind, copies, parent, homes), the files on Paths, the scans on the Scan log, the homes elsewhere. The JSON carries the export time, the view, the query, OUT and the build. It is saved to `~/Downloads` and shown in Finder (`POST /api/save`; plain `.csv`/`.json` names only). Over 20,000 lines the page offers **Open the meta folder** instead: the full tables in `OUT/meta` as Parquet.
 - **Settings** (`/settings`): the folders to walk, paths to skip and the depth, edited as chips (type and Enter, a suggestion, or **Choose folder…**, which opens the desktop's own folder picker through the server), an automatic Check changes every 15, 30 or 60 minutes while the server runs (it never indexes on its own), and the theme. Saved in `OUT/_config.json` (`GET`/`POST /api/config`); `relic-scan run` and Index now use it, and a flag on the command line wins.
 - **Sidebar:** Tree and Paths sit under Session map. **Disk** is a gem: hidden until it is turned on in Settings > Gems (this browser only).
-- **Scan log** (`/scans`): every index and check from `OUT/_scans.jsonl`, newest first: new, grown, rewritten and gone files, bytes read, time, and rows added. Open one to see its files (the 2,000 biggest reads are kept per entry). An entry also names the months that had lost rows when it began. `relic-scan log` prints the same list, and `relic-scan log --diff N` lists the files of entry N.
+- **Scan log** (`/scans`): every index and check from `OUT/_scans.jsonl`, newest first: new, grown, rewritten and gone files, bytes read, time, and rows added. Open one to see its files (the 2,000 biggest reads are kept per entry). An entry also names the months whose file was not the one that the run before left: gone, with fewer rows, or written by another program. `relic-scan log` prints the same list, and `relic-scan log --diff N` lists the files of entry N.
 - **Banks & Repos** (`/banks`): one card per jsonl home with sessions, rows, files, size, origin and newest session; a card opens the tree on that home. Below them is a repository index with org/repo, sessions and rows; a row opens the map on that repo.
 - **Health** (`/health`): checks computed from the index, each with a link to the matching view:
   - the age of the last run;
-  - months that lost rows (a month's file is gone, or was replaced by a smaller one), as the runs of the last 30 days found them;
+  - months whose file was not the one that the run before left, as the runs of the last 30 days found them: a warning while rows are missing, a note when another program wrote it;
   - transcripts outside every home;
   - subagents without a main session;
   - undated sessions;

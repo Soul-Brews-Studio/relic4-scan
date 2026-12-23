@@ -77,9 +77,7 @@ pub fn save(out: &Path, mut c: Config) -> Result<Config, String> {
         return Err("auto check is off, 15, 30 or 60 minutes".into());
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let tmp = out.join("_config.json.part");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&c).unwrap()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, out.join("_config.json")).map_err(|e| e.to_string())?;
+    crate::vault::write_atomic(&out.join("_config.json"), &serde_json::to_vec_pretty(&c).unwrap()).map_err(|e| e.to_string())?;
     Ok(c)
 }
 

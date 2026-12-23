@@ -202,7 +202,7 @@ fn contract(agent: &'static str) {
     c.check("rows", c.diff(&c.rows(), &want, &row), &gaps("rows"));
     let bad = c.want["bad_lines"].as_u64().unwrap();
     assert_eq!(r.bad_lines, bad, "{agent}: the broken lines are counted, a cut last line is not");
-    let log = relic_scan::scanlog::read(&c.dir.join("out"));
+    let log = relic_scan::scanlog::read(&c.dir.join("out")).unwrap();
     assert_eq!(log.last().unwrap()["bad_lines"], json!(bad), "{agent}: the count is in the run's line of _scans.jsonl");
     // a record type the parser does not know (src/drift.rs): none, unless expected.json names it
     let unknown = c.want.get("unknown_types").cloned().unwrap_or(json!({}));

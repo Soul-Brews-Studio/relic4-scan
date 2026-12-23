@@ -20,6 +20,25 @@
 //!   relic-scan carry OLD --out DIR [--dry-run]
 //!       the rows only the older index OLD still has, because their files are gone -> DIR (after a fresh `run`)
 
+/// What is said on stderr can have no reader left (`relic-scan run 2>&1 | head`). std's macro panics then, and ended a run in its
+/// middle. (Under test it is std's: the harness keeps what a test says.)
+#[cfg(not(test))]
+#[macro_export]
+macro_rules! eprintln {
+    ($($x:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($x)*);
+    }};
+}
+#[cfg(not(test))]
+#[macro_export]
+macro_rules! eprint {
+    ($($x:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::write!(::std::io::stderr(), $($x)*);
+    }};
+}
+
 pub mod carry;
 pub mod config;
 pub mod dirlist;
@@ -212,6 +231,20 @@ pub fn out_dir(out: &str, kind: &[String]) -> String {
     expand(&format!("{DEFAULT_OUT}/{}", k.join("+")))
 }
 
+/// Add whole lines to a file that only grows. A last line that a crash or a full disk has torn gets its end first: the next one
+/// would be lost with it.
+pub(crate) fn append_to(p: &std::path::Path, lines: &[u8]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
+    let mut last = *b"\n";
+    if f.seek(SeekFrom::End(0))? > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+    }
+    let end: &[u8] = if last == *b"\n" { b"" } else { b"\n" };
+    f.write_all(&[end, lines].concat())
+}
+
 /// One writer per output directory: a second `run` (cron, another shell) on the same OUT would delete this one's
 /// raw parts and race it on _state.tsv. The lock is released when the returned file is dropped (or the process ends).
 pub fn lock_out(outp: &std::path::Path) -> std::fs::File {
@@ -245,6 +278,10 @@ pub fn try_lock_out(outp: &std::path::Path) -> Result<std::fs::File, String> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(outp.join(".lock"))
         .map_err(|e| format!("cannot open {}/.lock: {e}", outp.display()))?;
     f.try_lock().map_err(|_| format!("another relic-scan is writing {} (wait for it, or use another --out)", outp.display()))?;
+    // the months that a run was writing when it was killed. Nobody else is at work here
+    for e in std::fs::read_dir(outp).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".parquet.part")) {
+        let _ = std::fs::remove_file(e.path());
+    }
     Ok(f)
 }
 

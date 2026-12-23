@@ -381,8 +381,8 @@ pub(super) fn agg_from(c: &[&str]) -> Agg {
 const CACHE_V: &str = "#9";
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
-    let tmp = p.with_extension("tsv.part");
-    let mut w = std::io::BufWriter::new(fs::File::create(&tmp).unwrap());
+    let tmp = crate::parse::Scratch(p.with_extension("tsv.part"));
+    let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap());
     let mut n = 0;
     let mut put = |l: std::fmt::Arguments| {
         n += 1;
@@ -414,7 +414,13 @@ pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     writeln!(w, "END\t{n}").unwrap();
     w.flush().unwrap();
     drop(w);
-    fs::rename(tmp, p).unwrap();
+    fs::rename(&tmp.0, p).unwrap();
+}
+
+/// Is this the cache of a file with this stamp?
+pub(super) fn is_of(cache: &Path, stamp: &str) -> bool {
+    let mut first = String::new();
+    fs::File::open(cache).is_ok_and(|f| BufReader::new(f).read_line(&mut first).is_ok()) && first.starts_with(&format!("{CACHE_V}\t{stamp}\t"))
 }
 
 /// The cached aggregates; None when the cache was made from another version of the month file, or is not whole.

@@ -68,7 +68,11 @@ fn msg_key_keeps_null_apart_from_empty() {
 fn months_and_cache_round_trip() {
     assert_eq!(month_of("2026-07.parquet"), Some("2026-07"));
     assert_eq!(month_of("undated.parquet"), Some("undated"));
-    assert_eq!(month_of(".parquet"), None);
+    assert_eq!(month_of("58700-03.parquet"), Some("58700-03"), "a time in another unit");
+    for kept in [".parquet", "2026-08.bad.parquet", "2026-08 copy.parquet", "2026-07 2.parquet", "2026-07 (1).parquet", "._2026-07.parquet",
+                 "2026-07.sync-conflict-20261201.parquet", "2026-07-01.parquet"] {
+        assert_eq!(month_of(kept), None, "{kept} is no month of the index");
+    }
     assert_eq!(month_of("_state.tsv"), None);
     let a = Agg { n_rows: 5, text_rows: 2, text_msgs: 1, by: [1, 1, 0, 2, 1, 1], first_ts: Some(String::new()), last_ts: None, sid: String::new() };
     let line = format!("F\tp\t{}", agg_tsv(&a));

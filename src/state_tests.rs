@@ -389,7 +389,7 @@ fn a_line_end_that_comes_later_is_not_a_line() {
     let fresh = h.index("fresh", "t@x", &[], &[]);
     let told = |out: &Path| (table(&out.join("meta/files.parquet"), &["lines", "n_rows"]), table(&out.join("2026-12.parquet"), &["text", "sources"]));
     assert_eq!(told(&out), told(&fresh));
-    assert_eq!(crate::scanlog::read(&out)[1]["bad_lines"], 0);
+    assert_eq!(crate::scanlog::read(&out).unwrap()[1]["bad_lines"], 0);
 
     // half a line that is taken back: the file is as long as it is
     let size = |out: &Path| table(&out.join("meta/files.parquet"), &["size"])[0].parse::<usize>().unwrap();

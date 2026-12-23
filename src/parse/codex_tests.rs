@@ -1,4 +1,4 @@
-use super::tests::{month_rows, tmp};
+use super::tests::{merge_month, month_rows, tmp};
 use super::*;
 
 fn line(typ: &str, at: usize, payload: &str) -> String {
