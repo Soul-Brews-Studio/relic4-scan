@@ -20,7 +20,7 @@ pub struct Lost {
     pub more: bool,
 }
 
-/// OUT/_lost.json: `lost` once more. A version before 26.12.24 that writes the list leaves out what it does not know, and this file alone.
+/// OUT/_lost.json: `lost` once more. An older version that writes the list leaves out what it does not know, and this file alone.
 pub(super) fn copy_of(out: &Path) -> PathBuf {
     out.join("_lost.json")
 }
@@ -46,11 +46,15 @@ fn count_in(lost: &mut All, found: &[Changed], was: &dyn Fn(&Changed) -> (u64, S
         let l = lost.entry(c.month.clone()).or_insert_with(|| Lost { keys: if by_run { String::new() } else { keys }, ..Default::default() });
         l.more |= by_run;
         l.at = chrono::Utc::now().timestamp();
+        let back = !l.keys.is_empty() && is(&c.month) == l.keys;
         l.rows = match (l.rows + c.had).checked_sub(c.now) {
-            _ if !l.more && !l.keys.is_empty() && is(&c.month) == l.keys => 0,
+            _ if back && !l.more => 0,
             Some(n) if n > 0 || l.more || l.keys.is_empty() => n,
             _ => l.rows, // another file: that it has as many rows does not say that it has these
         };
+        if back {
+            l.keys.clear(); // what is still missing is not of the file that is there
+        }
     }
     lost.retain(|_, l| l.rows > 0);
 }

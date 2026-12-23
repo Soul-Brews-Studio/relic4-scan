@@ -152,6 +152,18 @@ fn an_index_that_reads_everything_again_misses_only_what_does_not_come_back() {
     merge(&out, &[&a]);
     placed(&out, "test", true, &|| Ok(())).unwrap();
     assert_eq!((rows_now(&f), lacks(&out)), (had, vec![]));
+    // another file was there in the meantime, and went away as well: nobody misses its rows when the right ones are back
+    assert_eq!((without(None), lacks(&out)), ((true, 1), vec![had]));
+    fs::write(d.join("c.jsonl"), lines(4, 9)).unwrap();
+    merge(&d.join("other"), &[&d.join("c.jsonl")]);
+    put(&fs::read(d.join("other/2026-07.parquet")).unwrap(), &f);
+    let more = rows_now(&f);
+    begin(&out);
+    assert!(more > had && lacks(&out) == [had]);
+    assert_eq!((without(None), lacks(&out)), ((true, 1), vec![had + more]));
+    merge(&out, &[&a, &b]);
+    placed(&out, "test", true, &|| Ok(())).unwrap();
+    assert_eq!((rows_now(&f), lacks(&out)), (had, vec![]));
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -169,6 +181,12 @@ fn another_file_with_as_many_rows_brings_none_back() {
     let (good, had, other) = (fs::read(&f).unwrap(), rows_now(&f), fs::read(d.join("other/2026-07.parquet")).unwrap());
     fs::remove_file(&f).unwrap();
     begin(&out);
+    // one with as many rows, and then one with more
+    let c = d.join("c.jsonl");
+    fs::write(&c, lines(4, 3)).unwrap();
+    merge(&d.join("as-many"), &[&c]);
+    put(&fs::read(d.join("as-many/2026-07.parquet")).unwrap(), &f);
+    assert_eq!((rows_now(&f), lacks(&out), begin(&out)[0].lost(), lacks(&out)), (had, vec![had], false, vec![had]));
     put(&other, &f);
     assert!(rows_now(&f) > had && lacks(&out) == [had], "before the next run");
     assert!(!begin(&out)[0].lost() && lacks(&out) == [had]);
@@ -184,6 +202,11 @@ fn another_file_with_as_many_rows_brings_none_back() {
     put(&good, &f);
     placed(&out, "test", false, &|| Ok(())).unwrap();
     assert_eq!(lacks(&out), [new]);
+    // an older version writes the list and leaves this out: the file that is there is the one that was, and still not all of it
+    let mut l = load(&out).unwrap();
+    l.months.iter_mut().for_each(|e| e.lacks = None);
+    fs::write(path(&out), serde_json::to_vec(&File { lost: None, ..l }).unwrap()).unwrap();
+    assert_eq!(lacks(&out), [new]);
     accept(&out, "2026-07").unwrap();
     settled(&out);
     // without a word of a run: another file under the hands of the next one
@@ -197,6 +220,12 @@ fn another_file_with_as_many_rows_brings_none_back() {
         assert!(take(&out, "test", &found, None, &|| Ok(())).unwrap_err().contains("while this run was at work: run again"));
         assert_eq!(fs::read(path(&out)).unwrap(), list);
     }
+    // and one that this run found missing is there again
+    let found = check(&out, true).unwrap();
+    put(&other, &f);
+    assert!(found[0].gone && take(&out, "test", &found, None, &|| Ok(())).unwrap_err().contains("run again"));
+    assert_eq!(fs::read(path(&out)).unwrap(), list);
+    fs::remove_file(&f).unwrap();
     assert!(begin(&out)[0].gone && lacks(&out) == [had]);
     // meta/ is taken away, to have the tables made anew
     fs::remove_dir_all(out.join("meta")).unwrap();

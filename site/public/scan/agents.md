@@ -214,7 +214,7 @@ Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-
 A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`. Nor is a
 month that lacks rows here that it had, unless the copy there lacks the same ones (`lacks` in its entry of `meta/months.json` there):
 how many rows the two have says nothing, as others can have come in since. Its line says `changed`, the exit code is 1, and a line at the
-end says why. The copy there is then the one to put back; `no copy` says that the store does not have the month either.
+end says why. The copy there is then the one to `carry` from a folder of its own (see above); `no copy` says that the store does not have the month either.
 It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another
 copy of a transcript, or a newer version packs the rows otherwise. Plain http is allowed only to this machine or the tailnet
 (`*.ts.net`, `100.64/10`), else `--insecure-http`. Nothing is listed or deleted in the store. Give each machine a prefix of its own: two exports to one

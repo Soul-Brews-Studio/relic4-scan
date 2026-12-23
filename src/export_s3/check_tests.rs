@@ -237,6 +237,7 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     let mut seals: serde_json::Value = serde_json::from_slice(&whole).unwrap();
     let july = seals["months"].as_array().unwrap().iter().position(|m| m["month"] == "2026-07").unwrap();
     seals["months"][july]["lacks"] = serde_json::json!({"rows": 7, "at": 1});
+    seals["lost"] = serde_json::json!({"2026-07": {"rows": 7, "at": 1}, "2026-06": {"rows": 2, "at": 1}});
     fs::write(&list, seals.to_string()).unwrap();
     let first = s.says();
     for how in ["", "overwrite", "verify"] {
@@ -247,7 +248,8 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     // without a copy there it is the best there is. That copy lacks the same rows, so the next one can replace it
     s.put("2026-07.parquet", None);
     assert_eq!(go(&s, "").0[0], "upload p/2026-07.parquet");
-    assert_eq!(s.json("meta/months.json")["months"][1]["lacks"]["rows"], 7, "the list there says it");
+    let there = s.json("meta/months.json");
+    assert!(there["months"][1]["lacks"]["rows"] == 7 && there["lost"].is_null(), "it is said of the copy there, and nothing of what only this folder lacks: {there}");
     let good = s.store.lock().unwrap().get(&at("2026-07.parquet")).unwrap().1.clone();
     s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
     assert_eq!((go(&s, "").0[0].as_str(), go(&s, "overwrite").0[0].as_str()), ("no hash p/2026-07.parquet", "upload p/2026-07.parquet"));
