@@ -595,9 +595,17 @@ fn big_rows_are_written_out_before_there_are_many() {
         });
         assert!(a == b, "{m}");
     }
-    // what a merge is expected to need: the text, 700 bytes a row, a quarter of a row group and 32 MB
+    // what a merge is expected to need: the text, 700 bytes a row, a quarter of a row group and 32 MB; and of the rows that
+    // are there, the files they stand in
     let out = d.join("out-big");
+    let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(fs::File::open(out.join("2026-07.parquet")).unwrap()).unwrap();
+    let sources: usize = b.build().unwrap().map(|b| {
+        let b = b.unwrap();
+        let l = b.column_by_name("sources").unwrap().as_any().downcast_ref::<arrow::array::ListArray>().unwrap().values().clone();
+        l.as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::len).sum::<usize>()
+    }).sum();
+    assert!(sources > 50, "{sources}");
     assert_eq!(merge::need("2026-09", &out, 10, 4_000_000), 4_000_000 + 7_000 + 1_000_000 + (32 << 20));
-    assert_eq!(merge::need("2026-07", &out, 10, 4_000_000), 6_500_000 + 60 * 700 + 6_500_000 / 4 + (32 << 20), "with the rows that are there");
+    assert_eq!(merge::need("2026-07", &out, 10, 4_000_000), 6_500_000 + sources as u64 + 60 * 700 + 6_500_000 / 4 + (32 << 20), "with the rows that are there");
     let _ = fs::remove_dir_all(&d);
 }

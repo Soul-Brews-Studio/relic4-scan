@@ -163,3 +163,39 @@ fn a_response_on_two_days_keeps_its_tokens_once() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+/// A line without a time takes the time of the line before it. A copy of it that wins (its path is lower) can stand on an
+/// earlier day, before the row that has the tokens of their response: they move to it, and so that row's day is decoded too.
+#[test]
+fn a_row_that_moves_before_its_response_takes_the_tokens() {
+    let d = tmp("partial-moves");
+    let at = |ts: &str, typ: &str, payload: &str| format!(r#"{{"timestamp":"2026-07-{ts}Z","type":"{typ}","payload":{payload}}}"#) + "\n";
+    let meta = |ts: &str| at(ts, "session_meta", r#"{"id":"x1","cwd":"/w"}"#) + &at(ts, "turn_context", r#"{"model":"g1"}"#);
+    let say = |t: &str| format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{t}"}}]}}"#);
+    let two = format!(r#"{{"type":"response_item","payload":{}}}"#, say("two")) + "\n";
+    let used = r#"{"type":"token_count","info":{"total_token_usage":{"output_tokens":9},"last_token_usage":{"input_tokens":5,"output_tokens":9}}}"#;
+    let whole_file = meta("02T01:00:00.000") + &at("03T01:00:00.000", "response_item", &say("one"))
+        + &at("04T01:00:00.000", "event_msg", r#"{"type":"agent_message","message":"one"}"#) + &two + &at("04T01:00:01.000", "event_msg", used);
+    let files = [("sessions/2026/07/rollout-b.jsonl", whole_file), ("archived_sessions/rollout-a.jsonl", meta("02T02:00:00.000") + &two)];
+    let (whole, part) = (d.join("whole"), d.join("part"));
+    for (step, (file, text)) in files.iter().enumerate() {
+        let p = d.join(".codex").join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, text).unwrap();
+        let parts = d.join(format!("parts-{step}"));
+        run(vec![Job { path: p.to_str().unwrap().into(), size: text.len() as u64, verdict: String::new(), ctx: Ctx::default() }], &parts, "t@x", 2, false, true, None);
+        merge_month_in_groups(&parts.join("_parts"), "2026-07", &whole, "t@x", usize::MAX, true);
+        match merge_month_partial(&parts.join("_parts"), "2026-07", &part, "t@x", usize::MAX) {
+            None => {
+                assert_eq!(step, 0);
+                merge_month_in_groups(&parts.join("_parts"), "2026-07", &part, "t@x", usize::MAX, true);
+            }
+            Some(p) => assert_eq!((p.copied, p.groups, p.passes), (0, 2, 2)),
+        }
+    }
+    let rows = month_rows(&whole.join("2026-07.parquet"));
+    let has = |t: &str| !rows.iter().find(|r| r.contains(&format!("|{t}|"))).unwrap().split('|').nth(20).unwrap().is_empty();
+    assert_eq!((rows.len(), has("two"), has("one")), (2, true, false), "{rows:#?}");
+    assert_eq!(month_rows(&part.join("2026-07.parquet")), rows);
+    let _ = fs::remove_dir_all(&d);
+}

@@ -44,17 +44,25 @@ fn partial_merge() -> bool {
 const READ_ROWS: usize = 256;
 
 /// About what the merge of a month holds at once: the text of its rows (`text` bytes in the `rows` new ones, and what the
-/// month file has), 700 bytes beside it for each row, and the row group being written, packed.
+/// month file has), 700 bytes beside it for each row, the row group being written, packed, and the files the rows of the
+/// month file stand in: a line in many dated copies of a home names each of them.
 pub(super) fn need(month: &str, out: &Path, mut rows: u64, mut text: u64) -> u64 {
+    let mut sources = 0;
     let file = fs::File::open(out.join(format!("{month}.parquet"))).ok();
     if let Some(old) = file.and_then(|f| parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(&f).ok()) {
         for g in old.row_groups() {
             rows += g.num_rows() as u64;
-            text += g.columns().iter().filter(|c| ["text", "body"].contains(&c.column_path().string().as_str()))
-                .map(|c| c.unencoded_byte_array_data_bytes().unwrap_or(c.uncompressed_size()) as u64).sum::<u64>();
+            for c in g.columns() {
+                let bytes = c.unencoded_byte_array_data_bytes().unwrap_or(c.uncompressed_size()) as u64;
+                match c.column_path().parts()[0].as_str() {
+                    "text" | "body" => text += bytes,
+                    "sources" => sources += bytes,
+                    _ => {}
+                }
+            }
         }
     }
-    text + rows * 700 + text.min(group_bytes() as u64) / 4 + (32 << 20)
+    text + sources + rows * 700 + text.min(group_bytes() as u64) / 4 + (32 << 20)
 }
 
 /// Split 0..n into ranges of at most `max_rows` rows and at most `max_bytes` bytes (by `size(i)`); a single row larger
@@ -560,8 +568,9 @@ fn scan_groups(file: &fs::File, hs: &std::collections::HashSet<i64>, ids: &std::
 ///   (a) a new row is of that day: rows that say the same (content_key, which holds `ts`) are of one day;
 ///   (b) it holds the hash of a new row: the same line read again, whatever time it has now;
 ///   (c) it holds the response id of a new row: the response's tokens stand on the first of its rows;
-///   (d) it holds a response id that a row of a decoded day lost in the fold (the row took another copy's id, or went
-///       into another row): the tokens of that response may have to move to a row there.
+///   (d) it holds a response id that a row of a decoded day lost in the fold (the row took another copy's id, went into
+///       another row, or stands on another day, the one a new copy of its line says): the tokens of that response may have
+///       to move from a row there, or to it.
 /// None: the month cannot be merged this way (no file yet, an older schema, not written in day groups); the caller
 /// merges it whole, and nothing was written.
 pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, agent: &str, group: usize) -> Option<Partial> {
@@ -597,14 +606,15 @@ pub(super) fn merge_month_partial(parts_dir: &Path, month: &str, out: &Path, age
                 rows.add(&b.ok()?, agent);
             }
         }
-        let had: Vec<Option<String>> = rows.cands.iter().map(|c| c.msg_id.clone()).collect();
+        let had: Vec<(Option<String>, Option<Word>)> = rows.cands.iter().map(|c| (c.msg_id.clone(), day_of(c).map(|d| rows.srcs.words.of(d)))).collect();
         read_parts(parts_dir, month, |b| rows.add(b, agent));
         let f = rows.fold();
         // (d): the ids the old rows no longer carry
         let mut stays = vec![false; had.len()];
         f.order.iter().filter(|&&i| i < had.len()).for_each(|&i| stays[i] = true);
         let lost: HashSet<String> = had.into_iter().enumerate()
-            .filter(|(i, id)| !stays[*i] || rows.cands[*i].msg_id != *id).filter_map(|x| x.1).filter(|id| !asked.contains(id)).collect();
+            .filter(|(i, (id, day))| !stays[*i] || rows.cands[*i].msg_id != *id || day_of(&rows.cands[*i]) != day.as_deref())
+            .filter_map(|x| x.1.0).filter(|id| !asked.contains(id)).collect();
         if lost.is_empty() {
             break (rows, f);
         }

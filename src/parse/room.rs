@@ -51,22 +51,31 @@ impl Drop for Leaves<'_> {
 }
 
 /// What the merges of a run may hold together: a quarter of the machine's memory, at most 8 GB. More saves little time, and
-/// only when many months are new at once. RELIC_SCAN_MEM changes it: "16G", "500M".
+/// only when many months are new at once. RELIC_SCAN_MEM changes it: "16G", "500M", "1.5 GB".
 pub(super) fn budget() -> u64 {
-    std::env::var("RELIC_SCAN_MEM").ok().and_then(|v| bytes_of(&v)).unwrap_or_else(|| {
-        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-        (pages.max(0) as u64 * size.max(0) as u64 / 4).clamp(1 << 30, 8 << 30)
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let quarter = (pages.max(0) as u64 * size.max(0) as u64 / 4).clamp(1 << 30, 8 << 30);
+    let Some(asked) = std::env::var_os("RELIC_SCAN_MEM").filter(|v| !v.is_empty()) else { return quarter };
+    asked.to_str().and_then(bytes_of).unwrap_or_else(|| {
+        eprintln!("merge: RELIC_SCAN_MEM={} is no size like 8G or 500M: the merges may use {:.1} GB", asked.to_string_lossy(), quarter as f64 / 1e9);
+        quarter
     })
 }
 
+/// "8G", "8GB", "8 GiB", "1.5g", "500M", or a number of bytes.
 fn bytes_of(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let (n, unit) = match v.as_bytes().last()? {
-        b'G' | b'g' => (&v[..v.len() - 1], 1 << 30),
-        b'M' | b'm' => (&v[..v.len() - 1], 1 << 20),
-        _ => (v, 1),
+    let v = v.trim().to_ascii_uppercase();
+    let at = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    let unit = match v[at..].trim() {
+        "" | "B" => 1u64,
+        "K" | "KB" | "KIB" => 1 << 10,
+        "M" | "MB" | "MIB" => 1 << 20,
+        "G" | "GB" | "GIB" => 1 << 30,
+        "T" | "TB" | "TIB" => 1 << 40,
+        _ => return None,
     };
-    n.trim().parse::<u64>().ok()?.checked_mul(unit).filter(|&b| b > 0)
+    let bytes = v[..at].parse::<f64>().ok()? * unit as f64;
+    (bytes >= 1.0).then_some(bytes as u64)
 }
 
 #[cfg(test)]
@@ -118,7 +127,8 @@ mod tests {
 
     #[test]
     fn a_budget_is_a_number_with_a_unit() {
-        for (v, want) in [("8G", Some(8 << 30)), (" 500m ", Some(500 << 20)), ("1024", Some(1024)), ("0", None), ("", None), ("G", None), ("viel", None), ("ๆ", None)] {
+        for (v, want) in [("8G", Some(8 << 30)), (" 500m ", Some(500 << 20)), ("1024", Some(1024)), ("8GB", Some(8 << 30)), ("8 GiB", Some(8 << 30)), ("1.5G", Some(3 << 29)),
+                          ("99999999T", Some(u64::MAX)), ("0", None), ("", None), ("G", None), (".", None), ("8X", None), ("-8G", None), ("1.2.3G", None), ("viel", None), ("ๆ", None)] {
             assert_eq!(bytes_of(v), want, "{v}");
         }
         assert!(budget() > 0);
