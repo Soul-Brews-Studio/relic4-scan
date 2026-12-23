@@ -31,9 +31,18 @@ pub(super) struct Agg {
     pub(super) by: [i64; 6],
     pub(super) first_ts: Option<String>,
     pub(super) last_ts: Option<String>,
+    /// of a file: the session id its rows carry
+    pub(super) sid: String,
 }
 
 impl Agg {
+    /// All rows of a file carry one id, but a fork may begin with rows of the session it came from: the id in its name wins.
+    pub(super) fn says(&mut self, sid: &str, path: &str) {
+        let named = |s: &str| base_of(path).contains(s);
+        if self.sid != sid && !sid.is_empty() && (self.sid.is_empty() || named(sid) && !named(&self.sid)) {
+            self.sid = sid.to_string();
+        }
+    }
     pub(super) fn ts(&mut self, ts: Option<&str>) {
         let Some(t) = ts else { return };
         if self.first_ts.as_deref().is_none_or(|f| t < f) {
@@ -180,7 +189,7 @@ impl Usages {
 pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
     let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap()).unwrap();
     // model and the token columns came later: a month written before them has none
-    let want = ["s", "role", "kind", "err", "ts", "ts_th", "text", "sources", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
+    let want = ["s", "sid", "role", "kind", "err", "ts", "ts_th", "text", "sources", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
     let idx: Vec<usize> = want.iter().filter_map(|n| b.schema().index_of(n).ok()).collect();
     let mask = ProjectionMask::roots(b.parquet_schema(), idx);
     let rd = b.with_projection(mask).with_batch_size(16_384).build().unwrap();
@@ -192,7 +201,7 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
     for batch in rd {
         let batch = batch.unwrap();
         let (s, role, ts, text) = (str_col(&batch, "s"), str_col(&batch, "role"), str_col(&batch, "ts"), str_col(&batch, "text"));
-        let kind = str_col(&batch, "kind");
+        let (sid, kind) = (str_col(&batch, "sid"), str_col(&batch, "kind"));
         let ts_th = str_col(&batch, "ts_th");
         let err = batch.column_by_name("err").unwrap().as_any().downcast_ref::<arrow::array::BooleanArray>().unwrap();
         let model = batch.column_by_name("model").map(|a| a.as_any().downcast_ref::<StringArray>().unwrap());
@@ -217,9 +226,10 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                     *a += b;
                 }
                 fa.ts(t);
+                fa.says(opt(sid, i).unwrap_or(""), p);
                 let k = class.entry(p.to_string()).or_insert_with(|| {
                     let tier = tier_of(p);
-                    (tier != "other").then(|| (base_of(p).to_string(), tier.to_string()))
+                    (tier != "other").then(|| (name_of(p).to_string(), tier.to_string()))
                 });
                 if let Some(k) = k
                     && !touched.contains(k) {
@@ -284,19 +294,20 @@ pub(super) fn agg_tsv(a: &Agg) -> String {
 pub(super) fn agg_from(c: &[&str]) -> Agg {
     let n = |i: usize| c[i].parse::<i64>().unwrap_or(0);
     let t = |i: usize| Some(c[i].to_string()).filter(|s| s != "\\N");
-    Agg { n_rows: n(0), text_rows: n(1), text_msgs: n(2), by: std::array::from_fn(|j| n(3 + j)), first_ts: t(9), last_ts: t(10) }
+    Agg { n_rows: n(0), text_rows: n(1), text_msgs: n(2), by: std::array::from_fn(|j| n(3 + j)), first_ts: t(9), last_ts: t(10), sid: String::new() }
 }
 
 /// The cache format and the rules it was counted with: bump it when a path rule changes what a session is (#4: omp
-/// subagents are sessions; #6: E lines), so every month is counted again once.
-const CACHE_V: &str = "#6";
+/// subagents are sessions; #6: E lines; #7: a file's session id, and one session of a rollout and its archive), so every month
+/// is counted again once.
+const CACHE_V: &str = "#7";
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     let tmp = p.with_extension("tsv.part");
     let mut w = std::io::BufWriter::new(fs::File::create(&tmp).unwrap());
     writeln!(w, "{CACHE_V}\t{stamp}\t{agent}").unwrap();
     for (f, a) in &m.files {
-        writeln!(w, "F\t{f}\t{}", agg_tsv(a)).unwrap();
+        writeln!(w, "F\t{f}\t{}\t{}", agg_tsv(a), serde_json::json!(a.sid)).unwrap(); // JSON: an id is text from a transcript
     }
     for ((base, tier), a) in &m.sessions {
         writeln!(w, "S\t{base}\t{tier}\t{}", agg_tsv(a)).unwrap();
@@ -307,7 +318,7 @@ pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     }
     for ((base, tier), es) in &m.edges {
         for (id, e) in es {
-            let j = serde_json::json!([id, e.tok, e.model]); // JSON: an id is text from a transcript
+            let j = serde_json::json!([id, e.tok, e.model]);
             writeln!(w, "E\t{base}\t{tier}\t{j}").unwrap();
         }
     }
@@ -326,8 +337,8 @@ pub(super) fn load_cache(p: &Path, stamp: &str, agent: &str) -> Option<MonthAgg>
     for l in lines {
         let c: Vec<&str> = l.split('\t').collect();
         match c[0] {
-            "F" if c.len() == 13 => {
-                m.files.insert(c[1].to_string(), agg_from(&c[2..]));
+            "F" if c.len() == 14 => {
+                m.files.insert(c[1].to_string(), Agg { sid: serde_json::from_str(c[13]).ok()?, ..agg_from(&c[2..]) });
             }
             "S" if c.len() == 14 => {
                 m.sessions.insert((c[1].to_string(), c[2].to_string()), agg_from(&c[3..]));

@@ -176,12 +176,12 @@ function detail(k) {
       <span>last</span><span>${bkk(S.t1[k])}</span>
       <span>rows</span><span>${fmt(S.rows[k])} (text ${fmt(S.text[k])} · msgs ${fmt(S.msgs[k])})</span>
       ${TYPES.map(([key, label, color]) => `<span style="color:${color}">${label}</span><span>${fmt(S[key][k])}</span>`).join("")}
-      <span>copies</span><span>${S.copies[k]} · ${(S.bytes[k] / 1e6).toFixed(1)} MB largest</span>
+      <span>copies</span><span>${S.copies[k] ? `${S.copies[k]} · ${(S.bytes[k] / 1e6).toFixed(1)} MB largest` : "none: the file was deleted, its rows are kept"}</span>
       <span>homes</span><span>${homes || "—"}</span>
       ${root !== k ? `<span>parent</span><span class="row" data-k="${root}"><code>${esc(S.sid[root])}</code></span>` : ""}
     </div>
     <button class="btn" data-copy="${esc(sid)}">copy sid</button>
-    ${S.tier[k] === 0 ? `<button class="btn" data-copy="claude --resume ${esc(sid)}">copy resume</button>` : ""}
+    ${S.tier[k] === 0 && S.copies[k] ? `<button class="btn" data-copy="claude --resume ${esc(sid)}">copy resume</button>` : ""}
     <button class="btn" id="back">back</button>
     <h2>${root === k ? "satellites" : "siblings"} · ${ks.length}</h2>
     ${ks.slice(0, 300).map(c => `<div class="row" data-k="${c}"><span style="color:${COLOR[S.tier[c]]}">${esc(S.sid[c].slice(0, 22))}</span><span class="n">${fmt(S.rows[c])}</span></div>`).join("")}`;

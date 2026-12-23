@@ -27,7 +27,7 @@ addEventListener("mousemove", e => {
   if (k < 0) { tip.style.display = "none"; return; }
   tip.style.display = "block"; tip.style.left = e.clientX + 14 + "px"; tip.style.top = e.clientY + 12 + "px";
   tip.innerHTML = `<span style="color:${COLOR[S.tier[k]]}">${TIER[S.tier[k]]}</span> · ${esc(cat(k))}<br>
-    <code>${esc(S.sid[k])}</code><br>${bkk(S.t0[k])} · ${fmt(S.rows[k])} rows · ${S.copies[k]} cop${S.copies[k] === 1 ? "y" : "ies"}`;
+    <code>${esc(S.sid[k])}</code><br>${bkk(S.t0[k])} · ${fmt(S.rows[k])} rows · ${S.copies[k] ? `${S.copies[k]} cop${S.copies[k] === 1 ? "y" : "ies"}` : "file deleted"}`;
 });
 cv.addEventListener("wheel", e => {
   e.preventDefault();

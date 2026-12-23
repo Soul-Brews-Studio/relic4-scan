@@ -1,7 +1,8 @@
 // ---------- contents: every row as a sunburst over three small groupings, never repos or sessions ----------
 // rings: what the row is (7 kinds) · what kind of .jsonl holds it (main session, subagent, workflow agent) · where that
 // file lives (own home, mirror, archive, rescue, copy). Tool errors are a subset of tool results, so "tool results" is
-// the results without an error. A session copied into several homes counts once, under its first home.
+// the results without an error. A session copied into several homes counts once, under its first home; one whose file is
+// gone has no home, only its rows.
 const KINDS = [["user", "user text"], ["asst", "AI text"], ["think", "thinking"], ["calls", "tool calls"], ["ok", "tool results"],
                ["errors", "tool errors"], ["other", "other rows"]];
 const kcolor = key => key === "ok" ? TYPES[4][2] : key === "other" ? (LIGHT ? "#9aa3b5" : "#6f7a96") : TYPES.find(t => t[0] === key)[2];
@@ -15,7 +16,8 @@ function sunAgg() {
   if (SUN_AGG) return SUN_AGG;
   const m = new Map();
   for (let k = 0; k < N; k++) {
-    const h = D.homes[S.homes[k][0]] || {}, place = PLACE[h.origin] || h.origin || "other places", agent = h.agent || "other";
+    const h = D.homes[S.homes[k][0]] || {}, place = !S.copies[k] ? "deleted" : PLACE[h.origin] || h.origin || "other places",
+      agent = h.agent || D.engines[S.engine[k]] || "other";
     const month = S.t0[k] == null ? "undated" : bkk(S.t0[k]).slice(0, 7);
     for (const [key] of KINDS) {
       const v = kval(key, k);

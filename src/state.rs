@@ -3,9 +3,10 @@
 //!   new        not in the state                       -> parse from 0
 //!   grown      same inode, size > offset, same prefix -> parse from offset with the saved ctx
 //!   rewritten  other inode, size < offset, or the   (st_dev is not compared: it moves across macOS reboots, #93)
-//!              first bytes changed                    -> parse from 0 again (old rows stay: truth is append-only)
+//!              first bytes changed                    -> parse from 0 again (old rows stay: truth is append-only; the
+//!                                                        old state goes to _gone.tsv)
 //!   unchanged  size == offset                         -> nothing read
-//!   gone       in the state, not on disk              -> dropped from the state (its rows stay)
+//!   gone       in the state, not on disk              -> moved to _gone.tsv (its rows and its session stay, #146)
 //! The prefix check reads at most 4 KB, and only for files whose size changed.
 
 use std::collections::HashMap;
@@ -37,8 +38,18 @@ pub fn prefix_hash(path: &str, len: u64) -> Option<i64> {
 }
 
 pub fn load(out: &Path) -> HashMap<String, FileState> {
+    read(&out.join("_state.tsv"))
+}
+
+/// out/_gone.tsv, in the same columns: the last state of every file that some run found deleted or rewritten. What it said
+/// about its session (folder, title, branch, version) is in no row of the months, so it is kept here. A path can be in both.
+pub fn load_gone(out: &Path) -> HashMap<String, FileState> {
+    read(&out.join("_gone.tsv"))
+}
+
+fn read(p: &Path) -> HashMap<String, FileState> {
     let mut m = HashMap::new();
-    let Ok(f) = fs::File::open(out.join("_state.tsv")) else { return m };
+    let Ok(f) = fs::File::open(p) else { return m };
     for line in BufReader::new(f).lines().skip(1).map_while(Result::ok) {
         let c: Vec<&str> = line.split('\t').collect();
         if c.len() < 10 {
@@ -64,8 +75,22 @@ pub fn load(out: &Path) -> HashMap<String, FileState> {
     m
 }
 
+/// The state is written LAST: a crash re-reads, h folds it.
 pub fn save(out: &Path, m: &HashMap<String, FileState>) {
-    let tmp = out.join("_state.tsv.part");
+    write(out, "_state.tsv", m);
+}
+
+/// These files are gone, or their content is. A copy the ledger recognised is not kept: its rows are those of the file it copies.
+pub fn keep_gone(out: &Path, left: HashMap<String, FileState>) {
+    let mut gone = load_gone(out);
+    let n = left.into_iter().filter(|(_, s)| s.copy_of.is_none()).map(|(p, s)| gone.insert(p, s)).count();
+    if n > 0 {
+        write(out, "_gone.tsv", &gone);
+    }
+}
+
+fn write(out: &Path, name: &str, m: &HashMap<String, FileState>) {
+    let tmp = out.join(format!("{name}.part"));
     let mut w = std::io::BufWriter::new(fs::File::create(&tmp).unwrap());
     writeln!(w, "path\tdev\tino\tsize\toffset\tlines\tsession\tlast_ms\tprefix_len\tprefix_hash\tfirst\tchain\tcopy_of\tmodel\tcwd\ttitle\tbranch\tversion\tvia\tchat\tfrom_user").unwrap();
     let mut keys: Vec<&String> = m.keys().collect();
@@ -80,7 +105,7 @@ pub fn save(out: &Path, m: &HashMap<String, FileState>) {
     }
     // on disk before the rename, so a power cut can never leave a state that points past what was written
     w.into_inner().unwrap().sync_all().unwrap();
-    fs::rename(tmp, out.join("_state.tsv")).unwrap(); // the state is written LAST: a crash re-reads, h folds it
+    fs::rename(tmp, out.join(name)).unwrap();
 }
 
 /// A value for a state column: tab and line breaks become spaces (a title can hold any text).

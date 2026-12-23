@@ -62,7 +62,7 @@ function kGroups(qRaw) {
       d: `${TIER[S.tier[k]]} · ${S.t0[k] != null ? bkk(S.t1[k] ?? S.t0[k]).slice(0, 10) : "undated"} · ${S.rows[k].toLocaleString()} rows${f ? " · " + kTilde(f) : ""}`,
       go: () => { location.href = kHref("tree", "sid:" + S.sid[k]); },
       acts: [SERVED && ["open folder", () => kReveal("sid=" + encodeURIComponent(S.sid[k]))],
-             S.tier[k] === 0 && ["copy resume", () => navigator.clipboard.writeText(`claude --resume ${S.sid[k]}`)]].filter(Boolean) }; }));
+             S.tier[k] === 0 && S.copies[k] && ["copy resume", () => navigator.clipboard.writeText(`claude --resume ${S.sid[k]}`)]].filter(Boolean) }; }));
   if (q.length >= 2) {
     const repos = new Map(); for (let k = 0; k < N; k++) { const c = S.cat[k]; const r = repos.get(c) || repos.set(c, [0, 0]).get(c); r[0]++; r[1] += S.rows[k]; }
     add("Repos", rank([...repos].filter(([c]) => c >= 0), ([c]) => D.cats[c]).slice(0, 60).map(([c, [n, rows]]) => ({

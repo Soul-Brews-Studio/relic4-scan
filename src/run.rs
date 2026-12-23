@@ -156,6 +156,8 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     // read, so they are counted here, not as "new" on every run
     let mut unopenable: Vec<String> = vec![];
     let mut changes: Vec<scanlog::Change> = vec![];
+    // the last state of files that are gone, or whose content is: their rows and their session stay (#146)
+    let mut left: HashMap<String, state::FileState> = HashMap::new();
     for f in &r.files {
         if !only.is_empty() && !only.iter().any(|o| f.path.contains(o.as_str())) {
             continue;
@@ -197,6 +199,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
                 || state::prefix_hash(&f.path, s.prefix_len) != Some(s.prefix_hash) => {
                 rewritten += 1;
                 status = "rewritten";
+                left.insert(f.path.clone(), s.clone());
                 Some(parse::Ctx::default())
             }
             Some(s) => {
@@ -217,7 +220,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let gone = gone_paths.len();
     changes.extend(gone_paths.iter().map(|p| ("gone", p.to_string(), 0, st[*p].size)));
     if !filtered {
-        st.retain(|k, _| seen.contains(k));
+        left.extend(st.extract_if(|k, _| !seen.contains(k)));
     }
     if early > 0 {
         eprintln!("run: skipped {} files last written before the range", num(early));
@@ -358,6 +361,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
                                                 copy_of: (v.path != *p).then(|| v.path.clone()) });
     }
     ledger::append(outp, &read);
+    state::keep_gone(outp, left); // before the state forgets them
     state::save(outp, &st);
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();

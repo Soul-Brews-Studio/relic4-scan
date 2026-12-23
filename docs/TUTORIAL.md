@@ -114,7 +114,7 @@ What is in `~/.relic-scan` now:
 | `meta/sessions.parquet` | one row per session: repository, tier, first and last time, counts by kind |
 | `meta/files.parquet`, `meta/jsonl.parquet` | one row per transcript file, and every `.jsonl` the scan saw |
 | `meta/vaults.json`, `meta/vaults/<id>.json` | every ψ vault and its notes, as plain JSON |
-| `_state.tsv`, `_ledger.tsv`, `_scans.jsonl` | where each file was read up to, every version read, and the scan log |
+| `_state.tsv`, `_gone.tsv`, `_ledger.tsv`, `_scans.jsonl` | where each file was read up to, the same for deleted files, every version read, and the scan log |
 
 To index one agent only, use `--kind claude`; it writes `~/.relic-scan/claude`. To index one month only, use
 `--month 2026-10` (or `--day`, `--from`, `--to`); it writes a folder of its own, such as `~/.relic-scan/all@2026-10`.

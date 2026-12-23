@@ -6,7 +6,10 @@
 //!                                            -> per session: distinct rows, text rows, text messages, first/last ts
 //!                        OUT/meta/cache/YYYY-MM.tsv, redone only when YYYY-MM.parquet changed (size or mtime)
 //!   whole (every run):   _state.tsv files + the month caches -> files.parquet (one row per file on disk)
-//!                                                            -> sessions.parquet (one row per file NAME, copies folded)
+//!                        and the files that are gone         -> sessions.parquet (one row per file NAME, copies folded)
+//!
+//! A file that is gone has rows in the months still, so its session has its row still (#146): `copies` and `size` count the
+//! files on disk and are 0 when there is none; what the file said about the session is in _gone.tsv.
 //!
 //! It lives in OUT/meta/, not beside the months: `relic4 truth import --from-scan` reads every OUT/*.parquet as a month.
 //! One difference from meta.py: a session's counts include rows whose only source file has since been deleted
@@ -85,6 +88,8 @@ fn write_parquet(p: &Path, cols: Vec<(&str, ArrayRef)>) {
 struct FileRow {
     path: String,
     home: String,
+    /// 1 on disk, 0 gone
+    copies: i64,
     size: i64,
     lines: i64,
     last_ms: Option<i64>,
@@ -111,7 +116,7 @@ pub struct Summary {
     pub rows: i64,
 }
 
-/// Build OUT/meta/files.parquet and OUT/meta/sessions.parquet from the month files and the state.
+/// Build OUT/meta/files.parquet and OUT/meta/sessions.parquet from the month files, the state and _gone.tsv.
 pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: usize) -> Summary {
     let t0 = Instant::now();
     let dir = out.join("meta");
@@ -160,26 +165,39 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     let mut per_file: HashMap<&str, Agg> = HashMap::new();
     for a in aggs.values() {
         for (p, x) in &a.files {
-            per_file.entry(p.as_str()).or_default().add(x);
+            let e = per_file.entry(p.as_str()).or_default();
+            e.add(x);
+            e.says(&x.sid, p);
         }
     }
-    let mut paths: Vec<&String> = st.keys().collect();
-    paths.sort();
-    let files: Vec<FileRow> = paths.iter().map(|p| {
-        let s = &st[*p];
+    let gone = crate::state::load_gone(out);
+    // `s`: the state the file was left in, None when it was gone before _gone.tsv was kept: its rows say what they can
+    let row = |p: &str, s: Option<&FileState>, on_disk: bool| {
+        // a copy the ledger recognised was not read: its rows, and what it says about its session, are of the file it copies
+        let copied = s.and_then(|s| s.copy_of.as_deref());
+        let agg = per_file.get(p).or_else(|| per_file.get(copied?)).cloned().unwrap_or_default();
         let engine = engine_of(p);
         let proj = proj_of(p);
+        let sid = s.map(|s| &s.ctx.session).filter(|x| !x.is_empty()).unwrap_or(&agg.sid).clone();
         FileRow {
-            path: p.to_string(), home: home_of(p), size: s.size as i64, lines: s.ctx.lines, last_ms: s.ctx.last_ms,
-            file_sid: Some(s.ctx.session.clone()).filter(|x| !x.is_empty()), base: base_of(p).to_string(), tier: tier_of(p),
-            engine, cat: cat_of(engine, proj.as_deref()), proj, parent_sid: parent_of(p),
-            // a copy the ledger recognised was not read: its rows are the file it copies
-            agg: per_file.get(p.as_str()).or_else(|| s.copy_of.as_ref().and_then(|c| per_file.get(c.as_str()))).cloned().unwrap_or_default(),
-            // a copy the ledger recognised was not read: what it says about its session is what the file it copies says
-            meta: if s.ctx.meta == Default::default() { s.copy_of.as_ref().and_then(|c| st.get(c)).map(|c| c.ctx.meta.clone()).unwrap_or_default() }
-                  else { s.ctx.meta.clone() },
+            path: p.to_string(), home: home_of(p), copies: on_disk as i64, size: s.filter(|_| on_disk).map_or(0, |s| s.size as i64),
+            lines: s.map_or(0, |s| s.ctx.lines),
+            last_ms: s.map_or_else(|| crate::engine::parse_iso(agg.last_ts.as_deref()?), |s| s.ctx.last_ms),
+            file_sid: Some(sid).filter(|x| !x.is_empty()),
+            base: base_of(p).to_string(), tier: tier_of(p), engine, cat: cat_of(engine, proj.as_deref()), proj, parent_sid: parent_of(p),
+            meta: s.filter(|s| s.ctx.meta != Default::default()).or_else(|| st.get(copied?).or_else(|| gone.get(copied?)))
+                .map(|s| s.ctx.meta.clone()).unwrap_or_default(),
+            agg,
         }
-    }).collect();
+    };
+    let mut paths: Vec<&String> = st.keys().collect();
+    paths.sort();
+    let files: Vec<FileRow> = paths.iter().map(|p| row(p, st.get(*p), true)).collect();
+    // the files that are gone but have rows. One that is back, or was rewritten, counts here as well: its state says only what
+    // the lines read since then say
+    let mut paths: Vec<&str> = per_file.keys().copied().filter(|p| !st.contains_key(*p) || gone.contains_key(*p)).collect();
+    paths.sort();
+    let left: Vec<FileRow> = paths.iter().map(|p| row(p, gone.get(*p), false)).collect();
     let mut fcols = vec![
         ("agent", utf8(files.iter().map(|_| Some(agent.to_string())))),
         ("path", utf8(files.iter().map(|f| Some(f.path.clone())))),
@@ -206,6 +224,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
 
     // sessions: one row per file NAME (base, tier), every copy folded; counts from the month aggregates
     struct Sess<'a> {
+        base: &'a str,
         engine: &'static str,
         last_ms: Option<i64>,
         copies: i64,
@@ -220,13 +239,13 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
         usage: Usage,
     }
     let mut ss: HashMap<(&str, &str), Sess> = HashMap::new();
-    for f in files.iter().filter(|f| f.tier != "other") {
-        let e = ss.entry((f.base.as_str(), f.tier)).or_insert(Sess {
-            engine: f.engine, last_ms: None, copies: 0, size: 0, proj: None, file_sid: None, parent_sid: None,
+    for f in files.iter().chain(&left).filter(|f| f.tier != "other") {
+        let e = ss.entry((name_of(&f.base), f.tier)).or_insert(Sess {
+            base: &f.base, engine: f.engine, last_ms: None, copies: 0, size: 0, proj: None, file_sid: None, parent_sid: None,
             agg: Agg::default(), months: BTreeSet::new(), meta: Default::default(), meta_ms: None, usage: Usage::default(),
         });
         e.last_ms = e.last_ms.max(f.last_ms);
-        e.copies += 1;
+        e.copies += f.copies;
         e.size = e.size.max(f.size);
         e.proj = e.proj.or(f.proj.as_deref());
         e.file_sid = e.file_sid.or(f.file_sid.as_deref());
@@ -274,7 +293,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
         let (x, y) = (&ss[a].agg.first_ts, &ss[b].agg.first_ts);
         (x.is_none(), x, a.0).cmp(&(y.is_none(), y, b.0)).then(a.1.cmp(b.1))
     });
-    let rows: Vec<(&str, &str, &Sess)> = keys.iter().map(|k| (k.0, k.1, &ss[k])).collect();
+    let rows: Vec<(&str, &str, &Sess)> = keys.iter().map(|k| (ss[k].base, k.1, &ss[k])).collect();
     let ranked: Vec<(Vec<String>, Vec<i64>)> = rows.iter().map(|r| r.2.usage.ranked()).collect();
     let cats: Vec<String> = rows.iter().map(|(_, _, s)| cat_of(s.engine, s.proj)).collect();
     let mut scols = vec![
@@ -330,8 +349,8 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
     }
     write_parquet(&dir.join("sessions.parquet"), scols);
     let probe = cats.iter().filter(|c| *c == "probe (automated)").count();
-    eprintln!("meta: {} months ({} re-aggregated) in {:.1}s · {} files · {} sessions ({} probe) · {:.1}s -> {}/meta/",
-              months.len(), redone.load(Ordering::Relaxed), t_months, files.len(), rows.len(), probe,
+    eprintln!("meta: {} months ({} re-aggregated) in {:.1}s · {} files · {} sessions ({} probe, {} with no file on disk) · {:.1}s -> {}/meta/",
+              months.len(), redone.load(Ordering::Relaxed), t_months, files.len(), rows.len(), probe, rows.iter().filter(|r| r.2.copies == 0).count(),
               t0.elapsed().as_secs_f64(), out.display());
     Summary { files: files.len() as i64, sessions: rows.len() as i64, rows: rows.iter().map(|r| r.2.agg.n_rows).sum() }
 }

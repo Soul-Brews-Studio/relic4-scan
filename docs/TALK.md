@@ -38,7 +38,7 @@ messages only point at it. Examples: `relic4-scan#73` (atomic meta writes), `#74
   hub's tie-break preferred `jsonl-truth-import`.
 - A change to the index shape (new column) needs: the code and a test, the column in `AGENTS.md`, a version bump, the CLI installed
   on m5, mba and white, then a message to `relic5` saying which months carry it. Old months read NULL until their files are read
-  again; a fresh index has no rows of files that are gone, so run `relic-scan carry OLD --out NEW` before swapping it in (all steps: `AGENTS.md`).
+  again; a fresh index has nothing of the files that are gone, so run `relic-scan carry OLD --out NEW` before swapping it in (all steps: `AGENTS.md`).
 
 ## Keeping the three machines in sync
 
