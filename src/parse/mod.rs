@@ -228,6 +228,9 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             rows_of(line, &r, x, &p, &mut |raw, wait| if wait { held.push(raw, true) });
         }
     }
+    // a fork's file starts with its parent's session_meta and token lines (codex.rs): how many session_meta so far, asked
+    // of the lines an earlier run read only while no turn has begun
+    let mut metas = if codex && ctx.offset > 0 && turn.is_empty() { codex::metas(path, ctx.offset) } else { 0 };
     // read a chunk, parse up to its last "\n", carry the rest into the next chunk; at the end of the file the rest
     // is cut as a whole-file read would cut it (complete()), so the rows are the same for any chunk size
     let used = each_line(path, ctx.offset, want, &st.bytes, &mut |line: &[u8]| {
@@ -272,7 +275,8 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             ts = last; // a line without its own time takes the file's last one
         }
         let p = At { eng, file: &file, line: nline, h, ts, session: &session, turn: &turn };
-        if let Some(usage) = alone {
+        metas += usize::from(codex && x.typ == "session_meta");
+        if let Some(usage) = alone.filter(|_| metas < 2 || !turn.is_empty()) {
             emit(codex::alone(&p, &x.typ, usage));
         }
         rows_of(line, &r, x, &p, &mut |raw, wait| if codex && wait { held.push(raw, false) } else { emit(raw) });

@@ -8,6 +8,9 @@
 //! which wrote the token_count before the response's rows and a turn_context between two responses. A record without
 //! rows gets that row only when its token_count comes: the response that compacts a session has a record and no
 //! token_count, and Codex leaves it out of its total, so it is left out here too.
+//!
+//! Codex 0.125 starts a fork's file with the parent's session_meta and a copy of the parent's token_counts. Those before
+//! the fork's first turn_context are the parent's responses: they get no row, and only set the total (#133).
 
 use serde_json::{Map, Value};
 
@@ -147,6 +150,17 @@ pub(super) fn alone(p: &At, typ: &str, (id, c): (String, Cost)) -> Raw {
         out_tokens: Some(c.out), in_tokens: Some(c.inp), cache_read: c.cache_read, cache_write: c.cache_write,
         file: p.file.clone(), line: p.line,
     }
+}
+
+/// The session_meta lines of a file before `end`: two or more is a fork that holds its parent's.
+pub(super) fn metas(path: &str, end: u64) -> usize {
+    let mut buf = vec![];
+    if fs::File::open(path).and_then(|f| f.take(end).read_to_end(&mut buf)).is_err() {
+        return 0;
+    }
+    let is_meta = |l: &&[u8]| memchr::memmem::find(l, b"session_meta").is_some()
+        && engine::parse(l).is_some_and(|r| r.get("type").and_then(Value::as_str) == Some("session_meta"));
+    split_lines(&buf).into_iter().filter(is_meta).take(2).count()
 }
 
 /// How far look_back reads: first this much, then 4 times more until the mark is found, at most BACK_MAX. Two marks were
