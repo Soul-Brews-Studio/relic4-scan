@@ -84,9 +84,20 @@ impl Usage {
     }
 }
 
+/// The tokens one month file keeps for a response, and the model of its answer.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(super) struct Edge {
+    pub(super) tok: [i64; 4], // out, in, cache read, cache write
+    pub(super) model: Option<String>,
+}
+
 /// One month's aggregates: per file path, and per session (base, tier).
 #[derive(Default)]
 pub(super) struct MonthAgg {
+    /// (base, tier) -> response id -> its tokens, for the responses of the month's first and last Bangkok day only. Each
+    /// month file keeps a response's tokens on one of its rows, so a response with rows on both sides of a month's end
+    /// is in two of them: Usages::add counts it once (#119). A response that ran longer than a day is not caught.
+    pub(super) edges: HashMap<(String, String), HashMap<String, Edge>>,
     pub(super) files: HashMap<String, Agg>,
     pub(super) sessions: HashMap<(String, String), Agg>,
     pub(super) usage: HashMap<(String, String), Usage>,
@@ -119,10 +130,57 @@ pub(super) fn opt(a: &StringArray, i: usize) -> Option<&str> {
     if a.is_null(i) { None } else { Some(a.value(i)) }
 }
 
+/// Is this Bangkok time on the first or the last day of its month?
+pub(super) fn at_the_edge(ts_th: &str) -> bool {
+    let n = |a: usize, b: usize| ts_th.get(a..b).and_then(|x| x.parse::<u32>().ok());
+    let (Some(y), Some(m), Some(d)) = (n(0, 4), n(5, 7), n(8, 10)) else { return false };
+    d == 1 || chrono::NaiveDate::from_ymd_opt(y as i32, m, d).is_some_and(|x| x.succ_opt().is_none_or(|t| t.format("%d").to_string() == "01"))
+}
+
+/// A session's usage over its months, a response that two months hold counted once: the larger of its tokens (as the
+/// merge does inside a month) and one answer of its model.
+#[derive(Default)]
+pub(super) struct Usages {
+    pub(super) sum: HashMap<(String, String), Usage>,
+    seen: HashMap<(String, String), HashMap<String, Edge>>,
+}
+
+impl Usages {
+    pub(super) fn add(&mut self, m: &MonthAgg) {
+        for (k, u) in &m.usage {
+            self.sum.entry(k.clone()).or_default().add(u);
+        }
+        for (k, es) in &m.edges {
+            let seen = self.seen.entry(k.clone()).or_default();
+            for (id, e) in es {
+                let Some(s) = seen.get_mut(id) else {
+                    seen.insert(id.clone(), e.clone());
+                    continue;
+                };
+                let u = self.sum.entry(k.clone()).or_default();
+                let twice: [i64; 4] = std::array::from_fn(|i| s.tok[i].min(e.tok[i]));
+                u.out -= twice[0];
+                u.inp -= twice[1];
+                u.cache_read -= twice[2];
+                u.cache_write -= twice[3];
+                if let (Some(_), Some(model)) = (&s.model, &e.model)
+                    && let Some(n) = u.models.get_mut(model) {
+                    *n -= 1;
+                    if *n == 0 {
+                        u.models.remove(model);
+                    }
+                }
+                s.tok = std::array::from_fn(|i| s.tok[i].max(e.tok[i]));
+                s.model = s.model.take().or_else(|| e.model.clone());
+            }
+        }
+    }
+}
+
 pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
     let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap()).unwrap();
     // model and the token columns came later: a month written before them has none
-    let want = ["s", "role", "kind", "err", "ts", "text", "sources", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
+    let want = ["s", "role", "kind", "err", "ts", "ts_th", "text", "sources", "model", "msg_id", "out_tokens", "in_tokens", "cache_read", "cache_write"];
     let idx: Vec<usize> = want.iter().filter_map(|n| b.schema().index_of(n).ok()).collect();
     let mask = ProjectionMask::roots(b.parquet_schema(), idx);
     let rd = b.with_projection(mask).with_batch_size(16_384).build().unwrap();
@@ -135,6 +193,7 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
         let batch = batch.unwrap();
         let (s, role, ts, text) = (str_col(&batch, "s"), str_col(&batch, "role"), str_col(&batch, "ts"), str_col(&batch, "text"));
         let kind = str_col(&batch, "kind");
+        let ts_th = str_col(&batch, "ts_th");
         let err = batch.column_by_name("err").unwrap().as_any().downcast_ref::<arrow::array::BooleanArray>().unwrap();
         let model = batch.column_by_name("model").map(|a| a.as_any().downcast_ref::<StringArray>().unwrap());
         let msg_id = batch.column_by_name("msg_id").map(|a| a.as_any().downcast_ref::<StringArray>().unwrap());
@@ -173,6 +232,7 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
             let has_tokens = t_out.is_some_and(|a| !a.is_null(i));
             let answer = has_tokens || (is_text && opt(role, i) == Some("assistant") && msg_id.is_none_or(|a| a.is_null(i)));
             let mdl = model.and_then(|a| opt(a, i)).filter(|m| !m.is_empty());
+            let edge = msg_id.and_then(|a| opt(a, i)).filter(|_| has_tokens && opt(ts_th, i).is_some_and(at_the_edge));
             for k in &touched {
                 if has_tokens || answer {
                     let u = out.usage.entry(k.clone()).or_default();
@@ -180,6 +240,10 @@ pub(super) fn month_agg(path: &Path, agent: &str) -> MonthAgg {
                     u.inp += n(t_in);
                     u.cache_read += n(t_cr);
                     u.cache_write += n(t_cw);
+                    if let Some(id) = edge {
+                        let e = Edge { tok: [n(t_out), n(t_in), n(t_cr), n(t_cw)], model: mdl.map(str::to_string) };
+                        out.edges.entry(k.clone()).or_default().insert(id.to_string(), e);
+                    }
                     if let (true, Some(m)) = (answer, mdl) {
                         *u.models.entry(m.to_string()).or_default() += 1;
                     }
@@ -224,8 +288,8 @@ pub(super) fn agg_from(c: &[&str]) -> Agg {
 }
 
 /// The cache format and the rules it was counted with: bump it when a path rule changes what a session is (#4: omp
-/// subagents are sessions), so every month is counted again once.
-const CACHE_V: &str = "#5";
+/// subagents are sessions; #6: E lines), so every month is counted again once.
+const CACHE_V: &str = "#6";
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     let tmp = p.with_extension("tsv.part");
@@ -240,6 +304,12 @@ pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     for ((base, tier), u) in &m.usage {
         let models = serde_json::to_string(&u.models).unwrap();
         writeln!(w, "U\t{base}\t{tier}\t{}\t{}\t{}\t{}\t{models}", u.out, u.inp, u.cache_read, u.cache_write).unwrap();
+    }
+    for ((base, tier), es) in &m.edges {
+        for (id, e) in es {
+            let j = serde_json::json!([id, e.tok, e.model]); // JSON: an id is text from a transcript
+            writeln!(w, "E\t{base}\t{tier}\t{j}").unwrap();
+        }
     }
     w.flush().unwrap();
     drop(w);
@@ -266,6 +336,10 @@ pub(super) fn load_cache(p: &Path, stamp: &str, agent: &str) -> Option<MonthAgg>
                 let n = |i: usize| c[i].parse::<i64>().unwrap_or(0);
                 let models = serde_json::from_str(c[7]).ok()?;
                 m.usage.insert((c[1].to_string(), c[2].to_string()), Usage { out: n(3), inp: n(4), cache_read: n(5), cache_write: n(6), models });
+            }
+            "E" if c.len() == 4 => {
+                let (id, tok, model) = serde_json::from_str(c[3]).ok()?;
+                m.edges.entry((c[1].to_string(), c[2].to_string())).or_default().insert(id, Edge { tok, model });
             }
             _ => return None,
         }

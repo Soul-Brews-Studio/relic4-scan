@@ -256,6 +256,7 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
             }
         }
     }
+    let mut usages = Usages::default();
     for (m, a) in &aggs {
         for ((base, tier), x) in &a.sessions {
             if let Some(e) = ss.get_mut(&(base.as_str(), tier.as_str())) {
@@ -263,11 +264,10 @@ pub fn build(out: &Path, agent: &str, st: &HashMap<String, FileState>, threads: 
                 e.months.insert(m.as_str());
             }
         }
-        for (k, u) in &a.usage {
-            if let Some(e) = ss.get_mut(&(k.0.as_str(), k.1.as_str())) {
-                e.usage.add(u);
-            }
-        }
+        usages.add(a);
+    }
+    for (k, e) in ss.iter_mut() {
+        e.usage = usages.sum.remove(&(k.0.to_string(), k.1.to_string())).unwrap_or_default();
     }
     let mut keys: Vec<(&str, &str)> = ss.keys().copied().collect();
     keys.sort_by(|a, b| {

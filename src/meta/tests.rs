@@ -80,3 +80,48 @@ fn usage_adds_ranks_and_survives_the_cache() {
     assert_eq!(back.usage[&("b".to_string(), "main".to_string())], a);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_response_over_a_months_end_is_counted_once() {
+    // what month_agg makes of one session: `rs` = (response id, tokens, model, is it on an edge day)
+    let k = ("b".to_string(), "main".to_string());
+    let month = |rs: &[(&str, [i64; 4], Option<&str>, bool)]| {
+        let mut m = MonthAgg::default();
+        for (id, tok, model, edge) in rs {
+            let u = Usage { out: tok[0], inp: tok[1], cache_read: tok[2], cache_write: tok[3],
+                            models: model.iter().map(|x| (x.to_string(), 1)).collect() };
+            m.usage.entry(k.clone()).or_default().add(&u);
+            if *edge {
+                m.edges.entry(k.clone()).or_default().insert(id.to_string(), Edge { tok: *tok, model: model.map(str::to_string) });
+            }
+        }
+        m
+    };
+    let june = month(&[("a", [10, 1, 0, 0], Some("opus"), false), ("b\t\"\n", [7, 3, 100, 5], Some("opus"), true)]);
+    // the later month's copy grew (it holds the response's last line), and names the model
+    let july = month(&[("b\t\"\n", [9, 3, 100, 5], Some("opus"), true), ("c", [1, 1, 1, 1], Some("haiku"), true)]);
+    // the same response a third time, without a model: nothing new
+    let august = month(&[("c", [1, 1, 1, 1], None, true)]);
+    let d = std::env::temp_dir().join(format!("relic-scan-test-{}-edges", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let mut all = Usages::default();
+    for m in [&june, &july, &august] {
+        save_cache(&d.join("m.tsv"), "1\t2.3", "t@x", m);
+        let back = load_cache(&d.join("m.tsv"), "1\t2.3", "t@x").expect("cache reads back");
+        assert_eq!(back.edges, m.edges, "an id with a tab, a quote and a line end survives the cache");
+        all.add(&back);
+    }
+    let _ = fs::remove_dir_all(&d);
+    assert_eq!(all.sum[&k], Usage { out: 10 + 9 + 1, inp: 1 + 3 + 1, cache_read: 100 + 1, cache_write: 5 + 1,
+                                    models: BTreeMap::from([("opus".to_string(), 2), ("haiku".to_string(), 1)]) });
+}
+
+#[test]
+fn the_first_and_the_last_day_are_the_edge() {
+    for (t, want) in [("2026-07-01T00:00:00.000+07:00", true), ("2026-06-30T23:59:59.000+07:00", true), ("2026-06-29T23:59:59.000+07:00", false),
+                      ("2024-02-28T12:00:00.000+07:00", false), ("2026-02-28T12:00:00.000+07:00", true), ("2024-02-29T12:00:00.000+07:00", true),
+                      ("2026-12-31T12:00:00.000+07:00", true), ("2026-12-30T12:00:00.000+07:00", false), ("", false), ("ไทย", false)] {
+        assert_eq!(at_the_edge(t), want, "{t}");
+    }
+}
