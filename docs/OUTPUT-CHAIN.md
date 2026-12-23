@@ -45,7 +45,7 @@ What relic4-scan phase 2 must reproduce, traced through the code and checked on 
   h        blake2b(line incl "\n", 8) big-endian signed i64      :364
   s        text | thinking (events) · tools
   idx      0 for events · position in the line's tool list
-  engine   from PATH: .thclaws .omx /.pi/ .omp codex|rollout- else claude
+  engine   from PATH: its innermost agent home; rollout-* in none is codex, else claude (#118)
   type     r.type
   role     message.role · payload.role (codex) · type if user/assistant
            developer|system -> text "" ;  thinking rows: role = "thinking"
