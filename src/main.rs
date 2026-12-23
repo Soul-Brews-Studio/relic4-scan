@@ -289,11 +289,11 @@ fn main() {
             let out = out_dir(&out, &kind);
             let outp = std::path::Path::new(&out);
             let _lock = lock_out(outp);
-            let st = state::load(outp);
-            if st.is_empty() {
+            if !outp.join("_state.tsv").is_file() {
                 eprintln!("meta: no {out}/_state.tsv (run `relic-scan run --out {out}` first)");
                 std::process::exit(1);
             }
+            let st = state::load(outp); // empty when every transcript is gone: their sessions stay
             let _ = meta::build(outp, &agent_or_exit(&out, agent), &st, threads);
         }
         Cmd::Carry { old, out, threads, kind, dry_run } => {

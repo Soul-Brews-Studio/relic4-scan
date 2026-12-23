@@ -10,7 +10,7 @@ impl App {
         let at = self.state.selected().unwrap_or(0);
         let k = self.visible().get(at).copied();
         match (self.tab, self.open.or(k)) {
-            (Tab::Sessions, Some(k)) => links::session_url(&base, &self.sess[k].sid),
+            (Tab::Sessions, Some(k)) => links::session_url(&base, &self.sess[k].sid, self.sess[k].copies > 0),
             (Tab::Repos, Some(k)) => links::query_url(&base, "tree", &format!("repo:{}", self.repos[k].name)),
             (Tab::Paths, _) => match self.dir_pick.or(k.filter(|_| self.dir_pick.is_none())) {
                 Some(d) => links::query_url(&base, "paths", &self.dirs[d].path),

@@ -116,7 +116,6 @@ function typeBars(ty, rows) {
   }).join("");
 }
 function summary() {
-  if (sel >= 0) return detail(sel);
   let n = 0, rows = 0, t = [0, 0, 0], lo = Infinity, hi = -Infinity;
   const ty = TYPES.map(() => 0);
   const byCat = new Map(), byHome = new Map();
@@ -129,6 +128,7 @@ function summary() {
   }
   countMatched = n;
   $("count").textContent = active ? `${fmt(n)} / ${fmt(N)} sessions` : `${fmt(N)} sessions`;
+  if (sel >= 0) return detail(sel);
   const topCats = [...byCat.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18);
   const topHomes = [...byHome.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16)
     .map(([h, c]) => { const x = D.homes[h]; return [x.path.replace(/^\/Users\/[^/]+/, "~"), c, `${fmt(c)} · ${(x.bytes / 1e9).toFixed(2)} GB · ${x.origin}`]; });
@@ -176,12 +176,12 @@ function detail(k) {
       <span>last</span><span>${bkk(S.t1[k])}</span>
       <span>rows</span><span>${fmt(S.rows[k])} (text ${fmt(S.text[k])} · msgs ${fmt(S.msgs[k])})</span>
       ${TYPES.map(([key, label, color]) => `<span style="color:${color}">${label}</span><span>${fmt(S[key][k])}</span>`).join("")}
-      <span>copies</span><span>${S.copies[k] ? `${S.copies[k]} · ${(S.bytes[k] / 1e6).toFixed(1)} MB largest` : "none: the file was deleted, its rows are kept"}</span>
+      <span>copies</span><span>${S.copies[k] ? `${S.copies[k]} · ${(S.bytes[k] / 1e6).toFixed(1)} MB largest` : `none: ${noFile(k)}`}</span>
       <span>homes</span><span>${homes || "—"}</span>
       ${root !== k ? `<span>parent</span><span class="row" data-k="${root}"><code>${esc(S.sid[root])}</code></span>` : ""}
     </div>
     <button class="btn" data-copy="${esc(sid)}">copy sid</button>
-    ${S.tier[k] === 0 && S.copies[k] ? `<button class="btn" data-copy="claude --resume ${esc(sid)}">copy resume</button>` : ""}
+    ${resumeOf(k) ? `<button class="btn" data-copy="${esc(resumeOf(k))}">copy resume</button>` : ""}
     <button class="btn" id="back">back</button>
     <h2>${root === k ? "satellites" : "siblings"} · ${ks.length}</h2>
     ${ks.slice(0, 300).map(c => `<div class="row" data-k="${c}"><span style="color:${COLOR[S.tier[c]]}">${esc(S.sid[c].slice(0, 22))}</span><span class="n">${fmt(S.rows[c])}</span></div>`).join("")}`;
@@ -189,4 +189,4 @@ function detail(k) {
   for (const el of $("panel").querySelectorAll("[data-copy]")) el.onclick = () => navigator.clipboard.writeText(el.dataset.copy).then(() => { el.textContent = "copied"; });
   $("back").onclick = () => select(-1);
 }
-function select(k) { sel = k; summary(); if (VIEW === "tree") renderTree(); else redraw(); }
+function select(k) { sel = k; picked = false; summary(); if (VIEW === "tree") renderTree(); else redraw(); }

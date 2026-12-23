@@ -6,6 +6,14 @@
 use chrono::{DateTime, Datelike, Timelike};
 use serde_json::{Map, Value};
 
+/// The command with which an agent goes on with one of its sessions: before the session's id.
+pub const RESUME: [(&str, &str); 2] = [("claude", "claude --resume"), ("codex", "codex resume")];
+
+/// The whole command for this session; None for an agent that has none.
+pub fn resume(engine: &str, sid: &str) -> Option<String> {
+    RESUME.iter().find(|r| r.0 == engine).map(|r| format!("{} {sid}", r.1))
+}
+
 // ---------- gjson-like accessors (engine.py gstr / graw / gbool / get) ----------
 
 fn dumps(v: &Value) -> String {

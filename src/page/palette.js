@@ -60,9 +60,9 @@ function kGroups(qRaw) {
   add(q ? "Sessions" : "Latest sessions", ses.map(k => { const f = kFileOf(k);
     return { t: `${cat(k)} · ${S.sid[k].slice(0, 8)}`, mt: q,
       d: `${TIER[S.tier[k]]} · ${S.t0[k] != null ? bkk(S.t1[k] ?? S.t0[k]).slice(0, 10) : "undated"} · ${S.rows[k].toLocaleString()} rows${f ? " · " + kTilde(f) : ""}`,
-      go: () => { location.href = kHref("tree", "sid:" + S.sid[k]); },
-      acts: [SERVED && ["open folder", () => kReveal("sid=" + encodeURIComponent(S.sid[k]))],
-             S.tier[k] === 0 && S.copies[k] && ["copy resume", () => navigator.clipboard.writeText(`claude --resume ${S.sid[k]}`)]].filter(Boolean) }; }));
+      go: () => { location.href = sessHref(k); },
+      acts: [SERVED && S.copies[k] && ["open folder", () => kReveal("sid=" + encodeURIComponent(S.sid[k])), "not found"],
+             resumeOf(k) && ["copy resume", () => navigator.clipboard.writeText(resumeOf(k))]].filter(Boolean) }; }));
   if (q.length >= 2) {
     const repos = new Map(); for (let k = 0; k < N; k++) { const c = S.cat[k]; const r = repos.get(c) || repos.set(c, [0, 0]).get(c); r[0]++; r[1] += S.rows[k]; }
     add("Repos", rank([...repos].filter(([c]) => c >= 0), ([c]) => D.cats[c]).slice(0, 60).map(([c, [n, rows]]) => ({
@@ -71,8 +71,8 @@ function kGroups(qRaw) {
     add("Homes", rank(D.homes.map((h, i) => [h, i]), ([h]) => h.path + " " + h.origin + " " + (h.agent || "")).slice(0, 40).map(([h]) => ({
       t: kTilde(h.path), mt: q, d: `${h.agent || "agent?"} · ${h.origin} · ${h.files.toLocaleString()} files · ${h.rows.toLocaleString()} rows`,
       go: () => { location.href = kHref("tree", `home:"${h.path}"`); },
-      acts: [SERVED && ["open folder", () => kReveal("path=" + encodeURIComponent(h.path))],
-             SERVED && ["check", () => kRun(h.path, true)], SERVED && ["index", () => kRun(h.path, false)]].filter(Boolean) })));
+      acts: [SERVED && ["open folder", () => kReveal("path=" + encodeURIComponent(h.path)), "not found"],
+             SERVED && ["check", () => kRun(h.path, true), "busy"], SERVED && ["index", () => kRun(h.path, false), "busy"]].filter(Boolean) })));
   }
   if (q.length >= 3 && KPATHS) {
     const hits = [];
@@ -81,8 +81,8 @@ function kGroups(qRaw) {
     add("Files", hits.map(i => { const p = KPATHS.dirs[KPATHS.f.d[i]] + "/" + KPATHS.f.n[i], tp = p.replace(D.home || "\u0000", "~");
       return { t: tp, mt: q, d: `${st(i)} · ${(KPATHS.f.size[i] / 1e6).toFixed(1)} MB${KPATHS.f.rows[i] >= 0 ? ` · ${KPATHS.f.rows[i].toLocaleString()} rows` : ""}`,
         go: () => { location.href = kHref("paths", `"${tp}"`); },
-        acts: [SERVED && ["open folder", () => kReveal("path=" + encodeURIComponent(p))], ["copy path", () => navigator.clipboard.writeText(p)],
-               SERVED && ["check", () => kRun(p, true)], SERVED && ["index", () => kRun(p, false)]].filter(Boolean) }; }));
+        acts: [SERVED && ["open folder", () => kReveal("path=" + encodeURIComponent(p)), "not found"], ["copy path", () => navigator.clipboard.writeText(p)],
+               SERVED && ["check", () => kRun(p, true), "busy"], SERVED && ["index", () => kRun(p, false), "busy"]].filter(Boolean) }; }));
   } else if (q.length >= 3 && SERVED && KPATHS === null) {
     KPATHS = false; fetch("/paths.json").then(r => r.json()).then(d => { KPATHS = d; kRender(); }).catch(() => {});
     G.push({ name: "Files", cap: 1, items: [{ t: "loading every .jsonl path…", d: "", go: () => {} }] });
@@ -123,8 +123,9 @@ function kMark2() {
 function kGo(n) { const it = KITEMS[n]; if (!it) return; kClose(); it.go(); }
 function kAct(n, a, btn) {
   const it = KITEMS[n]; if (!it || !it.acts || !it.acts[a]) return;
-  const r = it.acts[a][1]();
-  if (btn) { const old = btn.textContent; btn.textContent = "done"; setTimeout(() => { btn.textContent = old; }, 1200); }
+  const [name, act, no] = it.acts[a], r = act();
+  // what came of it: an action that the server refuses answers false
+  if (btn) Promise.resolve(r).then(ok => ok !== false, () => false).then(ok => { btn.textContent = ok ? "done" : no || "failed"; setTimeout(() => { btn.textContent = name; }, 1200); });
   return r;
 }
 function kOpen() {

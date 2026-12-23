@@ -2,7 +2,7 @@
 //!
 //!   1 overview   totals, rows by type, sessions per month, homes
 //!   2 repos      one row per repo; Enter lists its sessions
-//!   3 sessions   newest first; Enter opens one (c copies `claude --resume <sid>`)
+//!   3 sessions   newest first; Enter opens one (c copies the command that goes on with it, `claude --resume <sid>`)
 //!   4 paths      every .jsonl folder the scan saw (indexed / skipped / vault / loose); Enter lists its files
 //!   6 ops        what the relic chain is doing now: stages, ETA, processes, the hub
 //!   5 s3         the S3 copy of the sealed months: c checks against the store, s sends what is missing
@@ -37,6 +37,7 @@ const STATUS: [(&str, Color); 4] = [("indexed", CYAN), ("skipped", RED), ("vault
 
 struct Sess {
     sid: String,
+    engine: String,
     tier: usize,
     repo: String,
     t0: Option<i64>,
@@ -47,6 +48,13 @@ struct Sess {
     bytes: i64,
     proj: String,
     find: String,
+}
+
+impl Sess {
+    /// The command that goes on with it: its agent has one, and its file is there.
+    fn resume(&self) -> Option<String> {
+        crate::engine::resume(&self.engine, &self.sid).filter(|_| self.tier == 0 && self.copies > 0)
+    }
 }
 
 struct Repo {
@@ -185,4 +193,33 @@ pub fn tui(out: &Path, mouse: bool) {
         std::process::exit(1);
     }
     eprintln!("tui: {} sessions, {} .jsonl loaded in {:.2}s", num(app.sess.len() as i64), num(app.files.len() as i64), loaded.as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carry::tests::{four_sessions, uuid};
+
+    /// The command of the session's own agent, and only where its file is; a session without one opens on the map.
+    #[test]
+    fn a_session_offers_what_can_be_done_with_it() {
+        let (_h, out) = four_sessions("tui");
+        let mut app = App::load(&out);
+        app.tab = Tab::Sessions;
+        let mut at = |sid: &str| {
+            let k = app.sess.iter().position(|s| s.sid == sid).unwrap();
+            app.open = Some(k);
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+            t.draw(|f| app.popup(f, k)).unwrap();
+            let says = t.backend().to_string();
+            (app.sess[k].resume(), app.page_link().rsplit('/').next().unwrap().split('#').next().unwrap().to_string(), says)
+        };
+        let (one, two, three) = (at(&uuid(1)), at(&uuid(2)), at(&uuid(3)));
+        assert_eq!((one.0, one.1), (Some(format!("claude --resume {}", uuid(1))), "tree".into()));
+        assert_eq!((two.0, two.1), (Some(format!("codex resume {}", uuid(2))), "tree".into()));
+        assert!(one.2.contains("copy `claude --resume <sid>`") && two.2.contains("copy `codex resume <sid>`"), "{}", two.2);
+        assert_eq!((three.0, three.1), (None, "map".into()));
+        assert!(three.2.contains("none: its file is gone, its rows are kept") && three.2.contains("copy sid"), "{}", three.2);
+        assert_eq!(at("a0123456789abcdef").0, None, "a subagent is not gone on with");
+    }
 }

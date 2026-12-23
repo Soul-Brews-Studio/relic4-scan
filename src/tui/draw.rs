@@ -282,10 +282,14 @@ impl App {
         for j in 0..6 {
             lines.push(Line::from(vec![Span::styled(format!("{:<15}", TYPE_LABEL[j]), Style::new().fg(TYPE_COLOR[j])), Span::raw(num(s.by[j]))]));
         }
-        lines.push(kv("copies", if s.copies > 0 { format!("{} · {} largest", s.copies, size(s.bytes)) } else { "none: the file was deleted, its rows are kept".into() }));
+        lines.push(kv("copies", match (s.copies, s.rows) {
+            (0, 0) => "none: only the files of other sessions name it".into(),
+            (0, _) => "none: its file is gone, its rows are kept".into(),
+            _ => format!("{} · {} largest", s.copies, size(s.bytes)),
+        }));
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![Span::styled(" c ", Style::new().fg(Color::Black).bg(CYAN)),
-                                   Span::styled(if s.tier == 0 && s.copies > 0 { " copy `claude --resume <sid>`" } else { " copy sid" }, Style::new().fg(DIM)),
+                                   Span::styled(s.resume().map_or(" copy sid".into(), |c| format!(" copy `{}`", c.replace(&s.sid, "<sid>"))), Style::new().fg(DIM)),
                                    Span::styled("   ", Style::new().fg(DIM)), Span::styled(" o ", Style::new().fg(Color::Black).bg(CYAN)),
                                    Span::styled(" open in the page   any other key closes", Style::new().fg(DIM))]));
         f.render_widget(Clear, r);

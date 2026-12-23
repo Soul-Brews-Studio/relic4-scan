@@ -7,6 +7,22 @@ use parquet::arrow::ArrowWriter;
 pub(crate) fn uuid(n: u32) -> String {
     format!("{n:08}-0000-4000-8000-000000000000")
 }
+/// Four sessions with a file each: 1 of Claude with a subagent, 2 of Codex, 3 of Claude whose file is deleted then.
+pub(crate) fn four_sessions(name: &str) -> (Home, std::path::PathBuf) {
+    let h = Home::new(name);
+    let codex = |typ: &str, p: String| format!(r#"{{"timestamp":"2026-12-01T01:00:00.000Z","type":"{typ}","payload":{p}}}"#) + "\n";
+    let said = r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}"#;
+    h.write(&format!("{P}/{}.jsonl", uuid(1)), &[line(1, 1, "one")]);
+    h.write(&format!("{P}/{}/subagents/agent-a0123456789abcdef.jsonl", uuid(1)), &[line(1, 2, "for one")]);
+    h.write(&format!(".codex/sessions/2026/12/01/rollout-2026-12-01T01-00-00-{}.jsonl", uuid(2)),
+            &[codex("session_meta", format!(r#"{{"id":"{}","cwd":"/w"}}"#, uuid(2))), codex("response_item", said.into())]);
+    h.write(&format!("{P}/{}.jsonl", uuid(3)), &[line(3, 1, "three")]);
+    h.index("out", "t@x", &[], &[]);
+    fs::remove_file(h.path(&format!("{P}/{}.jsonl", uuid(3)))).unwrap();
+    let out = h.index("out", "t@x", &[], &[]);
+    (h, out)
+}
+
 fn line(n: u32, min: u32, text: &str) -> String {
     let sid = uuid(n);
     format!(r#"{{"type":"user","sessionId":"{sid}","timestamp":"2026-12-01T{n:02}:{min:02}:00.000Z","message":{{"role":"user","content":"{text}"}}}}"#) + "\n"

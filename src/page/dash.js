@@ -7,7 +7,7 @@ function totals() {
   for (let k = 0; k < N; k++) {
     rows += S.rows[k]; t[S.tier[k]]++; TYPES.forEach(([key], j) => { ty[j] += S[key][k]; });
     if (S.t0[k] == null) undated++; else months.add(monthIdx(S.t0[k]));
-    if (S.tier[k] > 0) { sats++; if (S.parent[k] < 0) orphans++; }
+    if (S.tier[k] > 0) { sats++; if (S.parent[k] < 0 || !S.copies[S.parent[k]]) orphans++; }
   }
   return { rows, t, ty, undated, orphans, sats, months: months.size };
 }
@@ -22,7 +22,7 @@ function dashScan() {
       // what the index holds and how fresh it is; the file accounting lives in Index controls and Health
       let lo = Infinity, hi = -Infinity; for (let k = 0; k < N; k++) if (S.t0[k] != null) { lo = Math.min(lo, S.t0[k]); hi = Math.max(hi, S.t1[k] ?? S.t0[k]); }
       const months = lo < Infinity ? monthIdx(hi) - monthIdx(lo) + 1 : 0, mon = t => new Date((t + BKK) * 1000).toLocaleString("en", { month: "short", year: "numeric", timeZone: "UTC" });
-      return stat("Rows", fmt(T.rows), "var(--ink)", `<span>≈${Math.round(T.rows / Math.max(1, SC.indexed)).toLocaleString()} per file</span><span>≈${Math.round(T.rows / Math.max(1, N)).toLocaleString()} per session</span>`)
+      return stat("Rows", fmt(T.rows), "var(--ink)", `<span>≈${Math.round(D.homes.reduce((t, h) => t + h.rows, 0) / Math.max(1, SC.indexed)).toLocaleString()} per file</span><span>≈${Math.round(T.rows / Math.max(1, N)).toLocaleString()} per session</span>`)
         + stat("Sessions", fmt(N), "var(--ink)", `<span>${fmt(T.t[0])} main</span><span>${fmt(T.t[1])} sub · ${fmt(T.t[2])} workflow</span>`)
         + stat("Files indexed", fmt(SC.indexed), "var(--ink)", `<span>${human(SC.bytes)}</span><span>${(100 * cov).toFixed(2)}% of transcripts</span>`)
         + stat("Newest row", hi > -Infinity ? agoText(Date.now() / 1000 - hi) : "—", "var(--ink)", hi > -Infinity ? `<span>${bkk(hi).slice(0, 10)}</span><span>${bkk(hi).slice(11)} Bangkok</span>` : "")
