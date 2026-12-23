@@ -5,6 +5,9 @@
 //! in another oracle's vault). A vault in a git worktree (its repo's `.git` is a file) is a `worktree` copy of the main
 //! checkout, named as its `origin`; the page hides those copies unless asked.
 //!
+//! A vault's id is a number made from its path, so it stays the same whatever happens to the other vaults: the notes that
+//! relic-extract cuts carry it, and relic5 looks it up long after (#153).
+//!
 //! A note is a markdown file under the vault: its path inside it, its section (the first two folders: "memory/learnings",
 //! "inbox"), its title (the first `# ` heading in the first 4 KB, else the file name), size and mtime. A folder inside the
 //! vault that is a git repository of its own (a cloned repo kept for study) is not the vault's writing and is skipped,
@@ -16,7 +19,7 @@
 //!
 //! Plain JSON on purpose: the page reads it, and so can jq, DuckDB or any script, with nothing to install.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -31,7 +34,8 @@ pub type Note = (String, String, String, u64, i64);
 
 #[derive(Serialize, Default)]
 pub struct Vault {
-    pub id: usize,
+    /// made from `path`, see [`id_of`]
+    pub id: u64,
     /// the folder holding the vault (an oracle or repo name)
     pub name: String,
     /// the vault as the walk met it
@@ -112,6 +116,12 @@ fn kind_of(vault: &Path) -> (&'static str, String) {
 /// A note as the walk met it: (path inside the vault, bytes, mtime ms).
 type Seen = (String, u64, i64);
 
+/// A vault's id: 48 bits of its path's hash, so that a page can keep it as a number.
+fn id_of(path: &str) -> u64 {
+    let h = blake2b_simd::Params::new().hash_length(8).hash(path.as_bytes());
+    u64::from_le_bytes(h.as_bytes().try_into().unwrap()) >> 16
+}
+
 /// What the walk counts in one vault.
 #[derive(Default)]
 struct Tally {
@@ -175,14 +185,16 @@ fn folder(dir: &Path, real: &Path, t: &Tally) -> Vec<PathBuf> {
     sub
 }
 
-/// A vault's line in vaults.json, all but its id, and its notes, newest first (what the page shows when it is opened).
+/// A vault's line in vaults.json, and its notes, newest first (what the page shows when it is opened).
 fn vault_of(shown: &Path, links: &[String], t: Tally) -> (Vault, Vec<Seen>) {
     let (kind, origin) = kind_of(shown);
     let mut notes = t.notes.into_inner().unwrap();
     notes.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let path = shown.display().to_string();
     let mut v = Vault {
+        id: id_of(&path),
         name: shown.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        path: shown.display().to_string(),
+        path,
         kind: kind.into(),
         origin,
         links: links.to_vec(),
@@ -288,19 +300,15 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
     // a repo's own vaults first, then plain folders, then worktree copies; most notes first within each
     let rank = |k: &str| match k { "own" => 0, "plain" => 1, _ => 2 };
     vaults.sort_by(|(a, ..), (b, ..)| rank(&a.kind).cmp(&rank(&b.kind)).then(b.notes.cmp(&a.notes)).then_with(|| a.path.cmp(&b.path)));
-    for (i, (v, ..)) in vaults.iter_mut().enumerate() {
-        v.id = i;
-    }
     let own: Vec<&Vault> = vaults.iter().map(|x| &x.0).filter(|v| v.kind != "worktree").collect();
     let s = Summary { vaults: own.len(), worktrees: vaults.len() - own.len(), notes: own.iter().map(|v| v.notes).sum(), bytes: own.iter().map(|v| v.bytes).sum() };
     let last: serde_json::Value = std::fs::read_to_string(dir.join("vaults.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let last_id: HashMap<&str, u64> = last["vaults"].as_array().into_iter().flatten().filter_map(|v| Some((v["path"].as_str()?, v["id"].as_u64()?))).collect();
     // the notes, one file per vault: each written to a temp file and renamed over the old one, so a reader sees a whole file, never half
-    // (ids follow this run's order; files past the new count are removed afterwards, the folder is never emptied).
-    // Every body is made before the first is written: a vault whose id moved takes its notes from its old file.
+    // (the files of vaults that are gone are removed afterwards, the folder is never emptied). Every body is made before
+    // the first is written: an index older than #153 has other ids, and a vault takes its notes from its old file.
     let vd = dir.join("vaults");
     let _ = std::fs::create_dir_all(&vd);
-    let n_vaults = vaults.len();
     let made: Vec<(Vault, Option<Vec<u8>>)> = each(vaults, threads, |(v, real, notes)| {
         let end = tail(&v);
         if ends_with(&vd.join(format!("{}.json", v.id)), &end) {
@@ -318,10 +326,9 @@ pub fn index(found: Vec<PathBuf>, out: &Path, threads: usize) -> Summary {
             write_atomic(&vd.join(format!("{}.json", v.id)), b);
         }
     }
+    let files: HashSet<String> = made.iter().map(|(v, _)| format!("{}.json", v.id)).collect();
     for e in std::fs::read_dir(&vd).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().to_string();
-        let keep = n.strip_suffix(".json").and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| i < n_vaults);
-        if !keep {
+        if !files.contains(e.file_name().to_string_lossy().as_ref()) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -386,7 +393,7 @@ pub fn note_text(out: &Path, p: &str) -> Option<String> {
 
 /// OUT/meta/vaults/<id>.json, for /vaults/<id>.json (the id is digits only).
 pub fn notes_file(out: &Path, id: &str) -> Option<PathBuf> {
-    (!id.is_empty() && id.len() < 8 && id.bytes().all(|b| b.is_ascii_digit())).then(|| out.join("meta").join("vaults").join(format!("{id}.json")))
+    (!id.is_empty() && id.len() < 18 && id.bytes().all(|b| b.is_ascii_digit())).then(|| out.join("meta").join("vaults").join(format!("{id}.json")))
 }
 
 #[cfg(test)]
@@ -434,7 +441,8 @@ mod tests {
         assert_eq!((s.vaults, s.worktrees, s.notes), (1, 1, 2), "one vault, one worktree copy; the clone's README is not a note");
         let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("meta/vaults.json")).unwrap()).unwrap();
         let x = &j["vaults"][0];
-        assert_eq!((x["name"].as_str(), x["kind"].as_str(), x["id"].as_u64()), (Some("neo-oracle"), Some("own"), Some(0)));
+        let id = id_of(&v.display().to_string());
+        assert_eq!((x["name"].as_str(), x["kind"].as_str(), x["id"].as_u64()), (Some("neo-oracle"), Some("own"), Some(id)));
         assert_eq!(x["path"], v.display().to_string(), "shown as the walk met it");
         assert_eq!(x["links"], serde_json::json!([d.join("tool").join("ψ").display().to_string()]), "only the ψ that is a link");
         assert_eq!((x["files"].as_u64(), x["skipped_repos"].as_u64()), (Some(3), Some(1)));
@@ -442,13 +450,13 @@ mod tests {
         assert!(x.get("items").is_none(), "the notes live in vaults/<id>.json");
         let w = &j["vaults"][1];
         assert_eq!((w["kind"].as_str(), w["origin"].as_str()), (Some("worktree"), Some(repo.display().to_string().as_str())));
-        let notes: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(notes_file(&out, "0").unwrap()).unwrap()).unwrap();
+        let notes: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(notes_file(&out, &id.to_string()).unwrap()).unwrap()).unwrap();
         let titles: Vec<&str> = notes["items"].as_array().unwrap().iter().map(|i| i[2].as_str().unwrap()).collect();
         assert!(titles.contains(&"Lesson one") && titles.contains(&"inbox"), "{titles:?}");
         // a second run keeps a title without opening the note again
         std::fs::write(v.join("memory/learnings/a.md"), "# Lesson one\nbody!").unwrap();
         index(vec![v.clone()], &out, 2);
-        let notes: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(notes_file(&out, "0").unwrap()).unwrap()).unwrap();
+        let notes: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(notes_file(&out, &id.to_string()).unwrap()).unwrap()).unwrap();
         assert!(notes["items"].as_array().unwrap().iter().any(|i| i[2] == "Lesson one"));
         let note = v.join("memory/learnings/a.md").display().to_string();
         assert_eq!(reveal_target(&out, &note), Some((note.clone(), true)));
@@ -504,28 +512,53 @@ mod tests {
             assert_eq!(content(&after), content(&files(&fresh)), "{what}");
             after.iter().filter(|(k, v)| before.get(*k).map(|b| b.1) != Some(v.1)).map(|(k, _)| k.trim_start_matches("meta/").to_string()).collect()
         };
-        assert_eq!(update("first build").len(), 6);
+        // the notes file of the vault in a repo; vaults.json and the files of some repos, in the order `update` names them
+        let file = |repo: &str| format!("vaults/{}.json", id_of(&d.join(repo).join("ψ").display().to_string()));
+        let list_and = |repos: &[&str]| -> Vec<String> {
+            let mut f: Vec<String> = repos.iter().map(|r| file(r)).chain(["vaults.json".to_string()]).collect();
+            f.sort();
+            f
+        };
+        assert_eq!(update("first build"), list_and(&["a", "b", "c", "w", "empty"]));
         assert!(update("nothing changed").is_empty());
         put("b/ψ/memory/n1.md", "# edited in place\n");
-        assert_eq!(update("a note edited"), ["vaults.json", "vaults/1.json"]);
+        assert_eq!(update("a note edited"), list_and(&["b"]));
         put("b/ψ/data.bin", "12345");
         assert_eq!(update("a file that is no note"), ["vaults.json"]);
         std::fs::rename(d.join("a/ψ/memory/n0.md"), d.join("a/ψ/memory/m0.md")).unwrap();
-        assert_eq!(update("a note renamed"), ["vaults.json", "vaults/0.json"]);
+        assert_eq!(update("a note renamed"), list_and(&["a"]));
+        // c has the most notes now and comes first in the list: every vault keeps its id and its file (#153)
         (5..9).for_each(|i| put(&format!("c/ψ/n{i}.md"), "no heading"));
-        assert_eq!(update("ids move"), ["vaults.json", "vaults/0.json", "vaults/1.json", "vaults/2.json"]);
+        assert_eq!(update("another order"), list_and(&["c"]));
         std::fs::create_dir_all(d.join("z")).unwrap();
         std::os::unix::fs::symlink(d.join("a/ψ"), d.join("z/ψ")).unwrap();
         assert_eq!(update("a link to a vault"), ["vaults.json"]);
-        std::fs::remove_file(out.join("meta/vaults/1.json")).unwrap();
-        assert_eq!(update("a notes file is missing"), ["vaults/1.json"]);
-        std::fs::copy(out.join("meta/vaults/0.json"), out.join("meta/vaults/1.json")).unwrap();
-        assert_eq!(update("a stopped run left another vault's notes"), ["vaults/1.json"]);
+        std::fs::remove_file(out.join("meta").join(file("a"))).unwrap();
+        assert_eq!(update("a notes file is missing"), [file("a")]);
+        std::fs::copy(out.join("meta").join(file("c")), out.join("meta").join(file("a"))).unwrap();
+        assert_eq!(update("another vault's notes in it"), [file("a")]);
         std::fs::remove_file(d.join("a/ψ/memory/n1.md")).unwrap();
         std::fs::write(d.join("w/ψ/new.md"), "x").unwrap();
-        assert_eq!(update("a note deleted, one added"), ["vaults.json", "vaults/1.json", "vaults/4.json"]);
+        assert_eq!(update("a note deleted, one added"), list_and(&["a", "w"]));
         std::fs::remove_dir_all(d.join("b")).unwrap();
-        update("a vault is gone");
+        assert_eq!(update("a vault is gone"), ["vaults.json"]);
+        assert!(!out.join("meta").join(file("b")).exists());
+        // an index of before #153, where an id was the place in the list: the notes move to their new files as they are,
+        // no note is opened again (the titles in the old files say so)
+        let list = out.join("meta/vaults.json");
+        let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+        for (i, v) in j["vaults"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let (old, new) = (out.join(format!("meta/vaults/{i}.json")), out.join(format!("meta/vaults/{}.json", v["id"])));
+            std::fs::write(&old, std::fs::read_to_string(&new).unwrap().replace("# a ", "# old a ").replace("\"a 2\"", "\"kept title\"")).unwrap();
+            std::fs::remove_file(new).unwrap();
+            v["id"] = i.into();
+        }
+        std::fs::write(&list, j.to_string()).unwrap();
+        index(found(), &out, 3);
+        assert_eq!(files(&out).keys().map(|k| k.trim_start_matches("meta/").to_string()).collect::<Vec<_>>(), list_and(&["a", "c", "w", "empty"]));
+        assert!(std::fs::read_to_string(out.join("meta").join(file("a"))).unwrap().contains("kept title"));
+        std::fs::remove_dir_all(&out).unwrap();
+        update("from nothing again");
         // an index written before the sig: the titles are kept, the files written again
         for (name, (mut j, _)) in files(&out) {
             j.as_object_mut().unwrap().remove("sig");
