@@ -4,8 +4,8 @@
 //! (chain₀ = 0, chainₙ = blake2b-128(chainₙ₋₁ ‖ hₙ), where h is the line's hash, the same `h` its rows carry), and every
 //! run appends, for each file it read or recognised, the version it reached:
 //!
-//!   first (h of line 1) · lines · bytes · chain · session · last_ms · path · at · how (read | copy | seed)
-//!   (bytes: of an archive that was read, its size on disk)
+//!   first (h of line 1) · lines · bytes · chain · session · last_ms · path · at · how (read | copy | seed | knew)
+//!   (bytes: of an archive that was read, its size on disk; knew: read by an older index, see KNEW)
 //!
 //! Before a new or changed path is parsed, the ledger answers what it is, wherever it came from:
 //!   same          its whole chain is a known version: a copy, nothing to read (its state says copy_of)
@@ -97,7 +97,7 @@ pub fn resume<'a>(known: &[(String, Version)], states: impl Fn(&str) -> Vec<&'a 
     each_path(&paths, threads, |i, p| {
         let v = &known[i].1;
         let left = [p, &v.path].into_iter().flat_map(&states).find(|s| v.is_of(s) && s.tail_hash.is_some() && s.ctx.says());
-        v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
+        v.ctx(left.map_or_else(|| crate::parse::told(p, v.lines).unwrap_or_default(), |s| (s.ctx.model.clone(), s.ctx.meta.clone())))
     })
 }
 
@@ -133,6 +133,15 @@ pub fn path(out: &Path) -> PathBuf {
 
 const HEAD: &str = "first\tlines\tbytes\tchain\tsession\tlast_ms\tpath\tat\thow";
 
+/// A version that this index has not read: an older one did, and `carry` took rows of it over. It says that the file held more once.
+/// No file is a copy of it: such a file is read, by today's rules.
+pub const KNEW: &str = "knew";
+
+/// The ledger, when it is there and cannot be opened, and why.
+pub fn unreadable(out: &Path) -> Option<(PathBuf, std::io::Error)> {
+    fs::File::open(path(out)).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound).map(|e| (path(out), e))
+}
+
 /// Whether this index has a ledger (one that can be read).
 pub fn exists(out: &Path) -> bool {
     fs::File::open(path(out)).is_ok()
@@ -142,22 +151,22 @@ pub fn exists(out: &Path) -> bool {
 /// of every other line only the first column is looked at.
 pub fn load(out: &Path, only: Option<&HashSet<i64>>) -> Option<Ledger> {
     let mut l = Ledger::default();
-    l.entries = read(out, |first| only.is_none_or(|o| o.contains(&first)), |v| l.add(v))?;
+    l.entries = read(out, |first| only.is_none_or(|o| o.contains(&first)), |v, how| if how != KNEW { l.add(v) })?;
     l.sort();
     Some(l)
 }
 
-/// All versions that the files at these paths have had.
-pub fn load_of(out: &Path, paths: &HashSet<&str>) -> Ledger {
+/// All of these versions that its files have had, KNEW too.
+pub fn load_of(out: &Path, these: impl Fn(&Version) -> bool) -> Ledger {
     let mut l = Ledger::default();
-    let all = |v: Version| if paths.contains(v.path.as_str()) { l.by_first.entry(v.first).or_default().push(v) };
+    let all = |v: Version, _: &str| if these(&v) { l.by_first.entry(v.first).or_default().push(v) };
     l.entries = read(out, |_| true, all).unwrap_or(0);
     l.sort();
     l
 }
 
 /// Each version of the ledger whose first line is wanted. How many lines it has.
-fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Version)) -> Option<usize> {
+fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Version, &str)) -> Option<usize> {
     let mut r = BufReader::with_capacity(1 << 20, fs::File::open(path(out)).ok()?);
     let (mut buf, mut entries) = (Vec::new(), 0);
     r.read_until(b'\n', &mut buf).ok()?; // the header
@@ -178,12 +187,12 @@ fn read(out: &Path, wanted: impl Fn(i64) -> bool, mut version: impl FnMut(Versio
             continue; // torn by a crash, maybe with the next one behind it: the rest of the ledger still holds
         }
         let (Ok(lines), Ok(bytes), Some(chain)) = (c[1].parse(), c[2].parse(), unhex(c[3])) else { continue };
-        version(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() });
+        version(Version { first, lines, bytes, chain, session: c[4].to_string(), last_ms: c[5].parse().ok(), path: c[6].to_string() }, c[8]);
     }
 }
 
-/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed. Err: they could not
-/// be written.
+/// Append versions, each line written whole; `how`: read (parsed this run), copy (recognised, not read), seed, KNEW. Err: they could
+/// not be written.
 pub fn append(out: &Path, vs: &[(Version, &str)]) -> Result<(), String> {
     let p = path(out);
     let mut lines = if p.exists() { String::new() } else { format!("{HEAD}\n") };

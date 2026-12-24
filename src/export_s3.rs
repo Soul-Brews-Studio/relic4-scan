@@ -427,14 +427,14 @@ pub fn run_with(o: &Opts, on: &mut dyn FnMut(&Item)) -> Result<Summary, String> 
         };
         let month = month_of(&t.key);
         // Only the file that was sealed goes: another one must not replace a good copy, nor pass for one. Nor does a month that
-        // lacks rows here that it had, unless the copy there is known to lack the same ones. How many rows the two have says
-        // nothing: others can have come in since.
+        // lacks rows here, unless the copy there is known to lack the same ones, or more of them: those of the same files that went
+        // away. How many rows the two have says nothing: others can have come in since.
         let bad = month.as_ref().filter(|_| action != "same").and_then(|m| {
             let lacks = || {
-                let here = seal_of(&ours, m, Some(size))?["lacks"].take();
-                let there = seal_there(None, m, remote.as_deref(), held).map(|mut s| s["lacks"].take());
-                (status == 200 && !here.is_null() && there != Some(here.clone()))
-                    .then(|| format!("it lacks {} here that it had", crate::manifest::rows(here["rows"].as_u64().unwrap_or(0))))
+                let lost = |s: serde_json::Value| serde_json::from_value::<crate::manifest::Lost>(s["lacks"].clone()).ok();
+                let here = lost(seal_of(&ours, m, Some(size))?)?;
+                let same = seal_there(None, m, remote.as_deref(), held).and_then(lost).is_some_and(|there| here.within(&there));
+                (status == 200 && !same).then(|| format!("it lacks {} here that were lost", crate::manifest::rows(here.rows)))
             };
             crate::manifest::as_sealed(&o.out, m).err().or_else(lacks)
         });

@@ -8,6 +8,11 @@
 use std::fs;
 use std::path::Path;
 
+/// When a month ("2026-10") begins in Bangkok, in ms; "undated" has no beginning.
+pub(crate) fn begins(month: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(&format!("{month}-01T00:00:00+07:00")).map_or(i64::MIN, |t| t.timestamp_millis())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Range {
     pub from: String, // "YYYY-MM-DD", inclusive; "" = no lower bound

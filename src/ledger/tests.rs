@@ -38,6 +38,22 @@ fn answers_same_update_past_changed_never() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// What only an older index has read is no version that a file can be a copy of: this one has yet to read it.
+#[test]
+fn a_version_that_only_an_older_index_knew_is_none_to_copy() {
+    let d = tmp("knew");
+    let a = d.join("a.jsonl");
+    fs::write(&a, body(3, "hello")).unwrap();
+    let ap = a.to_str().unwrap();
+    let ctx = crate::parse::parse_file(ap, &crate::parse::Ctx::default(), false, &crate::parse::Stats::default(), &mut |_| {}).unwrap();
+    append(&d, &[(Version::of(ap, &ctx), KNEW)]).unwrap();
+    assert_eq!(answer(&load(&d, None).unwrap(), ap), Answer::Never);
+    assert_eq!(load_of(&d, |_| true).by_first.len(), 1);
+    append(&d, &[(Version::of(ap, &ctx), "read")]).unwrap();
+    assert_eq!(answer(&load(&d, None).unwrap(), ap), Answer::Same(Version::of(ap, &ctx)));
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_run_skips_copies_reads_updates_from_the_known_version_and_keeps_the_rows() {
     let d = tmp("run");

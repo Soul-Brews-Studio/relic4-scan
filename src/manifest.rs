@@ -26,7 +26,7 @@
 //! month has the same as `lacks`: it goes to a store with a copy of the file, and tells there which rows that copy lacks.
 //! `relic-scan seals --accept 2026-07` takes such a month as it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,8 @@ use crate::parse::merge::{open_month, unreadable};
 mod check;
 mod loss;
 pub use check::{check, packed, placed, say, say_unread, settled, take, verify, Changed, Now};
-pub use loss::{accept, lost, still_lack, Lacks, Lost};
+pub use loss::{accept, advice, give_up, lost, still_lack, Lacks, Lost};
+pub(crate) use loss::{after_carry, as_list, keep, lack, All, Older, Seen};
 use loss::{copy_of, kept};
 pub(crate) use check::{announce, as_sealed, before_merge, begin_carry, end_carry, meanwhile, way_on};
 
@@ -77,7 +78,28 @@ struct File {
     out: String,
     months: Vec<Entry>,
     /// always written, so that a list without it is one of an older version
-    lost: Option<loss::All>,
+    lost: Option<All>,
+    /// by month
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    carried: BTreeMap<String, Brought>,
+}
+
+/// What older indexes have brought into a month.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Brought {
+    /// so many rows that no transcript on disk gave
+    rows: u64,
+    /// the files that the month had there, by their keys, and those that nobody misses any more: when another index has lost one of
+    /// them, its rows are not missing here
+    files: BTreeSet<String>,
+}
+
+impl File {
+    fn lacks(&mut self, lost: All) {
+        self.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).cloned());
+        self.lost = Some(lost);
+    }
 }
 
 pub fn path(out: &Path) -> PathBuf {
@@ -282,8 +304,8 @@ fn renew(out: &Path, now: &str, found: &[Changed], again: bool, still: Still) ->
     all.months = entries(out, now, &before)?;
     check::as_found(out, found, &before, &all.months)?;
     let lost = loss::count(all.lost.take().unwrap_or_default(), found, (&before, &all.months), again);
-    all.months.iter_mut().for_each(|e| e.lacks = lost.get(&e.month).map(|l| Lost { rows: l.rows, at: l.at, ..Default::default() }));
-    (all.version, all.out, all.lost) = (1, out.display().to_string(), Some(lost));
+    all.lacks(lost);
+    (all.version, all.out) = (1, out.display().to_string());
     write(out, &all, still)
 }
 

@@ -125,7 +125,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let (again, mut months_changed) = (crate::manifest::anew(outp), crate::manifest::check(outp, !dry_run).unwrap_or_else(|e| fail(e)));
     crate::manifest::say("run", &months_changed, again);
     for l in crate::manifest::still_lack(outp, &months_changed) {
-        eprintln!("run: {l}; `relic-scan seals --verify` says what to do");
+        eprintln!("run: {l}; `relic-scan seals --verify{}` says what to do", crate::out_flag(outp));
     }
     if dry_run {
         crate::manifest::say_unread("run", outp);
@@ -468,11 +468,8 @@ fn ask_once(st: &mut HashMap<String, state::FileState>, threads: usize) {
     let t = std::time::Instant::now();
     let said = ledger::each_path(&old, threads, |_, p| {
         let s = &st[p];
-        let as_it_was = std::fs::metadata(p).is_ok_and(|m| m.ino() == s.ino && m.len() == s.ctx.offset) || s.is_start_of(p);
-        as_it_was.then(|| {
-            let (model, meta) = parse::told(p, s.ctx.lines);
-            state::FileState::of(p, (s.dev, s.ino, s.size), parse::Ctx { model, meta, ..s.ctx.clone() }, s.copy_of.clone())
-        })
+        let (model, meta) = s.is_start_of(p).then(|| parse::told(p, s.ctx.lines)).flatten()?;
+        Some(state::FileState::of(p, (s.dev, s.ino, s.size), parse::Ctx { model, meta, ..s.ctx.clone() }, s.copy_of.clone()))
     });
     let n = said.iter().flatten().count();
     old.into_iter().zip(said).for_each(|(p, s)| { s.and_then(|s| st.insert(p, s)); });

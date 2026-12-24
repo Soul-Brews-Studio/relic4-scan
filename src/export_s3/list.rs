@@ -75,15 +75,16 @@ pub(super) fn differ(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 /// The seals for the store: the list from here, but of each month that the store holds (`there`) the seal of its object, if one is
-/// known. A sealed month that it does not hold is not in it, nor what the months lack here: the seal of each object says that of it.
+/// known. A sealed month that it does not hold is not in it, nor what the months lack here, which the seal of each object says of it,
+/// nor what a carry has brought here.
 pub(super) fn seals_of_store(here: &[u8], there: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<u8> {
     let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(here) else { return here.to_vec() };
-    let lost = all.as_object_mut().and_then(|l| l.remove("lost"));
+    let of_here = all.as_object_mut().map_or(vec![], |l| ["lost", "carried"].iter().filter_map(|k| l.remove(*k)).collect());
     let Some(months) = all["months"].as_array_mut() else { return here.to_vec() };
     let open = months.iter().filter(|m| !is_seal(m) && !there.contains_key(m["month"].as_str().unwrap_or("")));
     let mut v: Vec<serde_json::Value> = open.chain(there.values().flatten()).cloned().collect();
     v.sort_by(|a, b| a["month"].as_str().cmp(&b["month"].as_str()));
-    if v == *months && lost.is_none_or(|l| l == serde_json::json!({})) {
+    if v == *months && of_here.iter().all(|l| *l == serde_json::json!({})) {
         return here.to_vec();
     }
     *months = v;

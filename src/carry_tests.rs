@@ -5,8 +5,12 @@ use arrow::datatypes::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
 /// The older index was made while this machine had another name.
-fn renamed() -> Option<(String, String)> {
-    Some(("old@name".into(), "t@x".into()))
+fn renamed() -> Option<(Vec<String>, String)> {
+    Some((vec!["old@name".into()], "t@x".into()))
+}
+/// Where the files of Claude are, as a run names them.
+fn folder(h: &Home, dir: &str) -> Option<String> {
+    Some(h.path(dir).display().to_string())
 }
 pub(crate) fn uuid(n: u32) -> String {
     format!("{n:08}-0000-4000-8000-000000000000")
@@ -144,7 +148,7 @@ fn rows_nothing_on_disk_gives_any_more_are_carried_over_and_no_others() {
     without(&new, "read early");
     let fresh = h.rows(&new);
 
-    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0, renamed: renamed() };
+    let want = Carried { gone: 5, sessions: 3, read: 2, unread: 1, files: 3, lent: 0, renamed: renamed(), unread_in: folder(&h, &format!("mirror/{P}")), lacks: vec![] };
     let bytes = |d: &Path| fs::read(d.join("2026-12.parquet")).unwrap();
     let (old_was, new_was) = (bytes(&old), bytes(&new));
     assert_eq!(carry(&old, &new, 2, true).unwrap(), want);
@@ -183,10 +187,10 @@ fn a_fresh_index_of_one_kind_or_of_some_days_takes_no_other_rows() {
     fs::remove_file(h.path(&a)).unwrap();
 
     let claude = h.index("claude", "t@x", &["claude"], &[]);
-    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, unread: 1, files: 1, ..Default::default() });
+    assert_eq!(carry(&old, &claude, 2, false).unwrap(), Carried { gone: 2, sessions: 1, unread: 1, files: 1, unread_in: folder(&h, ".gemini/tmp/x/chats"), ..Default::default() });
     let day = h.index("day", "t@x", &[], &[]);
     fs::write(day.join("_range"), "2026-12-01\t2026-12-01\t2026-12-01\n").unwrap();
-    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, unread: 1, files: 2, ..Default::default() });
+    assert_eq!(carry(&old, &day, 2, true).unwrap(), Carried { gone: 2, sessions: 2, unread: 1, files: 2, unread_in: folder(&h, P), ..Default::default() });
 }
 
 /// The old index may go on while the fresh one is made and compared: what it read since is no loss, the next run reads it.
@@ -200,10 +204,45 @@ fn rows_the_fresh_index_has_not_read_yet_are_no_loss() {
     std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(h.path(&f(1))).unwrap(), line(1, 2, "grown since").as_bytes()).unwrap();
     h.write(&f(2), &[line(2, 1, "a new file")]);
     let old = h.index("old", "t@x", &[], &[]);
-    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { unread: 2, ..Default::default() });
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { unread: 2, unread_in: folder(&h, P), ..Default::default() });
     h.index("new", "t@x", &[], &[]);
     assert_eq!(h.rows(&new), h.rows(&old));
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried::default());
+}
+
+/// A file that the new index has not met at all can have lost lines by now, as when a session began while the command was at work
+/// and was rewritten: the lines that it holds are read by the next run, and no run gives the others.
+#[test]
+fn a_file_the_fresh_index_has_not_met_is_looked_into() {
+    let h = Home::new("unmet");
+    let f = |n: u32| format!("{P}/{}.jsonl", uuid(n));
+    h.write(&f(1), &[line(1, 1, "first")]);
+    let new = h.index("new", "t@x", &[], &[]);
+    h.write(&f(2), &[line(2, 1, "stays"), line(2, 2, "rewritten since")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    h.write(&f(2), &[line(2, 1, "stays")]);
+    assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, unread: 1, unread_in: folder(&h, P), ..Default::default() });
+    h.index("new", "t@x", &[], &[]);
+    assert_eq!(h.rows(&new), h.rows(&old));
+}
+
+/// An agent's home inside another's (a job of Claude with a Codex of its own) is read with the outer one, so `--kind claude` has it.
+#[test]
+fn a_home_inside_another_is_of_the_kind_of_both() {
+    let h = Home::new("nested");
+    let (inner, codex) = (format!(".claude/jobs/j/.codex/sessions/rollout-2026-12-01T01-00-00-{}.jsonl", uuid(1)), format!(".codex/sessions/rollout-2026-12-01T01-00-00-{}.jsonl", uuid(2)));
+    let said = |n: u32| format!(r#"{{"timestamp":"2026-12-01T01:0{n}:00.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"c{n}"}}]}}}}"#) + "\n";
+    h.write(&inner, &[said(1)]);
+    h.write(&codex, &[said(2)]);
+    h.write(&format!("{P}/{}.jsonl", uuid(3)), &[line(3, 1, "stays")]);
+    let (all, claude) = (h.index("all", "t@x", &[], &[]), h.index("claude", "t@x", &["claude"], &[]));
+    assert!(h.rows(&claude).iter().any(|r| r.starts_with("codex c1 ")), "{:?}", h.rows(&claude));
+    [&inner, &codex].into_iter().for_each(|f| fs::remove_file(h.path(f)).unwrap());
+    let new = h.index("new", "t@x", &["claude"], &[]);
+    assert_eq!(carry(&claude, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
+    let new = h.index("newer", "t@x", &["claude"], &[]);
+    assert_eq!(carry(&all, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, unread: 1, files: 1, unread_in: folder(&h, ".codex/sessions"), ..Default::default() });
+    assert_eq!(h.rows(&new), h.rows(&claude));
 }
 
 /// An old month that pyarrow or DuckDB wrote again (#143): the inside of a list is called `element` there, not `item`; and one
@@ -233,7 +272,7 @@ fn an_old_month_another_tool_wrote_is_carried_over_too() {
     assert_eq!(h.rows(&new), [format!("claude gone t@x:{}:1", f(2)), format!("claude stays t@x:{}:1", f(1))]);
 }
 
-fn put(b: RecordBatch, name: &str, c: StringArray) -> RecordBatch {
+fn put(b: RecordBatch, name: &str, c: impl Array + 'static) -> RecordBatch {
     let at = b.schema().index_of(name).unwrap();
     let mut cols = b.columns().to_vec();
     cols[at] = Arc::new(c);
@@ -364,6 +403,7 @@ fn a_row_without_a_session_is_of_the_one_its_file_is_named_for() {
         RecordBatch::try_new(b.schema(), cols).unwrap()
     });
     without_a_session(&old);
+    manifest::build_at(&old, &manifest::bangkok_month());
     fs::remove_file(h.path(&f(2))).unwrap();
     let new = h.index("new2", "t@x", &[], &["/mirror"]);
     assert_eq!(carry(&old, &new, 2, false).unwrap(), Carried { gone: 1, sessions: 1, files: 1, ..Default::default() });
@@ -542,3 +582,5 @@ fn a_wrong_folder_is_an_error() {
 
 #[path = "carry_known_tests.rs"]
 mod known;
+#[path = "carry_lost_tests.rs"]
+mod lost;

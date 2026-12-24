@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 use crate::parse::Ctx;
@@ -71,7 +71,8 @@ impl FileState {
         let (end, n) = (self.ctx.offset, self.ctx.offset.min(PREFIX));
         hash_at(&f, 0, self.prefix_len) == Some(self.prefix_hash) && match self.tail_hash {
             Some(h) => hash_at(&f, end - n, n) == Some(h),
-            None => end == 0 || hash_at(&f, end - 1, 1) == Some(crate::engine::key(b"\n")),
+            // (or it is the same file, and as long: its last line had no end)
+            None => end == 0 || hash_at(&f, end - 1, 1) == Some(crate::engine::key(b"\n")) || f.metadata().is_ok_and(|m| (m.ino(), m.len()) == (self.ino, end)),
         }
     }
 }

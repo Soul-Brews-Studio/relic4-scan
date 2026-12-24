@@ -150,8 +150,8 @@ fn tell(meta: &mut engine::SessMeta, r: &serde_json::Map<String, serde_json::Val
 }
 
 /// What the first `lines` lines of a file say of its session, as a parse would have left it: the model of the last turn and
-/// the rest. Nothing when the file cannot be read.
-pub(crate) fn told(path: &str, lines: i64) -> (String, engine::SessMeta) {
+/// the rest. None when the file cannot be read.
+pub(crate) fn told(path: &str, lines: i64) -> Option<(String, engine::SessMeta)> {
     let (mut n, mut turn, mut meta) = (0, String::new(), engine::SessMeta::default());
     each_line(path, 0, 8 << 20, &AtomicU64::new(0), &mut |line| {
         n += 1;
@@ -165,8 +165,8 @@ pub(crate) fn told(path: &str, lines: i64) -> (String, engine::SessMeta) {
             }
         }
         true
-    });
-    (turn, meta)
+    })?;
+    Some((turn, meta))
 }
 
 /// Every complete line of a file from `from`, in chunks of `want` bytes, cut exactly as a whole-file read would

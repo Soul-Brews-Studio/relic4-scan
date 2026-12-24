@@ -236,29 +236,43 @@ fn a_month_that_lost_rows_here_does_not_replace_its_copy() {
     let whole = fs::read(&list).unwrap();
     let mut seals: serde_json::Value = serde_json::from_slice(&whole).unwrap();
     let july = seals["months"].as_array().unwrap().iter().position(|m| m["month"] == "2026-07").unwrap();
-    seals["months"][july]["lacks"] = serde_json::json!({"rows": 7, "at": 1});
+    seals["months"][july]["lacks"] = serde_json::json!({"rows": 7, "at": 1, "files": ["a"]});
     seals["lost"] = serde_json::json!({"2026-07": {"rows": 7, "at": 1}, "2026-06": {"rows": 2, "at": 1}});
+    seals["carried"] = serde_json::json!({"2026-07": {"rows": 3, "files": ["of this folder"]}});
     fs::write(&list, seals.to_string()).unwrap();
     let first = s.says();
     for how in ["", "overwrite", "verify"] {
         let (acts, r) = go(&s, how);
         assert_eq!((acts[0].as_str(), r.changed, r.refused + r.differs, s.says()), ("changed p/2026-07.parquet", 1, 0, first.clone()), "{how}: {r:?}");
-        assert!(r.notes.contains(&"2026-07: it lacks 7 rows here that it had: not sent, and what the store has stays".to_string()), "{r:?}");
+        assert!(r.notes.contains(&"2026-07: it lacks 7 rows here that were lost: not sent, and what the store has stays".to_string()), "{r:?}");
     }
     // without a copy there it is the best there is. That copy lacks the same rows, so the next one can replace it
     s.put("2026-07.parquet", None);
     assert_eq!(go(&s, "").0[0], "upload p/2026-07.parquet");
     let there = s.json("meta/months.json");
-    assert!(there["months"][1]["lacks"]["rows"] == 7 && there["lost"].is_null(), "it is said of the copy there, and nothing of what only this folder lacks: {there}");
+    assert!(there["months"][1]["lacks"]["rows"] == 7 && there["lost"].is_null() && there["carried"].is_null(),
+            "it is said of the copy there, and nothing of what only this folder lacks or was given: {there}");
     let good = s.store.lock().unwrap().get(&at("2026-07.parquet")).unwrap().1.clone();
     s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
     assert_eq!((go(&s, "").0[0].as_str(), go(&s, "overwrite").0[0].as_str()), ("no hash p/2026-07.parquet", "upload p/2026-07.parquet"));
     assert_eq!(s.store.lock().unwrap().get(&at("2026-07.parquet")).unwrap().1, good);
-    // more are missed here
-    seals["months"][july]["lacks"] = serde_json::json!({"rows": 8, "at": 2});
-    fs::write(&list, seals.to_string()).unwrap();
-    s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
-    assert_eq!(go(&s, "overwrite").0[0], "changed p/2026-07.parquet");
+    // what it lacks here against what the copy there lacks: rows and the files that they were in. When each was found says nothing
+    for (rows, files, there_rows, there, goes) in [
+        (5, &["a"][..], 7, &["a"][..], "upload"), // a new index has some of them again
+        (8, &["a"], 7, &["a"], "changed"),        // more are missed here
+        (3, &["b"], 7, &["a"], "changed"),        // others
+        (7, &["a", "b"], 7, &["a"], "changed"),   // and others too
+        (4, &["b"], 9, &["a", "b"], "upload"),    // one of the two files is back here
+        (4, &[], 4, &[], "changed"),              // nobody knows which
+    ] {
+        s.put("2026-07.parquet", None);
+        for (at_, rows, files, want) in [(1, there_rows, there, "upload"), (2, rows, files, goes)] {
+            seals["months"][july]["lacks"] = serde_json::json!({"rows": rows, "at": at_, "files": files, "older": rows});
+            fs::write(&list, seals.to_string()).unwrap();
+            assert_eq!(go(&s, "overwrite").0[0], format!("{want} p/2026-07.parquet"), "{files:?} here and {there:?} there");
+            s.store.lock().unwrap().get_mut(&at("2026-07.parquet")).unwrap().1.clear();
+        }
+    }
     // and once it has its rows again, it goes as usual
     s.put("2026-07.parquet", Some(b"another file"));
     fs::write(&list, &whole).unwrap();

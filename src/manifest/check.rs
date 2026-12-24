@@ -16,6 +16,9 @@ use std::collections::HashSet;
 pub(super) const WAY_BACK: &str = "A run reads a transcript again only when it changed, so they do not come back by themselves: make a new index and \
                         `relic-scan carry` this one into it. If you have a copy of the file, put it alone into another folder and carry that \
                         one too (AGENTS.md)";
+/// And those that this index never had: an older one had lost them when it was carried into this one.
+pub(super) const NOT_ON_DISK: &str = "No transcript that this index has read has them. If you have a copy of the month's file from before they were lost, put it alone into \
+                        another folder and `relic-scan carry` that one into this index (AGENTS.md)";
 
 /// Without a state and a ledger it is otherwise.
 const ALL_AGAIN: &str = "Nothing here says which transcripts were read, so all of them are read again, and the rows of those that are on disk come back";

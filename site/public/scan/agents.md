@@ -48,7 +48,7 @@ Paths are relative to `~/.relic-scan`. Month files hold the rows; `meta/` holds 
 | `YYYY-MM.parquet` | message, thinking block, tool call or result | `sid`, `engine`, `ts`, `ts_th` (Bangkok), `role` (user, assistant, thinking), `kind` (call, result), `name` (tool), `text`, `body`, `err`, `sources`, `model`, `msg_id`, `out_tokens`, `in_tokens`, `cache_read`, `cache_write` |
 | `meta/sessions.parquet` | session | `sid`, `parent_sid`, `tier` (main, subagent, workflow-agent), `cat` (repo), `proj`, `first_ts`, `last_ts`, `last_ms`, `n_rows`, `user_text`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`, `tool_errors`, `cwd` (where the session began), `title` (its newest `custom-title`), `branch`, `version` (the agent's own, on its newest line that names one; NULL where none does), `via`, `chat`, `from_user` (the channel plugin, room and sender of the session's first channel message, e.g. `plugin:discord:discord`), `models` (the models that answered, most answers first) and `model_msgs` (their answer counts), `in_tokens`, `out_tokens`, `cache_read_tokens`, `cache_write_tokens` (summed over the session's API responses, each once; 0 where the transcript records none), `copies` (transcripts of it on disk; 0 when they were deleted) |
 | `meta/files.parquet`, `meta/jsonl.parquet` | transcript file | path, home, size, verdict |
-| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only), `file_hash` (of a sealed month: blake2b-16 of the file as the last run left it, so other text under the same keys shows too), `lacks` (only of a month in `lost`: the same as there, so that the entry of its copy in a store says it too). `relic-scan seals --verify` reads each month again and checks it. Beside `months`, and only when there is one: `lost`, the months that lack rows they had, `{"2026-07": {"rows": 120, "at": <unix seconds when that was found>}}` (`_lost.json` is a copy of it, as an older version that writes the list leaves it out) |
+| `meta/months.json` | month file | `month`, `rows`, `first_ts`, `max_ts`, `keys` (hash of the row keys: equal manifests, equal rows), `late_rows` (rows this run added at or before the month's previous newest time; normally 0), `sealed` (before the current Bangkok month), `sealed_at`/`sealed_rows`/`sealed_keys`/`resealed` (the month's seal: when it was first seen closed, its rows and key hash then, and how many times a late row made it seal again; the month file is made read-only), `file_hash` (of a sealed month: blake2b-16 of the file as the last run left it, so other text under the same keys shows too), `lacks` (only of a month in `lost`: the same as there, so that the entry of its copy in a store says it too). `relic-scan seals --verify` reads each month again and checks it. Beside `months`, and only when there is one: `lost`, the months that lack rows they had, `{"2026-07": {"rows": 120, "at": <unix seconds when that was found>, "files": [...]}}`: `files` are the `keys` of the month's files that went away (`?` and a time for one whose keys no list had), and nothing is missing when all of them are back; `more`: rows have come in since; `older`: how many of the rows an older index had lost that was carried into this one (`_lost.json` is a copy of it, as an older version that writes the list leaves it out). And `carried`, when `carry` has filled the month: `rows` (how many it brought) and `files` (the `keys` that the month's file had in the older indexes; when one of them loses that file later, nothing is missing here). The list in a store has neither |
 | `meta/vaults.json`, `meta/vaults/<id>.json` | ψ vault, and its notes | plain JSON: id (a number made from the vault's path, so it stays the same), name, path, kind, notes, sections; notes as `[path, section, title, bytes, mtime_ms]` |
 
 **Start here: count everything once, by what it is.** The total is the number the app shows on Smart Scan; report a
@@ -114,23 +114,30 @@ cwd, title, branch and version if the file was deleted earlier. Until v26.12.23-
 new rows of a Codex turn that was under way then have no `model`; and a rollout
 that grew right before Codex archived it lacks its last messages. Until then a Codex rollout without its first line had rows with
 an empty `sid`, or its parent's if it was a fork. An empty one gets the id in the file's name when its month is written again, and in
-`carry`; the parent's goes only when the file is read again from its start. A run
+`carry`; the parent's goes only when the file is read again from its start. Until then, too, a resumed or forked session that was read
+in a later run than the one it came from had only its own rows: not those that both have, and so a later beginning. A run
 (with `--full` too) reads a file again only when it has changed, so the current shape needs an index made from scratch.
 Make it beside the old one, because a fresh index knows only the files of today; `carry` adds the rows and the sessions of the
 files that are gone, with what a rewritten file no longer says of its session or of a response, and leaves out what is still on disk
 (`--dry-run` only counts). A row that both have stays as the new index read it. No run can write the old index while it is read. Codex
-tool results from before #105, stored as JSON with their images in it, come along as their text. As one command:
+tool results from before #105, stored as JSON with their images in it, come along as their text. Stop the job that runs `relic-scan`
+first, if you have one, and start it again afterwards. As one command:
 
 ```sh
 NEW=~/.relic-scan.new OLD=~/.relic-scan.old-$(date +%Y%m%d-%H%M%S)
-mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
-  relic-scan run --out $NEW && relic-scan carry ~/.relic-scan --out $NEW &&
-  mv ~/.relic-scan $OLD && mv $NEW ~/.relic-scan && touch ~/.relic-scan/*.parquet
+mkdir -p "$NEW" && { cp ~/.relic-scan/_config.json "$NEW"/ || true; } &&
+  relic-scan run --out "$NEW" && relic-scan carry ~/.relic-scan --out "$NEW" &&
+  mv ~/.relic-scan "$OLD" && [ ! -e ~/.relic-scan ] && mv "$NEW" ~/.relic-scan && touch ~/.relic-scan/*.parquet
 ```
 
 - Each step runs only if the one before it went well. `carry` stops while a run writes the old index, or when one of its months cannot
   be read: the live index is still in its place then. Give the command again; `run` and `carry` add only what is new. A `$NEW` that an
   older version made is no start: move it away first.
+- If it was stopped between its two `mv`, there is no `~/.relic-scan`, and `carry` finds no month files: `mv ~/.relic-scan.new
+  ~/.relic-scan` ends it. A run that is at work during the two ends with an error, and the next one reads what it had read; one that
+  begins between them makes a `~/.relic-scan` of its own, and the command stops there: give it again.
+- Rows that are left out because "this index has not read them" are of files on disk, but not where the new index looks. If the old one had
+  them from another `--root`, one `relic-scan run --root THAT --out "$NEW"` takes them in for good; do it before the two `mv`.
 - Give `run` the flags of your usual run (`--root`, `--exclude`, `--depth`), and `--agent` with the name in the old rows (`select
   distinct machines from '*.parquet'`). Without it the new index is named after this machine as it is called today; `carry` says so, and
   a job that gives the old name is refused from then on.
@@ -138,12 +145,19 @@ mkdir -p $NEW && { cp ~/.relic-scan/_config.json $NEW/ || true; } &&
   3 days.
 - If you do not switch at once, do `run` and `carry` again right before the two `mv`: what the old index read since then may be deleted
   by now.
-- Indexes made with `--kind` or for some days lie inside the old folder (`ls -d $OLD/*/_state.tsv`): move them back.
+- Indexes made with `--kind` or for some days lie inside the old folder (`ls -d "$OLD"/*/_state.tsv`): move them back. To make one of them
+  anew, put its folder (`~/.relic-scan/claude`) in the place of `~/.relic-scan` in the command, and give `run` its `--kind`.
+- If `~/.relic-scan` is a link to another disk, the command moves the link, and the new index is on the disk of your home folder: move it
+  to the other one afterwards, and link it again.
 - The `touch` is for relic-extract, which cuts a month again only when its file is newer than the part it has. It changes no seal.
 - The new index has seals and a scan log of its own: `sealed_at` is the day it was made, a month with carried rows counts them as late,
   and `relic-scan log` begins anew. The old ones are in `$OLD`.
 - Sealed months now differ from their copies in S3, so an export of them needs `--overwrite`: only after `carry`, as the copies there can
   hold rows of transcripts that are deleted by now.
+- If the old index had lost rows of a month, the new one lacks those that no transcript gives any more. `carry` says how many, and no
+  export replaces the copy of that month until you carry a copy of its file too (see below) or `seals --accept` the month. The number is
+  mostly right and sometimes too high; it is too low when a transcript was written again with other lines, but then too the loss is said.
+  Is each transcript that the old one had read still there, then nothing is missing, and it says nothing.
 
 **A month file that is gone, cut or damaged.** A run reads a transcript again only when it changed, so what the file held does not
 come back by itself. If you have the file as the last run left it, and no run has been since, put it back, and nothing is missing.
@@ -212,7 +226,7 @@ mode 600; a file others can read is refused), which is what an app started from 
 Only closed (sealed) months go, then `meta/months.json` (the seals) and `export-manifest.json`. Each object stores its sha256 in
 `x-amz-meta-sha256`, so a re-run sends nothing that is already there. A sealed month that differs in the store is refused unless `--overwrite`; both lists then keep what the store has for that month.
 A file that is not the one that was sealed (damaged, or changed since the last run) is not sent, not even with `--overwrite`. Nor is a
-month that lacks rows here that it had, unless the copy there lacks the same ones (`lacks` in its entry of `meta/months.json` there):
+month that lacks rows here, its own or those of an index that was carried into it, unless the copy there lacks the same ones, or more of them (`lacks` in its entry of `meta/months.json` there, with the same `files`):
 how many rows the two have says nothing, as others can have come in since. Its line says `changed`, the exit code is 1, and a line at the
 end says why. The copy there is then the one to `carry` from a folder of its own (see above); `no copy` says that the store does not have the month either.
 It differs when a late row sealed it again, and also with the same rows and seal when a run wrote it again: `sources` names another

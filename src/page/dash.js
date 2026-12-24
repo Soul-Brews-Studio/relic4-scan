@@ -85,7 +85,7 @@ function dashHealth() {
   const mirrors = D.homes.filter(h => h.origin !== "own").length;
   const UR = D.unreadable || { count: 0, folders: [] };
   const checks = [
-    ...(LACKS || []).map(l => ["warn", `The month ${esc(l.month)} lacks ${rowsN(l.rows)} that it had (found ${when(l.at)}). They do not come back by themselves: make a new index and carry this one into it. If you have a copy of the month's file, put it alone into another folder and carry that one too. If they are gone for good, relic-scan seals --accept ${esc(l.month)} takes the month as it is.`, ["/scans", "the runs"]]),
+    ...(LACKS || []).map(l => ["warn", `T${esc(l.says.slice(1)).replace(/`([^`]+)`/g, "<code>$1</code>")}.`, ["/scans", "the runs"]]),
     ...CHANGED.map(c => ["info", `The run of ${when(c.at)} found that ${esc(changedText(c))}. ${c.same_keys || !c.had ? "It was taken as it is."
       : "It was taken as it is. If you put it back from a copy, the rows that came after the copy are not in it: make a new index and carry this one into it."}`, [`/scans#${c.i}`, "the run"]]),
     [UR.count ? "warn" : "ok", UR.count ? `${fmt(UR.count)} folders could not be read (no permission), so a transcript inside them is never seen. On macOS, give the terminal or ARRA Relic Scan Full Disk Access to include them.`

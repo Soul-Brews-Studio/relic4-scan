@@ -468,7 +468,8 @@ pub fn month_file(out: &Path, m: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Every month file in OUT, oldest first: {month, bytes, modified_ms} (for the Export view's list of months), and the months that
-/// lack rows they had (for Health): {month, rows, at}.
+/// lack rows (for Health): {month, rows, at, older} and what to say of each. The page can be of an index that is not the default one,
+/// and is read in another folder than the server's.
 pub fn months(out: &Path) -> serde_json::Value {
     let mut v: Vec<(String, u64, i64)> = std::fs::read_dir(out).into_iter().flatten().flatten().filter_map(|e| {
         let n = e.file_name().to_string_lossy().to_string();
@@ -479,5 +480,11 @@ pub fn months(out: &Path) -> serde_json::Value {
         Some((m, md.len(), t))
     }).collect();
     v.sort();
-    serde_json::json!({"out": out.display().to_string(), "lost": crate::manifest::lost(out), "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
+    let at = std::path::absolute(out).unwrap_or(out.into());
+    let lost: Vec<serde_json::Value> = crate::manifest::lost(out).into_iter().map(|l| {
+        let of = std::slice::from_ref(&l);
+        let says: Vec<String> = [l.to_string()].into_iter().chain(crate::manifest::advice(of).map(str::to_string)).chain(crate::manifest::give_up(&at, of)).collect();
+        serde_json::json!({"month": l.month, "rows": l.rows, "at": l.at, "older": l.older, "says": says.join(". ")})
+    }).collect();
+    serde_json::json!({"out": out.display().to_string(), "lost": lost, "months": v.iter().map(|(m, b, t)| serde_json::json!({"month": m, "bytes": b, "modified_ms": t})).collect::<Vec<_>>()})
 }
