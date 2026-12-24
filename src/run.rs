@@ -135,7 +135,10 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         r.loose.retain(|f| kind.contains(&f.agent));
     }
     let t_scan = t0.elapsed().as_secs_f64();
+    let tq=std::time::Instant::now();
     let mut st = state::load(outp);
+    eprintln!("PHASE state::load {:.2}s", tq.elapsed().as_secs_f64());
+    let tq=std::time::Instant::now();
     let (mut new, mut grown, mut rewritten, mut unchanged) = (0u64, 0u64, 0u64, 0u64);
     let mut jobs = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -197,6 +200,8 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
             jobs.push(parse::Job { path: f.path.clone(), size: f.size, verdict: f.verdict.clone(), ctx });
         }
     }
+    eprintln!("PHASE diff-loop {:.2}s ({} files)", tq.elapsed().as_secs_f64(), r.files.len());
+    let tq=std::time::Instant::now();
     let filtered = !only.is_empty() || !kind.is_empty();
     let gone_paths: Vec<&String> = if !kind.is_empty() { vec![] } else {
         st.keys().filter(|k| !seen.contains(*k) && (only.is_empty() || only.iter().any(|o| k.contains(o.as_str())))).collect()
@@ -223,6 +228,7 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         eprintln!("ledger: seeded {} files from the state in {:.1}s -> {}/_ledger.tsv", num(n as u64), tl.elapsed().as_secs_f64(), out);
         ledg = ledger::load(outp);
     }
+    eprintln!("PHASE gone+ledger::load {:.2}s", tq.elapsed().as_secs_f64());
     let mut copies: Vec<(String, ledger::Version)> = vec![];
     let (mut resumed, mut past_changed, mut never) = (0u64, 0u64, 0u64);
     if let Some(l) = ledg.as_ref().filter(|l| l.entries > 0) {
@@ -341,8 +347,12 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
         st.insert(p.clone(), state::FileState { dev, ino, size, ctx: c, prefix_len: plen, prefix_hash: ph,
                                                 copy_of: (v.path != *p).then(|| v.path.clone()) });
     }
+    let tq=std::time::Instant::now();
     ledger::append(outp, &read);
+    eprintln!("PHASE ledger::append {:.2}s", tq.elapsed().as_secs_f64());
+    let tq=std::time::Instant::now();
     state::save(outp, &st);
+    eprintln!("PHASE state::save {:.2}s", tq.elapsed().as_secs_f64());
     let t_parse = t0.elapsed().as_secs_f64() - t_scan;
     let t1 = std::time::Instant::now();
     PHASE.store(4, Relaxed);
@@ -351,17 +361,22 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let _ = std::fs::write(outp.join("meta").join("unreadable.json"),
                            serde_json::json!({"count": unreadable.len(), "folders": unreadable.iter().take(500).collect::<Vec<_>>(),
                                               "files": unopenable.len(), "file_list": unopenable.iter().take(500).collect::<Vec<_>>()}).to_string());
+    let tq=std::time::Instant::now();
     meta::jsonl(outp, &r, &st);
+    eprintln!("PHASE meta::jsonl {:.2}s", tq.elapsed().as_secs_f64());
     // every ψ vault and its notes, as plain JSON (meta/vaults.json)
     let tv = std::time::Instant::now();
     let vs = crate::vault::index(vaults, outp, threads);
     eprintln!("vaults: {} ψ vaults · {} notes · {:.1} GB (+ {} worktree {}) in {:.1}s -> {}/meta/vaults.json", num(vs.vaults as u64),
               num(vs.notes), vs.bytes as f64 / 1e9, num(vs.worktrees as u64), if vs.worktrees == 1 { "copy" } else { "copies" },
               tv.elapsed().as_secs_f64(), out);
+    let tq=std::time::Instant::now();
     let m = meta::build(outp, &agent, &st, threads);
+    eprintln!("PHASE meta::build {:.2}s", tq.elapsed().as_secs_f64());
     let t_meta = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
     crate::manifest::build(outp);
+    eprintln!("PHASE manifest {:.2}s", t2.elapsed().as_secs_f64());
     map::build(outp, &agent);
     let t_map = t2.elapsed().as_secs_f64();
     eprintln!("run: done in {:.1}s · state {} files -> {}/_state.tsv", t0.elapsed().as_secs_f64(), num(st.len() as u64), out);
