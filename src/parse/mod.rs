@@ -132,7 +132,8 @@ pub struct Ctx {
     pub model: String,
     /// where the session ran, its name, branch and version, as far as the lines read say (meta/sessions.parquet)
     pub meta: engine::SessMeta,
-    /// Claude: the last id a line named. A resumed session can begin with the lines of another one, and `session` is that one's
+    /// Claude: the last id a line named. A resumed session can begin with the lines of another one, and `session` is that one's.
+    /// Empty in a file of any other agent, which is of the first one it names
     pub last_session: String,
     /// the newest time of a line (the last line of a file can be older than one before it), and the oldest. None in a state of an
     /// older version
@@ -145,17 +146,22 @@ impl Ctx {
     pub fn says(&self) -> bool {
         !self.model.is_empty() || self.meta != Default::default()
     }
-    /// What one more line says of its session, for meta/sessions.parquet.
-    fn tell(&mut self, eng: &str, r: &serde_json::Map<String, serde_json::Value>, x: &engine::Extract) {
+    /// What one more line of the file at `path` says of its session, for meta/sessions.parquet.
+    fn tell(&mut self, path: &str, eng: &str, r: &serde_json::Map<String, serde_json::Value>, x: &engine::Extract) {
+        if eng == "claude" && !x.sess.is_empty() && x.sess != self.last_session {
+            // another session goes on here. When the name of the file says none, it is that one's from now on: what the lines before
+            // called theirs, and how new they were, is not
+            if !self.last_session.is_empty() && engine::session_named(path).is_empty() {
+                (self.meta.title, self.newest_ms) = Default::default();
+            }
+            self.last_session.clone_from(&x.sess);
+        }
         self.meta.take(engine::sess_meta_of(r));
         if x.role == "user" && x.text.contains("<channel source=\"") {
             self.meta.take(engine::channel_of(&x.text));
         }
         if let Some(m) = engine::turn_model(r) {
             self.model = m;
-        }
-        if eng == "claude" && !x.sess.is_empty() {
-            self.last_session.clone_from(&x.sess);
         }
         self.newest_ms = self.newest_ms.max(x.ts);
         self.oldest_ms = self.oldest_ms.into_iter().chain(x.ts).min();
@@ -175,7 +181,7 @@ pub(crate) fn told(path: &str, lines: i64) -> Option<Ctx> {
             return false;
         }
         if let Some(serde_json::Value::Object(r)) = engine::parse(line) {
-            said.tell(eng, &r, &engine::extract(&r));
+            said.tell(path, eng, &r, &engine::extract(&r));
         }
         true
     })?;
@@ -324,7 +330,7 @@ fn parse_file_chunked(path: &str, ctx: &Ctx, jt_compat: bool, st: &Stats, emit: 
             }
         };
         let x = engine::extract(&r);
-        said.tell(eng, &r, &x);
+        said.tell(path, eng, &r, &x);
         let alone = if codex { codex::mark_of(&r).and_then(|m| held.mark(m, line, emit)) } else { None };
         if !x.sess.is_empty() && session.is_empty() {
             session = x.sess.clone();

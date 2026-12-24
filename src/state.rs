@@ -40,8 +40,9 @@ pub struct FileState {
 pub type Gone = HashMap<String, Vec<FileState>>;
 
 impl FileState {
-    /// The session of a file left in this state: the one it is named for. When its name says none, the last one its lines name:
-    /// one that someone renamed can still begin with the lines of the session it was resumed from. "" when nothing says it.
+    /// The session of a file left in this state: the one it is named for. When its name says none, the last one that the lines of a
+    /// Claude file name: one that someone renamed can still begin with the lines of the session it was resumed from. The first one in
+    /// any other agent's file. "" when nothing says it.
     pub fn session_of<'a>(&'a self, path: &'a str) -> &'a str {
         [crate::engine::session_named(path), &self.ctx.last_session, &self.ctx.session].into_iter().find(|id| !id.is_empty()).unwrap_or("")
     }
@@ -49,6 +50,11 @@ impl FileState {
     pub fn is_one_with(&self, o: &FileState, path: &str) -> bool {
         let (a, b) = (self.session_of(path), o.session_of(path));
         a == b || a.is_empty() || b.is_empty()
+    }
+    /// An older version left it, and noted only the first session of a file whose name says none.
+    pub fn asks_whose(&self, path: &str) -> bool {
+        self.tail_hash.is_none() && self.ctx.last_session.is_empty() && !self.ctx.session.is_empty()
+            && crate::engine::engine_of(path) == "claude" && crate::engine::session_named(path).is_empty()
     }
     /// Does this state, of the file at `path`, say of the session all that `o` says, the state of the one at `its`?
     fn covers(&self, path: &str, o: &FileState, its: &str) -> bool {
@@ -176,12 +182,14 @@ pub fn keep_unreadable(out: &Path) {
 fn read(p: &Path) -> Vec<(String, FileState)> {
     let (mut m, mut damaged) = (vec![], 0);
     let Ok(all) = fs::read(p) else { return m };
-    let lines = || all.split(|&b| b == b'\n').skip(1).filter(|l| !l.is_empty()); // the first names the columns
+    let lines = || all.split(|&b| b == b'\n');
     let columns = |l: &[u8]| memchr::memchr_iter(b'\t', l).count() + 1;
     let mut widths: HashMap<usize, usize> = HashMap::new();
-    lines().for_each(|l| *widths.entry(columns(l)).or_default() += 1);
-    let width = widths.into_iter().max_by_key(|&(w, n)| (n, w == columns(COLUMNS.as_bytes()), w)).map_or(0, |x| x.0);
-    for l in lines() {
+    lines().filter(|l| !l.is_empty()).for_each(|l| *widths.entry(columns(l)).or_default() += 1);
+    // the first line names the columns: it tells which of two is damaged, when there is one more
+    let named = lines().next().map_or(0, columns);
+    let width = widths.into_iter().max_by_key(|&(w, n)| (n, w == columns(COLUMNS.as_bytes()), w == named)).map_or(0, |x| x.0);
+    for l in lines().skip(1).filter(|l| !l.is_empty()) {
         let c: Vec<&str> = std::str::from_utf8(l).unwrap_or("").trim_end_matches('\r').split('\t').collect();
         if c.len() != width || width < 10 {
             damaged += 1;
@@ -217,11 +225,32 @@ pub fn save(out: &Path, m: &HashMap<String, FileState>) {
     write(out, "_state.tsv", m.iter().collect());
 }
 
-/// Without the copies the ledger recognised whose original, in `st`, in `gone` or in `left` itself, says all that they say: their
-/// rows are that file's. One whose path held more of the session before stays: it was put back to this, and this is its end.
+/// A copy that an older version left under a name of its own says only whose lines it begins with: it is of the session of the file
+/// that it copies, the one that the ledger named or one with the same lines, as the last state of that says.
+pub fn as_its_original(left: &mut Gone, st: &HashMap<String, FileState>) {
+    let ask: Vec<(String, usize)> = left.iter().flat_map(|(p, of)| of.iter().enumerate().filter(|x| x.1.asks_whose(p)).map(|x| (p.clone(), x.0))).collect();
+    if ask.is_empty() {
+        return;
+    }
+    let says = |p: &str, s: &FileState| (!s.asks_whose(p)).then(|| s.session_of(p).to_string());
+    let states = left.iter().flat_map(|(p, of)| of.iter().map(move |s| (p, s))).chain(st).filter(|x| x.1.ctx.first != 0);
+    let same: HashMap<_, String> = states.filter_map(|(p, s)| Some(((s.ctx.lines, s.ctx.chain), says(p, s)?))).collect();
+    for (p, i) in ask {
+        let s = &left[&p][i];
+        let of = |o: &String| says(o, st.get(o).or_else(|| left.get(o)?.last())?);
+        if let Some(whose) = s.copy_of.as_ref().and_then(of).or_else(|| same.get(&(s.ctx.lines, s.ctx.chain)).cloned()) {
+            left.get_mut(&p).expect("a file of these")[i].ctx.last_session = whose;
+        }
+    }
+}
+
+/// Without the copies the ledger recognised whose original, in `st`, or when it is gone in `gone` or in `left` itself, says all that
+/// they say: their rows are that file's. (What a path held before the file that is there now is said only while nothing newer is.)
+/// One whose path held more of the session before stays: it was put back to this, and this is its end.
 pub fn drop_copies(left: &mut Gone, gone: &Gone, st: &HashMap<String, FileState>) {
     let known = |p: &str, s: &FileState| s.copy_of.as_ref().is_some_and(|o| {
-        [gone.get(o), left.get(o)].into_iter().flatten().flatten().chain(st.get(o)).any(|x| x.covers(o, s, p))
+        let was = [gone.get(o), left.get(o)].into_iter().flatten().flatten().filter(|_| !st.contains_key(o));
+        was.chain(st.get(o)).any(|x| x.covers(o, s, p))
             && !gone.get(p).is_some_and(|of| of.iter().any(|g| g.is_one_with(s, p)))
     });
     let copies: Vec<(String, usize)> = left.iter().flat_map(|(p, of)| of.iter().enumerate().filter(|x| known(p, x.1)).map(|x| (p.clone(), x.0))).collect();
@@ -235,6 +264,7 @@ pub fn drop_copies(left: &mut Gone, gone: &Gone, st: &HashMap<String, FileState>
 /// first: nothing that is known of it is forgotten. `fold`: how the state it was left in before and this one become one.
 pub fn keep_gone(out: &Path, mut left: Gone, st: &HashMap<String, FileState>, fold: fn(FileState, FileState) -> FileState) {
     let mut gone = load_gone(out);
+    as_its_original(&mut left, st);
     drop_copies(&mut left, &gone, st);
     if left.is_empty() {
         return;

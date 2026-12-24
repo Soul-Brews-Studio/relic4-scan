@@ -339,7 +339,9 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
     // what the files that are gone said of their sessions; and of one that OUT has read, what its lines do not say any more
     let had = state::load_gone(out);
     let mut left = state::load_gone(old);
-    state::load(old).into_iter().for_each(|(p, s)| state::put(&mut left, &p, s, state::then));
+    let of_old = state::load(old);
+    of_old.iter().for_each(|(p, s)| state::put(&mut left, p, s.clone(), state::then));
+    state::as_its_original(&mut left, &of_old);
     // a file has lost lines when OLD read a version of it that no file of its session begins with now, whatever that is called
     let had_more: HashSet<&str> = lent.iter().flat_map(|l| &l.of).map(|&f| paths[f].as_str()).collect();
     let versions = if had_more.is_empty() { ledger::Ledger::default() } else { ledger::load_of(old, |v| had_more.contains(v.path.as_str())) };
@@ -408,6 +410,9 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
         let (p, now) = here(&p).map_or((p.as_str(), None), |(q, s)| (q.as_str(), Some(s)));
         for mut s in of {
             s.ctx.meta.drop_format_number();
+            if s.asks_whose(p) && s.is_start_of(p) && let Some(said) = parse::told(p, s.ctx.lines) {
+                s.ctx = s.ctx.saying(said);
+            }
             // the file as OUT knows it, while it was of this session
             let is = |h: &&FileState| h.is_one_with(&s, p);
             let knows = had.get(p).into_iter().flatten().rfind(is).into_iter().chain(now.filter(is)).cloned().reduce(state::then);
@@ -415,8 +420,12 @@ pub fn carry(old: &Path, out: &Path, threads: usize, dry_run: bool) -> Result<Ca
                 (Some(now), Some(h)) if is(&now) => {
                     // where it began: OUT has read the whole file, and an older version could have it wrong (its states have no
                     // hash of the end). When the file has lost its beginning, or OLD is of today, OLD knows
-                    let earlier = s.tail_hash.is_some() || ![0, h.ctx.first].contains(&s.ctx.first) && h.ctx.first != 0;
-                    s.ctx.meta = std::mem::take(&mut s.ctx.meta).beyond(&h.ctx.meta, earlier);
+                    let cut = ![0, h.ctx.first].contains(&s.ctx.first) && h.ctx.first != 0;
+                    let mut known = h.ctx.meta.clone();
+                    if s.ctx.oldest_ms.zip(h.ctx.oldest_ms).map_or(cut, |(s, h)| s < h) {
+                        (known.cwd, known.via) = Default::default(); // what OUT knows is of a later beginning
+                    }
+                    s.ctx.meta = std::mem::take(&mut s.ctx.meta).beyond(&known, s.tail_hash.is_some() || cut);
                     // its last line was later: gone, unless it is one of those that OUT has yet to read
                     s.ctx.meta != Default::default() || s.ctx.last_ms > h.ctx.last_ms && !(s.is_start_of(p) && state::has_more(p, now.ctx.offset))
                 }

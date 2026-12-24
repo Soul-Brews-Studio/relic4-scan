@@ -315,19 +315,21 @@ impl SessMeta {
         }
         self
     }
+    /// The title, the branch and the version: what the newest line says of them holds.
+    pub fn newest(&mut self) -> [&mut String; 3] {
+        [&mut self.title, &mut self.branch, &mut self.version]
+    }
     /// Fold a later line in: the first cwd stays (where the session began); the others follow the newest line.
-    pub fn take(&mut self, x: SessMeta) {
+    pub fn take(&mut self, mut x: SessMeta) {
+        for (a, b) in self.newest().into_iter().zip(x.newest()).filter(|(_, b)| !b.is_empty()) {
+            *a = std::mem::take(b);
+        }
         if self.cwd.is_empty() {
             self.cwd = x.cwd;
         }
         // the first channel message names the session's channel
         if self.via.is_empty() {
             (self.via, self.chat, self.from_user) = (x.via, x.chat, x.from_user);
-        }
-        for (a, b) in [(&mut self.title, x.title), (&mut self.branch, x.branch), (&mut self.version, x.version)] {
-            if !b.is_empty() {
-                *a = b;
-            }
         }
     }
 }

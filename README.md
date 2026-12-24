@@ -112,7 +112,7 @@ cargo build --release && cargo test --release
 ```
 
 ## run (incremental)
-`months/_state.tsv` records, per file: dev, inode, size, the offset after the last complete line, the line count, the session, the last ts, hashes of the first and the last 4 KB before that offset, and what its lines say of the session: folder, title, branch, version, the last id they name, the newest and the oldest time. A line with more or fewer columns than most is damaged: it is left out, and its file is read again. Each run classifies every file:
+`months/_state.tsv` records, per file: dev, inode, size, the offset after the last complete line, the line count, the session, the last ts, hashes of the first and the last 4 KB before that offset, and what its lines say of the session: folder, title, branch, version, for Claude the last id they name, the newest and the oldest time. A line with more or fewer columns than most is damaged: it is left out, and its file is read again. Each run classifies every file:
 
 | state | rule | work |
 |---|---|---|
@@ -214,8 +214,8 @@ Rows by type are six columns: user_text, assistant_text, thinking, tool_calls, t
 - **Location:** the tables sit in `meta/`, not next to the months, because `relic4 truth import --from-scan` reads every `DIR/*.parquet` as a month.
 - **Incremental:** each month's per-file and per-session counts are cached in `meta/cache/YYYY-MM.tsv`. A month is aggregated again only when its Parquet file changed (size or mtime).
 - **text_msgs:** a distinct count of (role, ts, text) over the text rows. relic4 counts `msgkey` there; the two counts are the same.
-- **One session, one row:** a Claude, Codex, omp or pi file is of the session whose id is in its name, whatever else is in it. Any other name (an omp task's, a chat's, one given by hand) can come to hold another session, so there each row says whose it is, and the last id in the file whose title, branch, version and size it gives. A session keeps its one row when its files are renamed, moved or copied, and two that had one file name are two rows.
-- **Copies that differ:** the title, branch and version are those of the copy with the newest line, the folder that of the one with the oldest. A file that was put back to an older version counts as that version, also when it is deleted later.
+- **One session, one row:** a Claude, Codex, omp or pi file is of the session whose id is in its name, whatever else is in it. Any other name (an omp task's, a chat's, one given by hand) can come to hold another session, so there each row says whose it is. Its title, branch, version and size are those of one session: the last that a Claude file names, the first in any other agent's file. A session keeps its one row when its files are renamed, moved or copied, and two that had one file name are two rows.
+- **Copies that differ:** the title, the branch and the version are each those of the copy with the newest line, of the copies that say one; the folder is that of the one with the oldest line. A file that was put back to an older version counts as that version, also when it is deleted later.
 - **Copies in files.parquet:** a file that the ledger knew as a copy has the counts of the file it copies. One that was moved and went on counts the rows it was read for; those before are of the path they were read from.
 - **Known differences from meta.py:** every id a row carries has a row here.
   - A session also counts rows whose only source file has since been deleted, and it stays in the table when its last file is deleted (`copies` and `size` are 0 then). Truth is append-only, so those rows still belong to it. meta.py drops them as orphans.

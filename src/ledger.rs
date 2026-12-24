@@ -78,11 +78,10 @@ impl Version {
         crate::parse::Ctx { offset: self.bytes, lines: self.lines, session: self.session.clone(), last_ms: self.last_ms,
                             first: self.first, chain: self.chain, ..Default::default() }.saying(said)
     }
-    /// Can the file at `path` be a later or another copy of this one? Not when it is named for another session than this one is;
-    /// a version whose file has no session in its name is of the one that its lines began with.
+    /// Can the file at `path` be a later or another copy of this one? Not when it is named for another session than this one is.
+    /// A file without a session in its name is of the one that its lines begin with, and those are this version's.
     fn may_be(&self, path: &str) -> bool {
-        let (a, b) = (crate::engine::session_named(&self.path), crate::engine::session_named(path));
-        let a = if a.is_empty() { &self.session } else { a };
+        let [a, b] = [self.path.as_str(), path].map(|p| Some(crate::engine::session_named(p)).filter(|id| !id.is_empty()).unwrap_or(&self.session));
         a == b || a.is_empty() || b.is_empty()
     }
     /// Did this state end where the version does?

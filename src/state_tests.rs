@@ -498,11 +498,11 @@ fn a_file_of_an_older_index_that_was_changed_in_its_place_is_read_again() {
     st.values_mut().for_each(|s| s.tail_hash = None);
     super::save(&out, &st);
     let was = fs::read_to_string(h.path(&f)).unwrap();
-    fs::write(h.path(&f), was.replace("One", "Two")).unwrap(); // the same file, and as long
+    fs::write(h.path(&f), was.replace("One", "Two").replace("m1", "m7")).unwrap(); // the same file, and as long
     h.index("out", "t@x", &[], &[]);
     std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(h.path(&f)).unwrap(), said(1, 2, "/w").as_bytes()).unwrap();
     h.index("out", "t@x", &[], &[]);
-    assert_eq!(sessions(&out), ["1|1|2|Two|/w|b1|2.1.9"]);
+    assert_eq!(sessions(&out), ["1|1|3|Two|/w|b1|2.1.9"]); // the message that was in it, the one that is, and the new one
 }
 
 /// _gone.tsv is all there is of what a deleted file said. A line that is damaged costs what it holds, and a file that cannot be
