@@ -3,7 +3,7 @@
 use super::*;
 
 
-pub(super) const UUID: &str = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+pub(super) const UUID: &str = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 
 pub(super) struct Rx {
     pub(super) wf: Regex,
@@ -35,7 +35,7 @@ pub(super) fn rx() -> &'static Rx {
             sub: r(r"/subagents/agent-[^/]+\.jsonl$"),
             main_uuid: r(&format!(r"/{UUID}\.jsonl$")),
             main_rollout: r(&format!(r"rollout-.*{UUID}\.jsonl(\.zst)?$")),
-            main_omp: r(r"/\.(omp|pi)/.*_[0-9a-f-]+\.jsonl$"),
+            main_omp: r(r"/\.(omp|pi)/.*_[0-9a-fA-F-]+\.jsonl$"),
             // omp keeps a subagent's transcript inside its parent session's folder, named for its task:
             //   sessions/<project>/<time>_<uuid>/<Task>.jsonl  (the parent is sessions/<project>/<time>_<uuid>.jsonl)
             // and that of a task's own task one folder further down: <time>_<uuid>/<Task>/<Task of it>.jsonl
@@ -98,7 +98,7 @@ pub(super) enum Of<'a> {
 /// its session's folder counts too; and a path that no agent gives (tier other) stands for itself.
 pub(super) fn whose<'a>(path: &'a str, tier: &str) -> Of<'a> {
     let p = path.strip_suffix(".zst").unwrap_or(path);
-    let (base, id) = (base_of(p), crate::engine::session_in_name(p));
+    let (base, id) = (base_of(p), crate::engine::session_named(p));
     let agent = base.strip_prefix("agent-").and_then(|b| b.strip_suffix(".jsonl"));
     match tier {
         "other" if agent.is_some() => Of::Nobody,

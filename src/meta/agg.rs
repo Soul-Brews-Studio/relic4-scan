@@ -377,15 +377,31 @@ pub(super) fn agg_from(c: &[&str]) -> Agg {
 
 /// The cache format and the rules it was counted with: bump it when a path rule changes what a session is (#4: omp
 /// subagents are sessions; #6: E lines; #7: I lines, a file's session id, and one session of a rollout and its archive; #9: a
-/// session is counted by its id, see `whose`, and the last line says how many there are), so every month is counted again once.
+/// session is counted by its id, see `whose`, and the last line is a hash of the others), so every month is counted again once.
 const CACHE_V: &str = "#9";
+
+/// The hash of the lines of a cache, one after the other.
+struct Lines(blake2b_simd::State);
+
+impl Lines {
+    fn new() -> Lines {
+        Lines(blake2b_simd::Params::new().hash_length(16).to_state())
+    }
+    fn add(&mut self, line: &str) {
+        self.0.update(line.as_bytes()).update(b"\n");
+    }
+    fn end(&self) -> String {
+        format!("END\t{}", self.0.finalize().to_hex())
+    }
+}
 
 pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     let tmp = crate::parse::Scratch(p.with_extension("tsv.part"));
     let mut w = std::io::BufWriter::new(fs::File::create(&tmp.0).unwrap());
-    let mut n = 0;
+    let mut all = Lines::new();
     let mut put = |l: std::fmt::Arguments| {
-        n += 1;
+        let l = l.to_string();
+        all.add(&l);
         writeln!(w, "{l}").unwrap();
     };
     // JSON: an id is text from a transcript
@@ -411,7 +427,7 @@ pub(super) fn save_cache(p: &Path, stamp: &str, agent: &str, m: &MonthAgg) {
     for (id, n) in &m.sids {
         put(format_args!("I\t{}\t{}", n.path, serde_json::json!([id, n.first_ts, n.last_ts])));
     }
-    writeln!(w, "END\t{n}").unwrap();
+    writeln!(w, "{}", all.end()).unwrap();
     w.flush().unwrap();
     drop(w);
     fs::rename(&tmp.0, p).unwrap();
@@ -426,21 +442,25 @@ pub(super) fn is_of(cache: &Path, stamp: &str) -> bool {
 /// The cached aggregates; None when the cache was made from another version of the month file, or is not whole.
 pub(super) fn load_cache(p: &Path, stamp: &str, agent: &str) -> Option<MonthAgg> {
     let mut lines = BufReader::new(fs::File::open(p).ok()?).lines();
-    if lines.next()?.ok()? != format!("{CACHE_V}\t{stamp}\t{agent}") {
+    let first = lines.next()?.ok()?;
+    if first != format!("{CACHE_V}\t{stamp}\t{agent}") {
         return None;
     }
     let mut m = MonthAgg::default();
-    let mut n = 0;
+    let mut all = Lines::new();
+    all.add(&first);
     let key = |c: &[&str]| {
         let k = serde_json::from_str(c[2]).ok()?;
         Some(if c[1] == "id" { Key::Id(k) } else { Key::File(k) })
     };
     for l in lines {
         let l = l.ok()?;
-        n += 1;
+        if l.starts_with("END\t") {
+            return (l == all.end()).then_some(m);
+        }
+        all.add(&l);
         let c: Vec<&str> = l.split('\t').collect();
         match c[0] {
-            "END" => return (c.get(1)?.parse() == Ok(n)).then_some(m),
             "F" if c.len() == 14 => {
                 m.files.insert(c[1].to_string(), Agg { sid: serde_json::from_str(c[13]).ok()?, ..agg_from(&c[2..]) });
             }

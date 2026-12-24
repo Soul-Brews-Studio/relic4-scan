@@ -72,14 +72,16 @@ duckdb -c "select engine, count(*) as n from '*.parquet' group by 1 order by n d
 even when the copies differ in metadata such as the recorded cwd; `sources` lists every copy (`agent:path:line`).
 
 **Sessions.** Every row's `sid` is in `meta/sessions.parquet` except rows written with no session id at all (49 of
-5.35 M on one Mac), and each id has one row there. A file is of the session whose id is in its name (for Claude that is the whole
-name); where the name has none (an omp task, a thClaws or Gemini chat, a file renamed by hand), each of its rows says whose it is. omp
+5.35 M on one Mac), and each id has one row there. A Claude, Codex, omp or pi file is of the session whose id is in its name (for
+Claude that is the whole name); where the name has none (an omp task, a file renamed by hand) and in any other agent's chat, each of its
+rows says whose it is, and one id says whose title and size it gives: the last in a Claude file, the first in any other. omp
 subagents (a task's transcript inside its parent session's folder) are sessions of tier `subagent` with `parent_sid` set. A resumed
 or forked session begins with lines of the one it came from: those rows count for both. A session whose file was deleted keeps its row, with `copies`
 and `size` 0: its messages are still in the months, and `_gone.tsv` keeps what only the file said (cwd, title, branch, version).
 Only a file that is not on disk is gone: one that a run did not look for (another `--root` or `--kind`, `--exclude`) stays.
 The rows of a Claude subagent carry the `sid` of the session it works for. When that session's own file was never seen, its row
-comes from theirs: `copies`, `size` and `n_rows` 0, their times, project, cwd, branch and version, and no title (#156). The agents of
+comes from theirs: `copies`, `size` and `n_rows` 0, their times, project, cwd, branch and version, and no title (#156); from the file of a
+session that was resumed from it, only times, project and cwd. The agents of
 an older Claude Code (`agent-<8 hex>.jsonl` beside the sessions) have no row of their own; their rows name the session they work for.
 
 A message that reached Claude Code while it worked is `role = 'user'` like any other. Some versions also write it as a user
@@ -134,7 +136,7 @@ mkdir -p "$NEW" && { cp ~/.relic-scan/_config.json "$NEW"/ || true; } &&
   be read: the live index is still in its place then. Give the command again; `run` and `carry` add only what is new. A `$NEW` that an
   older version made is no start: move it away first.
 - If it was stopped between its two `mv`, there is no `~/.relic-scan`, and `carry` finds no month files: `mv ~/.relic-scan.new
-  ~/.relic-scan` ends it. A run that is at work during the two ends with an error, and the next one reads what it had read; one that
+  ~/.relic-scan && touch ~/.relic-scan/*.parquet` ends it. A run that is at work during the two ends with an error, and the next one reads what it had read; one that
   begins between them makes a `~/.relic-scan` of its own, and the command stops there: give it again.
 - Rows that are left out because "this index has not read them" are of files on disk, but not where the new index looks. If the old one had
   them from another `--root`, one `relic-scan run --root THAT --out "$NEW"` takes them in for good; do it before the two `mv`.
@@ -146,7 +148,8 @@ mkdir -p "$NEW" && { cp ~/.relic-scan/_config.json "$NEW"/ || true; } &&
 - If you do not switch at once, do `run` and `carry` again right before the two `mv`: what the old index read since then may be deleted
   by now.
 - Indexes made with `--kind` or for some days lie inside the old folder (`ls -d "$OLD"/*/_state.tsv`): move them back. To make one of them
-  anew, put its folder (`~/.relic-scan/claude`) in the place of `~/.relic-scan` in the command, and give `run` its `--kind`.
+  anew, put its folder (`~/.relic-scan/claude`) in the place of `~/.relic-scan` in the command, with `OLD=~/.relic-scan/old-$(date
+  +%Y%m%d-%H%M%S)`, and give `run` its `--kind`. (A folder whose name begins with that of an agent's home counts as one.)
 - If `~/.relic-scan` is a link to another disk, the command moves the link, and the new index is on the disk of your home folder: move it
   to the other one afterwards, and link it again.
 - The `touch` is for relic-extract, which cuts a month again only when its file is newer than the part it has. It changes no seal.
@@ -249,7 +252,7 @@ when the other is missing or damaged, and says so.
 
 `~/.relic-scan/_ledger.tsv` is appended on every index and never rewritten. Each line is one version of one transcript:
 `first` (hash of its first line) · `lines` · `bytes` · `chain` (a hash chain over every line) · `session` · `last_ms` ·
-`path` · `at` · `how` (read, copy, seed). Before a new or changed path is parsed, the ledger says what it is:
+`path` · `at` · `how` (read, copy, seed; `knew`: only an older index had read it, and `carry` took rows of it over). Before a new or changed path is parsed, the ledger says what it is:
 
 | answer | meaning | what the index does |
 |---|---|---|

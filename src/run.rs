@@ -400,7 +400,9 @@ pub fn run_inner(a: RunArgs, lock: Option<std::fs::File>, serving: bool) -> Repo
     let mut read: Vec<(ledger::Version, &str)> = Vec::with_capacity(done.len() + copies.len());
     for (p, c) in done {
         read.push((ledger::Version::of(&p, &c), "read"));
-        let s = state::FileState::of(&p, sizes.get(&p).copied().unwrap_or_default(), c, None);
+        // a copy with a last line that is not whole yet is asked each time, and stays the copy it was
+        let of = st.get(&p).filter(|s| (s.ctx.lines, s.ctx.chain) == (c.lines, c.chain)).and_then(|s| s.copy_of.clone());
+        let s = state::FileState::of(&p, sizes.get(&p).copied().unwrap_or_default(), c, of);
         st.insert(p, s);
     }
     // a copy the ledger recognised: its state is the version it matched; its rows are that file's
@@ -468,8 +470,8 @@ fn ask_once(st: &mut HashMap<String, state::FileState>, threads: usize) {
     let t = std::time::Instant::now();
     let said = ledger::each_path(&old, threads, |_, p| {
         let s = &st[p];
-        let (model, meta) = s.is_start_of(p).then(|| parse::told(p, s.ctx.lines)).flatten()?;
-        Some(state::FileState::of(p, (s.dev, s.ino, s.size), parse::Ctx { model, meta, ..s.ctx.clone() }, s.copy_of.clone()))
+        let said = s.is_start_of(p).then(|| parse::told(p, s.ctx.lines)).flatten()?;
+        Some(state::FileState::of(p, (s.dev, s.ino, s.size), s.ctx.clone().saying(said), s.copy_of.clone()))
     });
     let n = said.iter().flatten().count();
     old.into_iter().zip(said).for_each(|(p, s)| { s.and_then(|s| st.insert(p, s)); });
