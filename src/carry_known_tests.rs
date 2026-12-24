@@ -327,6 +327,25 @@ fn a_home_that_moved_behind_a_link_is_the_same_home() {
     assert_eq!(sessions(&new), ["1 1 One -w"]);
 }
 
+/// The file behind the link was another one when OUT read it: what the old path leads to now is still to be read.
+#[test]
+fn a_link_that_leads_to_another_file_is_looked_into() {
+    let h = Home::new("another-file");
+    let f = format!("{P}/{}.jsonl", uuid(1));
+    h.write(&f, &[line(1, 1, "a")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    fs::create_dir_all(h.path("dot")).unwrap();
+    fs::rename(h.path(".claude"), h.path("dot/.claude")).unwrap();
+    std::os::unix::fs::symlink("dot/.claude", h.path(".claude")).unwrap();
+    // written into the same file: the inode stays
+    let put = |l: String| fs::write(h.path("dot").join(&f), l).unwrap();
+    put(line(1, 5, "of another file"));
+    let new = h.index("new", "t@x", &[], &[]);
+    put(line(1, 1, "a"));
+    let r = carry(&old, &new, 2, false).unwrap();
+    assert_eq!((r.read, r.unread, r.gone), (0, 1, 0));
+}
+
 /// One message in two lines that differ elsewhere, as in a file that recorded another folder: the line that is left stands for both.
 /// It is of the session of the deleted file too, and has the tokens that only OLD knows.
 #[test]

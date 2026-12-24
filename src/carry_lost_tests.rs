@@ -101,20 +101,33 @@ fn a_copy_that_is_carried_too_ends_it() {
     assert_eq!((carry(&whole, &new, 2, false).unwrap().gone, lacks(&new), has(&new)), (3, vec![], 5));
 }
 
+fn f(n: u32) -> String {
+    format!("{P}/{}.jsonl", uuid(n))
+}
+
+/// The list of an index's months, changed by hand.
+fn list_of(out: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let list = manifest::path(out);
+    let mut seals = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+    change(&mut seals);
+    fs::write(&list, seals.to_string()).unwrap();
+}
+
+/// The loss was found on December 10, and not today.
+fn found_on_the_10th(old: &Path) {
+    list_of(old, |seals| seals["lost"][MONTH]["at"] = 1_796_860_800.into());
+}
+
 /// Only a line that the older index had read before can have come back.
 #[test]
 fn a_row_that_it_never_had_does_not_pass_for_a_lost_one() {
     let (h, old, _, whole) = lossy("never");
-    let (f, days) = (|n: u32| format!("{P}/{}.jsonl", uuid(n)), |year: &str| [1, 2].map(|i| line(6, i, "of another").replace("2026-12-01T", year)));
+    let days = |year: &str| [1, 2].map(|i| line(6, i, "of another").replace("2026-12-01T", year));
     let lacks_in = |name: &str| {
         let new = h.index(name, "t@x", &[], &[]);
         (carry(&old, &new, 2, false).unwrap().lacks.iter().map(|l| l.rows).collect::<Vec<_>>(), new)
     };
-    // the loss was found on December 10
-    let list = manifest::path(&old);
-    let mut seals: serde_json::Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
-    seals["lost"][MONTH]["at"] = 1_796_860_800.into();
-    fs::write(&list, seals.to_string()).unwrap();
+    found_on_the_10th(&old);
     // a file that it has never seen, with rows of the days before that
     h.write(&f(6), &days("2026-12-09T"));
     assert_eq!(lacks_in("file").0, [3]);
@@ -131,6 +144,37 @@ fn a_row_that_it_never_had_does_not_pass_for_a_lost_one() {
     assert_eq!(lacks_in("moved").0, [3]);
     carry(&whole, &new, 2, false).unwrap();
     assert_eq!(super::lost::lacks(&new), []);
+}
+
+/// Nor can a row from after the loss, of a line that the older index has read since: its rules gave no row of it.
+#[test]
+fn a_row_from_after_the_loss_does_not_pass_for_a_lost_one() {
+    let (h, old, ..) = lossy("after");
+    found_on_the_10th(&old);
+    h.write(&f(1), &[line(1, 1, "a1"), line(1, 2, "a2"), line(1, 3, "went on").replace("2026-12-01T", "2026-12-11T")]);
+    h.index("old", "t@x", &[], &[]);
+    let mut lost = serde_json::Value::Null;
+    list_of(&old, |seals| lost = seals["lost"].clone());
+    without(&old, "went on"); // it makes the list anew
+    list_of(&old, |seals| seals["lost"] = lost);
+    assert_eq!(lacks(&old), [(5, 0)]);
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(3, 3)]);
+}
+
+/// The same message in another file of its session is a row that the older index has, and not one that it lost.
+#[test]
+fn a_message_that_another_file_says_did_not_come_back() {
+    let (h, old, ..) = lossy("two-files");
+    let twice = line(5, 1, "twice");
+    h.write(&f(5), std::slice::from_ref(&twice));
+    h.write(&f(5).replace("/-w/", "/-w2/"), &[twice.replacen("{", "{\"slug\":\"x\",", 1)]);
+    h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(&f(5))).unwrap();
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(3, 3)]);
 }
 
 /// A row of another month, whose transcript stays: an index without any month file is none to carry.
@@ -174,6 +218,72 @@ fn two_older_indexes_do_not_hide_what_one_had_lost() {
         carry(&copy, &new, 2, false).unwrap();
         assert_eq!(lacks(&new), []);
     }
+}
+
+/// As many rows as were lost do not say that it was these: not when a copy brings them, and not when they are here.
+#[test]
+fn as_many_rows_do_not_end_a_loss() {
+    let (h, old, _, whole) = lossy("as-many");
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    without(&whole, "a1");
+    assert_eq!((carry(&whole, &new, 2, false).unwrap().gone, lacks(&new)), (3, vec![(1, 1)]));
+    // of two rows one is here, and beside it one of a line that gave none before the loss
+    let h = Home::new("as-many-here");
+    november(&h);
+    h.write(&f(1), &[line(1, 1, "stays"), line(1, 2, "gives a row today")]);
+    h.write(&f(2), &[line(2, 1, "goes")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    without(&old, "gives a row today");
+    fs::remove_file(month(&old)).unwrap();
+    h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(&f(2))).unwrap();
+    assert_eq!(lacks(&old), [(2, 0)]);
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(1, 1)]);
+}
+
+/// A copy whose month was replaced after its list was written: the file that went away is not in it.
+#[test]
+fn a_month_that_was_replaced_is_not_the_one_in_the_list() {
+    let (h, old, _, whole) = lossy("replaced");
+    let (_o, other) = another("replaced-other", 10..17);
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    manifest::build_at(&whole, &manifest::bangkok_month());
+    fs::copy(month(&other), month(&whole)).unwrap();
+    assert_eq!((carry(&whole, &new, 2, false).unwrap().gone, lacks(&new)), (7, vec![(3, 3)]));
+}
+
+/// The older index loses its month once more after it was carried: that loss has the first one in it.
+#[test]
+fn a_loss_that_grew_is_one() {
+    let (h, old, ..) = lossy("grew");
+    november(&h);
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(3, 3)]);
+    h.write(&f(7), &[line(7, 1, "later")]);
+    h.index("old", "t@x", &[], &[]);
+    [h.path(&f(7)), month(&old)].iter().for_each(|p| fs::remove_file(p).unwrap());
+    h.index("old", "t@x", &[], &[]);
+    assert_eq!(lacks(&old), [(7, 0)]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(4, 4)], "the three rows from before, and the later one");
+}
+
+/// The transcripts are put back, and a run reads them: when the older index is given once more, nothing is missed.
+#[test]
+fn transcripts_that_are_put_back_end_a_loss() {
+    let (h, old, ..) = lossy("put-back");
+    let new = h.index("new", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    h.write(&f(2), &[line(2, 1, "b")]);
+    h.write(&f(3), &[line(3, 1, "c1"), line(3, 2, "c2")]);
+    h.index("new", "t@x", &[], &[]);
+    assert_eq!(lacks(&new), [(3, 3)], "a run does not know which rows are missing");
+    assert_eq!((carry(&old, &new, 2, false).unwrap().lacks, lacks(&new)), (vec![], vec![]));
 }
 
 /// The month went away, rows came in, and it went away again: a copy of the first file has not all of it.
@@ -267,6 +377,36 @@ fn a_file_can_have_a_newer_line_above_its_last_one() {
     assert_eq!((carry(&old, &new, 2, false).unwrap().gone, lacks(&new)), (1, vec![(1, 1)]), "the row of November came over, and the other one is lost");
 }
 
+/// A transcript that is gone and ended in November had no row of December. One of which the ledger has no time can have had one.
+#[test]
+fn the_time_of_a_file_says_which_months_miss_it() {
+    let h = Home::new("two-months");
+    november(&h);
+    h.write(&f(8), &[line(8, 1, "long before").replace("2026-12-", "2026-10-")]);
+    h.write(&f(1), &[line(1, 1, "stays")]);
+    let old = h.index("old", "t@x", &[], &[]);
+    ["2026-11", MONTH].iter().for_each(|m| fs::remove_file(old.join(format!("{m}.parquet"))).unwrap());
+    h.index("old", "t@x", &[], &[]);
+    fs::remove_file(h.path(&f(9))).unwrap();
+    let missed = |name: &str| {
+        let new = h.index(name, "t@x", &[], &[]);
+        carry(&old, &new, 2, false).unwrap();
+        manifest::lost(&new).into_iter().map(|l| (l.month, l.rows)).collect::<Vec<_>>()
+    };
+    assert_eq!(missed("new"), [("2026-11".to_string(), 1)]);
+    let ledger = old.join("_ledger.tsv");
+    let without_time = |l: &str| {
+        let mut c: Vec<&str> = l.split('\t').collect();
+        if c[6].contains(&uuid(9)) {
+            c[5] = "";
+        }
+        c.join("\t") + "\n"
+    };
+    let all: String = fs::read_to_string(&ledger).unwrap().lines().map(without_time).collect();
+    fs::write(&ledger, all).unwrap();
+    assert_eq!(missed("no-time"), [("2026-11".to_string(), 1), (MONTH.to_string(), 1)]);
+}
+
 /// What nobody misses any more stays so when the same index is given again; and a copy that came first has what it had lost.
 #[test]
 fn a_loss_that_is_settled_does_not_come_back() {
@@ -318,4 +458,9 @@ fn rows_that_came_back_are_not_missed() {
     assert_eq!((carry(&old, &new, 2, false).unwrap().lacks, lacks(&new)), (vec![], vec![]));
     let codex = h.index("codex", "t@x", &["codex"], &[]);
     assert_eq!((carry(&old, &codex, 2, false).unwrap().lacks, lacks(&codex)), (vec![], vec![]));
+    // one from before there was a ledger does not say which transcripts it had read
+    fs::remove_file(old.join("_ledger.tsv")).unwrap();
+    let new = h.index("no-ledger", "t@x", &[], &[]);
+    carry(&old, &new, 2, false).unwrap();
+    assert_eq!(lacks(&new), [(1, 1)]);
 }

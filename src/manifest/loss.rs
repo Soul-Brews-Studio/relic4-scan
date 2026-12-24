@@ -2,8 +2,8 @@
 //! there again, and each run, Health and `relic-scan seals --verify` say it until then. What an older index had lost is missing in the
 //! one it is carried into as well, but for what came back from the transcripts.
 //!
-//! Rows are counted here, and no list says which ones are missing. So a count can be too high, never too low: what may be another row
-//! than a lost one does not count as one that came back.
+//! Rows are counted here, and no list says which ones are missing. So a count can be too high: what may be another row than a lost one
+//! does not count as one that came back. It is too low when other lines stand in a file that was read before; but at least 1 stays.
 
 use super::*;
 

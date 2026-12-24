@@ -244,6 +244,44 @@ fn another_file_with_as_many_rows_brings_none_back() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// Which files went away says when a loss ends: not the one that somebody else put there since, and not the one that was there
+/// before a run put more into it.
+#[test]
+fn a_loss_ends_with_the_files_that_went_away() {
+    let d = tmp("which-files");
+    let (a, b, out) = (d.join("a.jsonl"), d.join("b.jsonl"), d.join("out"));
+    fs::write(&a, lines(2, 3)).unwrap();
+    fs::write(&b, lines(3, 40)).unwrap();
+    merge(&out, &[&a]);
+    build_at(&out, "2026-08");
+    merge(&d.join("other"), &[&b]);
+    let f = out.join("2026-07.parquet");
+    let (good, had, other) = (fs::read(&f).unwrap(), rows_now(&f), fs::read(d.join("other/2026-07.parquet")).unwrap());
+    // it goes, and the next run has nothing to do with this month; then another file is there for a while
+    fs::remove_file(&f).unwrap();
+    begin(&out);
+    build_at(&out, "2026-08");
+    put(&other, &f);
+    begin(&out);
+    fs::remove_file(&f).unwrap();
+    assert!(begin(&out)[0].gone && lacks(&out)[0] > had);
+    put(&good, &f);
+    assert!(lacks(&out).is_empty(), "nobody misses the rows of the other one");
+    begin(&out);
+    assert!(lacks(&out).is_empty());
+    // a run puts more into it, and it goes before the list says so: the keys there are those of the file before
+    merge(&out, &[&b]);
+    let all = rows_now(&f);
+    fs::remove_file(&f).unwrap();
+    placed(&out, "test", false, &|| Ok(())).unwrap();
+    assert_eq!(lacks(&out), [all]);
+    put(&good, &f);
+    assert_eq!(lacks(&out), [all - had]);
+    begin(&out);
+    assert_eq!(lacks(&out), [all - had]);
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// Months, list and state are copied over an index from a backup, and what the index has of its own beside them stays.
 #[test]
 fn what_a_backup_brings_back_is_not_missed() {
