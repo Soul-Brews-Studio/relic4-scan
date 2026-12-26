@@ -58,7 +58,7 @@ What relic4-scan phase 2 must reproduce, traced through the code and checked on 
   thinking blocks type=thinking / codex reasoning summary, joined "\n\n"
   tools    only if line has tool_use|tool_result|_call|toolCall|toolResult
            tool_use.input / toolCall.arguments = JSON re-serialised (orjson)
-  red      redact(): 10 rules, hint prefilter, in order, "[kind:abcd...N]"
+  red      redact(): 11 rules, hint prefilter, in order, "[kind:abcd...N]"
            password needs letters+digits, entropy >= 2.5 bits/char
   err      tool_result.is_error / toolResult.isError (truthy)
 
